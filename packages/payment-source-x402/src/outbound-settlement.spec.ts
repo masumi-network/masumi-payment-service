@@ -158,11 +158,17 @@ describe('resolveExpiredX402OutboundPayments', () => {
 			// spent nonce 513 (0x201).
 			getLogs: jest.fn(async (_args: unknown) => [
 				{ transactionHash: '0xotherpayment', args: { value: 3000n } },
+				{ transactionHash: '0xmisaligned', args: { value: 3000n } },
+				{ transactionHash: '0xnoinput', args: { value: 3000n } },
 				{ transactionHash: '0xsettled', args: { value: 3000n } },
 			]),
 			// The other payment's tx is not readable on this RPC: that must not hide the match.
 			getTransaction: jest.fn(async ({ hash }: { hash: string }) => {
-				if (hash !== '0xsettled') throw new Error('transaction not found');
+				if (hash === '0xotherpayment') throw new Error('transaction not found');
+				// The nonce bytes appear, but straddle two calldata words: not this nonce.
+				if (hash === '0xmisaligned')
+					return { input: '0xdeadbeef' + '0'.repeat(32) + '201'.padStart(64, '0') + '0'.repeat(32) };
+				if (hash === '0xnoinput') return {};
 				return { input: '0xdeadbeef' + '201'.padStart(64, '0') };
 			}),
 		};

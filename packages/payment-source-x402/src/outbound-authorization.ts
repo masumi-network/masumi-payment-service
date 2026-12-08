@@ -176,7 +176,7 @@ async function findLogInRange(
 		if (log.args.value !== transfer.amount || log.transactionHash == null) continue;
 		// One unreadable candidate must not hide the matching one behind it.
 		const tx = await client.getTransaction({ hash: log.transactionHash }).catch(() => null);
-		if (tx != null && calldataHasWord(tx.input, nonceWord)) return log.transactionHash;
+		if (typeof tx?.input === 'string' && calldataHasWord(tx.input, nonceWord)) return log.transactionHash;
 	}
 	return null;
 }
