@@ -47,6 +47,7 @@ const sentPayload = {
 
 const x402PaymentPayload = {
 	attemptId: 'attempt-1',
+	direction: 'InboundSettle' as const,
 	paymentPayloadHash: 'payload-hash',
 	supportedPaymentSourceId: 'evm-source-1',
 	registryRequestId: 'request-1',

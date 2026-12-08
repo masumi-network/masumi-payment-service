@@ -132,6 +132,9 @@ const fundDistributionFailedPayloadSchema = createWebhookPayloadSchema(
 // X402_PAYMENT_FAILED.
 const x402PaymentEventData = z.object({
 	attemptId: z.string().describe('x402 payment attempt id'),
+	direction: z
+		.enum(['InboundSettle', 'OutboundPayment'])
+		.describe('InboundSettle: this node was paid. OutboundPayment: this node paid a seller'),
 	paymentPayloadHash: z.string().nullable().describe('Canonical hash of the settled payment payload'),
 	supportedPaymentSourceId: z.string().nullable().describe('Registered EVM payment source id'),
 	registryRequestId: z.string().nullable().describe('Registry request the payment was for'),

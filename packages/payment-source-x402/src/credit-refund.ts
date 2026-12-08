@@ -7,7 +7,7 @@ export type X402CreditReservation = {
 	amount: bigint;
 };
 
-export type X402CreditRefundResult = 'none' | 'pinned' | 'fallback' | 'missing';
+type X402CreditRefundResult = 'none' | 'pinned' | 'fallback' | 'missing';
 
 /**
  * Put a usage-credit reservation back on the key's ledger. Shared by the signing-failure

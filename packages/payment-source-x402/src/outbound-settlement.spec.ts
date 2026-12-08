@@ -4,17 +4,15 @@ import { base } from 'viem/chains';
 
 type AnyMock = jest.Mock<(...args: any[]) => any>;
 
+const mockGroupBy = jest.fn() as AnyMock;
 const mockFindMany = jest.fn() as AnyMock;
 const mockAttemptUpdateMany = jest.fn() as AnyMock;
-const mockSettlementFindUnique = jest.fn() as AnyMock;
-const mockSettlementCreate = jest.fn() as AnyMock;
 const mockUnitValueUpdateMany = jest.fn() as AnyMock;
 const mockUnitValueFindFirst = jest.fn() as AnyMock;
 const mockBuildPublicClient = jest.fn() as AnyMock;
 
 const prismaMock = {
-	x402PaymentAttempt: { findMany: mockFindMany, updateMany: mockAttemptUpdateMany },
-	x402Settlement: { findUnique: mockSettlementFindUnique, create: mockSettlementCreate },
+	x402PaymentAttempt: { groupBy: mockGroupBy, findMany: mockFindMany, updateMany: mockAttemptUpdateMany },
 	unitValue: { updateMany: mockUnitValueUpdateMany, findFirst: mockUnitValueFindFirst },
 	$transaction: jest.fn((callback: (tx: unknown) => unknown) => callback(prismaMock)),
 };
@@ -35,9 +33,12 @@ jest.unstable_mockModule('./internal', () => ({ assertRpcServesDeclaredChain: je
 const { resolveExpiredX402OutboundPayments } = await import('./outbound-settlement');
 
 const WALLET = '0xc05cff3bcd177b24898874eaa0d92b5eb4df2499';
+const PAY_TO = '0xf08e0d1dc12420e22122e630e5bd4b2a1d2b43b2';
 const USDC_BASE = '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913';
+const PERMIT2 = '0x000000000022D473030F116dDEE9F6B43aC78BA3';
 const NONCE = '0x' + 'ab'.repeat(32);
 const VALID_BEFORE_S = 1_800_000_000;
+const BASE_NETWORK = { id: 'net-1', caip2Id: 'eip155:8453', rpcUrl: 'https://rpc.invalid', displayName: 'Base' };
 
 function attempt(overrides: Record<string, unknown> = {}) {
 	return {
@@ -46,39 +47,47 @@ function attempt(overrides: Record<string, unknown> = {}) {
 		apiKeyId: 'key-1',
 		asset: USDC_BASE,
 		amount: 3000n,
-		payTo: '0xf08e0d1dc12420e22122e630e5bd4b2a1d2b43b2',
+		payTo: PAY_TO,
 		paymentPayloadHash: 'hash-1',
 		supportedPaymentSourceId: null,
 		registryRequestId: null,
 		reservedCreditUnit: `eip155:8453:${USDC_BASE}`,
 		reservedCreditRowId: 'credit-row-1',
+		authorizationMethod: 'eip3009',
 		authorizationNonce: NONCE,
 		authorizationValidBefore: new Date(VALID_BEFORE_S * 1000),
-		Network: { id: 'net-1', caip2Id: 'eip155:8453', rpcUrl: 'https://rpc.invalid', displayName: 'Base' },
+		Network: BASE_NETWORK,
 		EvmWallet: { address: WALLET },
 		...overrides,
 	};
 }
 
-function fakeChain({ finalizedTs, used }: { finalizedTs: number; used: boolean }) {
+function fakeChain({ finalizedTs, used }: { finalizedTs: number; used: boolean | ((args: any) => unknown) }) {
 	return {
 		getBlock: jest.fn(async (args: { blockNumber?: bigint }) =>
 			args.blockNumber == null
 				? { number: 1_000_000n, timestamp: BigInt(finalizedTs) }
 				: { number: args.blockNumber, timestamp: BigInt(finalizedTs) - 2_000n },
 		),
-		readContract: jest.fn(async (_args: unknown) => used),
-		getLogs: jest.fn(async () => [{ transactionHash: '0xsettled' }]),
+		readContract: jest.fn(async (args: any) => (typeof used === 'function' ? used(args) : used)),
+		getLogs: jest.fn(async (_args: unknown) => [{ transactionHash: '0xsettled', args: { value: 3000n } }]),
 	};
+}
+
+// One network with the given attempts; findMany serves them once, then an empty page.
+function pending(...attempts: Array<ReturnType<typeof attempt>>) {
+	const networkIds = [...new Set(attempts.map((a) => a.Network.id))];
+	mockGroupBy.mockResolvedValue(networkIds.map((networkId) => ({ networkId })));
+	mockFindMany.mockImplementation(async (args: any) =>
+		args.where.OR == null ? attempts.filter((a) => a.Network.id === args.where.networkId) : [],
+	);
 }
 
 describe('resolveExpiredX402OutboundPayments', () => {
 	beforeEach(() => {
 		jest.clearAllMocks();
-		mockFindMany.mockResolvedValue([attempt()]);
+		pending(attempt());
 		mockAttemptUpdateMany.mockResolvedValue({ count: 1 });
-		mockSettlementFindUnique.mockResolvedValue(null);
-		mockSettlementCreate.mockResolvedValue({});
 		mockUnitValueUpdateMany.mockResolvedValue({ count: 1 });
 	});
 
@@ -103,21 +112,54 @@ describe('resolveExpiredX402OutboundPayments', () => {
 			data: { amount: { increment: 3000n } },
 		});
 		expect(webhooks).toEqual([
-			expect.objectContaining({ attemptId: 'attempt-1', success: false, payer: WALLET, txHash: null }),
+			expect.objectContaining({
+				attemptId: 'attempt-1',
+				direction: 'OutboundPayment',
+				success: false,
+				payer: WALLET,
+				txHash: null,
+			}),
 		]);
 	});
 
-	it('marks a used authorization Settled with its tx hash and refunds nothing', async () => {
+	it('marks a used authorization Settled with its tx hash on the attempt and refunds nothing', async () => {
 		mockBuildPublicClient.mockResolvedValue(fakeChain({ finalizedTs: VALID_BEFORE_S + 60, used: true }));
 
 		const webhooks = await resolveExpiredX402OutboundPayments();
 
-		expect(mockAttemptUpdateMany).toHaveBeenCalledWith(expect.objectContaining({ data: { status: 'Settled' } }));
-		expect(mockSettlementCreate).toHaveBeenCalledWith({
-			data: expect.objectContaining({ paymentAttemptId: 'attempt-1', txHash: '0xsettled', success: true }),
-		});
+		// No X402Settlement row: those record inbound income, and the prisma mock has no such model.
+		expect(mockAttemptUpdateMany).toHaveBeenCalledWith(
+			expect.objectContaining({ data: { status: 'Settled', settlementTxHash: '0xsettled' } }),
+		);
 		expect(mockUnitValueUpdateMany).not.toHaveBeenCalled();
 		expect(webhooks).toEqual([expect.objectContaining({ success: true, txHash: '0xsettled' })]);
+	});
+
+	it('reads a Permit2 nonce from the Permit2 bitmap: unused bit -> Failed', async () => {
+		// nonce 513 = word 2, bit 1. Bit 0 set in the word must not count as this nonce.
+		pending(attempt({ authorizationMethod: 'permit2', authorizationNonce: '513' }));
+		const chain = fakeChain({ finalizedTs: VALID_BEFORE_S + 60, used: () => 0b01n });
+		mockBuildPublicClient.mockResolvedValue(chain);
+
+		const webhooks = await resolveExpiredX402OutboundPayments();
+
+		expect(chain.readContract).toHaveBeenCalledWith(
+			expect.objectContaining({ address: PERMIT2, functionName: 'nonceBitmap', args: [WALLET, 2n] }),
+		);
+		expect(webhooks).toEqual([expect.objectContaining({ success: false })]);
+		expect(mockUnitValueUpdateMany).toHaveBeenCalledTimes(1);
+	});
+
+	it('reads a Permit2 nonce from the Permit2 bitmap: set bit -> Settled via the Transfer log', async () => {
+		pending(attempt({ authorizationMethod: 'permit2', authorizationNonce: '513' }));
+		const chain = fakeChain({ finalizedTs: VALID_BEFORE_S + 60, used: () => 0b10n });
+		mockBuildPublicClient.mockResolvedValue(chain);
+
+		const webhooks = await resolveExpiredX402OutboundPayments();
+
+		expect(chain.getLogs).toHaveBeenCalledWith(expect.objectContaining({ args: { from: WALLET, to: PAY_TO } }));
+		expect(webhooks).toEqual([expect.objectContaining({ success: true, txHash: '0xsettled' })]);
+		expect(mockUnitValueUpdateMany).not.toHaveBeenCalled();
 	});
 
 	it('leaves the attempt alone until the finalized chain is past validBefore', async () => {
@@ -139,7 +181,7 @@ describe('resolveExpiredX402OutboundPayments', () => {
 	});
 
 	it('refunds nothing for an unlimited key but still resolves the attempt', async () => {
-		mockFindMany.mockResolvedValue([attempt({ reservedCreditUnit: null, reservedCreditRowId: null })]);
+		pending(attempt({ reservedCreditUnit: null, reservedCreditRowId: null }));
 		mockBuildPublicClient.mockResolvedValue(fakeChain({ finalizedTs: VALID_BEFORE_S + 60, used: false }));
 
 		expect(await resolveExpiredX402OutboundPayments()).toHaveLength(1);
@@ -147,20 +189,54 @@ describe('resolveExpiredX402OutboundPayments', () => {
 		expect(mockUnitValueFindFirst).not.toHaveBeenCalled();
 	});
 
-	it('skips the network without throwing when the RPC is down', async () => {
-		mockBuildPublicClient.mockResolvedValue({
-			getBlock: jest.fn(async () => {
-				throw new Error('rpc down');
-			}),
+	it('resolves the next attempt when one read throws', async () => {
+		pending(attempt({ id: 'stuck', asset: '0x' + '11'.repeat(20) }), attempt({ id: 'good' }));
+		const chain = fakeChain({
+			finalizedTs: VALID_BEFORE_S + 60,
+			used: (args: any) => {
+				if (args.address !== USDC_BASE) throw new Error('execution reverted');
+				return false;
+			},
 		});
+		mockBuildPublicClient.mockResolvedValue(chain);
 
-		await expect(resolveExpiredX402OutboundPayments()).resolves.toEqual([]);
-		expect(mockAttemptUpdateMany).not.toHaveBeenCalled();
+		expect(await resolveExpiredX402OutboundPayments()).toEqual([expect.objectContaining({ attemptId: 'good' })]);
+	});
+
+	it('resolves a healthy network when another network RPC is down', async () => {
+		const otherNetwork = { ...BASE_NETWORK, id: 'net-dead', caip2Id: 'eip155:1' };
+		pending(attempt({ id: 'dead', Network: otherNetwork }), attempt({ id: 'good' }));
+		const healthy = fakeChain({ finalizedTs: VALID_BEFORE_S + 60, used: false });
+		mockBuildPublicClient.mockImplementation(async (network: any) =>
+			network.id === 'net-dead'
+				? {
+						getBlock: jest.fn(async (_args: unknown) => {
+							throw new Error('rpc down');
+						}),
+					}
+				: healthy,
+		);
+
+		expect(await resolveExpiredX402OutboundPayments()).toEqual([expect.objectContaining({ attemptId: 'good' })]);
+	});
+
+	it('pages past a full page of attempts on one network', async () => {
+		const firstPage = Array.from({ length: 100 }, (_, i) => attempt({ id: `a-${String(i).padStart(3, '0')}` }));
+		mockGroupBy.mockResolvedValue([{ networkId: 'net-1' }]);
+		mockFindMany.mockImplementation(async (args: any) =>
+			args.where.OR == null ? firstPage : args.where.OR[1].id.gt === 'a-099' ? [attempt({ id: 'b-000' })] : [],
+		);
+		mockBuildPublicClient.mockResolvedValue(fakeChain({ finalizedTs: VALID_BEFORE_S + 60, used: false }));
+
+		const webhooks = await resolveExpiredX402OutboundPayments();
+
+		expect(webhooks).toHaveLength(101);
+		expect(webhooks[webhooks.length - 1]).toEqual(expect.objectContaining({ attemptId: 'b-000' }));
 	});
 });
 
-// Opt-in: reads Base mainnet. The nonce is from a real settled payment (tx 0x8c8791e6…, block
-// 67794466), so this proves the ABI, the finalized read and the log lookup against the chain.
+// Opt-in: reads Base mainnet. The EIP-3009 nonce is from a real settled payment (tx 0x8c8791e6…,
+// block 67794466), so this proves the ABIs, the finalized read and the log lookup on the chain.
 const baseRpcUrl = process.env.X402_OUTBOUND_BASE_RPC_URL;
 const describeBase = baseRpcUrl == null ? describe.skip : describe;
 
@@ -176,33 +252,44 @@ describeBase('resolveExpiredX402OutboundPayments against Base mainnet', () => {
 		const block = await client.getBlock({ blockNumber: 67794466n });
 		createdAt = new Date(Number(block.timestamp - 5n) * 1000);
 		mockAttemptUpdateMany.mockResolvedValue({ count: 1 });
-		mockSettlementFindUnique.mockResolvedValue(null);
-		mockSettlementCreate.mockResolvedValue({});
 		mockUnitValueUpdateMany.mockResolvedValue({ count: 1 });
 	});
 
-	it('finds the used nonce settled, with its tx hash', async () => {
-		mockFindMany.mockResolvedValue([
+	it('finds the used EIP-3009 nonce settled, with its tx hash', async () => {
+		pending(
 			attempt({
 				createdAt,
 				authorizationNonce: settledNonce,
 				authorizationValidBefore: new Date(createdAt.getTime() + 300_000),
 			}),
-		]);
+		);
 
 		const webhooks = await resolveExpiredX402OutboundPayments();
 
 		expect(webhooks).toEqual([expect.objectContaining({ success: true, txHash: settledTx })]);
 	}, 60_000);
 
-	it('finds a never-used nonce unsettled', async () => {
-		mockFindMany.mockResolvedValue([
-			attempt({ createdAt, authorizationValidBefore: new Date(createdAt.getTime() + 300_000) }),
-		]);
+	it('finds a never-used EIP-3009 nonce unsettled', async () => {
+		pending(attempt({ createdAt, authorizationValidBefore: new Date(createdAt.getTime() + 300_000) }));
 
 		const webhooks = await resolveExpiredX402OutboundPayments();
 
 		expect(webhooks).toEqual([expect.objectContaining({ success: false })]);
 		expect(mockUnitValueUpdateMany).toHaveBeenCalledTimes(1);
+	}, 60_000);
+
+	it('reads the real Permit2 bitmap and finds a never-used nonce unsettled', async () => {
+		pending(
+			attempt({
+				createdAt,
+				authorizationMethod: 'permit2',
+				authorizationNonce: (2n ** 200n + 7n).toString(),
+				authorizationValidBefore: new Date(createdAt.getTime() + 300_000),
+			}),
+		);
+
+		const webhooks = await resolveExpiredX402OutboundPayments();
+
+		expect(webhooks).toEqual([expect.objectContaining({ success: false })]);
 	}, 60_000);
 });
