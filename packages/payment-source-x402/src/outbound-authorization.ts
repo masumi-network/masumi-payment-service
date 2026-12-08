@@ -174,10 +174,20 @@ async function findLogInRange(
 	const nonceWord = authorization.nonce.toString(16).padStart(64, '0');
 	for (const log of logs) {
 		if (log.args.value !== transfer.amount || log.transactionHash == null) continue;
-		const tx = await client.getTransaction({ hash: log.transactionHash });
-		if (tx.input.toLowerCase().includes(nonceWord)) return log.transactionHash;
+		// One unreadable candidate must not hide the matching one behind it.
+		const tx = await client.getTransaction({ hash: log.transactionHash }).catch(() => null);
+		if (tx != null && calldataHasWord(tx.input, nonceWord)) return log.transactionHash;
 	}
 	return null;
+}
+
+// ABI arguments are 32-byte words after the 4-byte selector; compare whole words only.
+function calldataHasWord(input: string, word: string): boolean {
+	const data = input.toLowerCase();
+	for (let offset = 10; offset + 64 <= data.length; offset += 64) {
+		if (data.slice(offset, offset + 64) === word) return true;
+	}
+	return false;
 }
 
 /** Best-effort lookup of the tx that used the authorization. Null when not found or on RPC error. */

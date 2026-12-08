@@ -160,9 +160,11 @@ describe('resolveExpiredX402OutboundPayments', () => {
 				{ transactionHash: '0xotherpayment', args: { value: 3000n } },
 				{ transactionHash: '0xsettled', args: { value: 3000n } },
 			]),
-			getTransaction: jest.fn(async ({ hash }: { hash: string }) => ({
-				input: '0xdeadbeef' + (hash === '0xsettled' ? '201' : '202').padStart(64, '0'),
-			})),
+			// The other payment's tx is not readable on this RPC: that must not hide the match.
+			getTransaction: jest.fn(async ({ hash }: { hash: string }) => {
+				if (hash !== '0xsettled') throw new Error('transaction not found');
+				return { input: '0xdeadbeef' + '201'.padStart(64, '0') };
+			}),
 		};
 		mockBuildPublicClient.mockResolvedValue(chain);
 
