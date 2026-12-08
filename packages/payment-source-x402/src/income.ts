@@ -71,9 +71,10 @@ function isPendingIncome(attempt: {
 
 /**
  * Only inbound settles count. OutboundPayment (Masumi hire) Verified only means an
- * authorization was signed and handed to the caller; nothing tracks whether the seller
- * settled it, and any pay-scoped key could sign one to an agent's payTo. x402 has no
- * refunds, and Failed attempts moved no funds, so nothing is classified as refunded.
+ * authorization was signed and handed to the caller (the outbound settlement check
+ * resolves it from the chain later), and any pay-scoped key could sign one to an agent's
+ * payTo. x402 has no refunds, and Failed attempts moved no funds, so nothing is
+ * classified as refunded.
  */
 export function classifyX402AttemptForEarnings(attempt: {
 	direction: X402PaymentDirection;
