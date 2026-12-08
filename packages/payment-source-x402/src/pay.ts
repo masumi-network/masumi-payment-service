@@ -1,6 +1,7 @@
 import createHttpError from 'http-errors';
 import { encodePaymentSignatureHeader } from '@x402/core/http';
-import type { PaymentRequired, PaymentRequirements } from '@x402/core/types';
+import type { PaymentPayload, PaymentRequired, PaymentRequirements } from '@x402/core/types';
+import type { ExactEIP3009Payload } from '@x402/evm';
 import { appendPaymentIdentifierToExtensions, PAYMENT_IDENTIFIER } from '@x402/extensions/payment-identifier';
 import {
 	X402CounterpartyRole,
@@ -14,6 +15,7 @@ import { logger } from '@masumi/payment-core/logger';
 import { isAllowedCaip2Network } from '@masumi/payment-core/network';
 import { POSTGRES_BIGINT_MAX } from '@masumi/payment-core/payment-source';
 import { readAssetAmount } from './balance';
+import { restoreX402ReservedCredits, type X402CreditReservation } from './credit-refund';
 import { getClientForWallet } from './facilitator';
 import {
 	getManagedWalletOrThrow,
@@ -148,6 +150,8 @@ async function reserveCreditsForAttempt({
 				asset,
 				amount,
 				payTo,
+				reservedCreditUnit: creditRowId != null ? creditUnit : null,
+				reservedCreditRowId: creditRowId,
 			},
 			select: { id: true },
 		});
@@ -163,87 +167,49 @@ async function reserveCreditsForAttempt({
  * committed, so a failure there leaves an attempt that is marked Failed with no
  * payment made — the key's usage credits may not stay debited for it.
  */
-async function refundReservation(
-	reservation: {
-		apiKeyId: string;
-		creditUnit: string | null;
-		creditRowId: string | null;
-		amount: bigint;
-	} | null,
-) {
+async function refundReservation(reservation: X402CreditReservation | null) {
 	if (reservation == null) return;
-	// An unlimited key debited no credits, so there is nothing to restore. Without
-	// this a signing failure would permanently burn the key's credits for a payment
-	// that never happened.
-	//
 	// May not throw out of here: a propagated error would skip the caller's
 	// Failed-status update and replace the original signing error with a transient
 	// DB one — leaving the attempt open AND the ledger debited with no trace.
 	// Failures are logged with full context for manual reconciliation instead.
-	//
-	// Pinned to the row the reservation actually debited. Matching on
-	// (apiKeyId, unit) instead would credit whichever row holds that unit now — so
-	// an admin credit reset between debit and refund would inflate the replacement
-	// balance by an amount that was never spent from it.
-	if (reservation.creditRowId != null && reservation.creditUnit != null) {
-		try {
-			const result = await prisma.unitValue.updateMany({
-				where: { id: reservation.creditRowId },
-				data: { amount: { increment: reservation.amount } },
-			});
-			if (result.count !== 1) {
-				// The pinned row is gone. Credit the key's current row for the same unit
-				// instead of dropping the refund: the debit really did reduce this key's
-				// balance for this unit, so the amount is owed to it wherever that balance
-				// now lives (a Cardano purchase consolidating duplicates, or an admin
-				// rewriting the unit, can retire the id). Scoped to (apiKeyId, unit) so it
-				// can never credit another key or another asset.
-				//
-				// Resolved to ONE row id first. Incrementing on (apiKeyId, unit) directly
-				// would credit EVERY row for that unit, and the ledger permits duplicates
-				// (which is why the reservation above consolidates them), so a two-row unit
-				// would be refunded twice — silently widening the only spend cap this key
-				// has. The count check below cannot undo that: the write already landed.
-				const replacement = await prisma.unitValue.findFirst({
-					where: { apiKeyId: reservation.apiKeyId, unit: reservation.creditUnit },
-					orderBy: { id: 'asc' },
-					select: { id: true },
-				});
-				const fallback = replacement
-					? await prisma.unitValue.updateMany({
-							where: { id: replacement.id },
-							data: { amount: { increment: reservation.amount } },
-						})
-					: { count: 0 };
-				if (fallback.count === 1) {
-					logger.warn('x402 usage-credit refund fell back to the current row for the unit (debited row retired)', {
-						apiKeyId: '[REDACTED]',
-						unit: reservation.creditUnit,
-						creditRowId: reservation.creditRowId,
-						amount: reservation.amount.toString(),
-					});
-				} else {
-					logger.error('x402 usage-credit refund failed: no row for the debited unit — needs reconciliation', {
-						apiKeyId: '[REDACTED]',
-						unit: reservation.creditUnit,
-						creditRowId: reservation.creditRowId,
-						matchedRows: fallback.count,
-						amount: reservation.amount.toString(),
-					});
-				}
-			}
-		} catch (error) {
-			logger.error('x402 usage-credit refund threw; credits remain debited — needs manual reconciliation', {
-				apiKeyId: '[REDACTED]',
-				unit: reservation.creditUnit,
-				creditRowId: reservation.creditRowId,
-				amount: reservation.amount.toString(),
-				error,
-			});
+	const context = {
+		apiKeyId: '[REDACTED]',
+		unit: reservation.creditUnit,
+		creditRowId: reservation.creditRowId,
+		amount: reservation.amount.toString(),
+	};
+	try {
+		const result = await restoreX402ReservedCredits(prisma, reservation);
+		if (result === 'fallback') {
+			logger.warn('x402 usage-credit refund fell back to the current row for the unit (debited row retired)', context);
+		} else if (result === 'missing') {
+			logger.error('x402 usage-credit refund failed: no row for the debited unit — needs reconciliation', context);
 		}
+	} catch (error) {
+		logger.error('x402 usage-credit refund threw; credits remain debited — needs manual reconciliation', {
+			...context,
+			error,
+		});
 	}
 }
 
+// The largest instant a JS Date (and so a Postgres timestamp via Prisma) can hold.
+const MAX_DATE_MS = 8.64e15;
+
+// The EIP-3009 nonce and expiry the outbound settlement check reads. Permit2 payloads carry
+// neither, so they stay null and the check leaves those attempts alone.
+function authorizationColumns(paymentPayload: PaymentPayload) {
+	const authorization = (paymentPayload.payload as Partial<ExactEIP3009Payload> | undefined)?.authorization;
+	if (typeof authorization?.nonce !== 'string' || !/^\d+$/.test(authorization.validBefore ?? '')) return {};
+	const inner = { authorization };
+	const validBeforeMs = BigInt(inner.authorization.validBefore) * 1000n;
+	if (validBeforeMs > BigInt(MAX_DATE_MS)) return {};
+	return {
+		authorizationNonce: inner.authorization.nonce.toLowerCase(),
+		authorizationValidBefore: new Date(Number(validBeforeMs)),
+	};
+}
 /**
  * Credit-ledger unit for an EVM asset. Chain-qualified because the same token
  * contract address exists on multiple chains, and a credit balance must not be
@@ -412,6 +378,7 @@ export async function createX402Payment({
 				paymentPayloadHash,
 				paymentPayload: encryptPaymentPayloadForStorage(paymentPayload),
 				paymentIdentifier: identifier.id,
+				...authorizationColumns(paymentPayload),
 			},
 		});
 

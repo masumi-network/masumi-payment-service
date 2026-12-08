@@ -150,13 +150,13 @@ const x402PaymentEventData = z.object({
 const x402PaymentSettledPayloadSchema = createWebhookPayloadSchema(
 	z.literal('X402_PAYMENT_SETTLED'),
 	x402PaymentEventData,
-	'Emitted when an inbound x402 payment is settled on-chain',
+	'Emitted when an x402 payment is settled on-chain: an inbound settle, or an outbound payment whose authorization the seller used',
 );
 
 const x402PaymentFailedPayloadSchema = createWebhookPayloadSchema(
 	z.literal('X402_PAYMENT_FAILED'),
 	x402PaymentEventData,
-	'Emitted when an inbound x402 settlement fails',
+	'Emitted when an x402 settlement fails: an inbound settle, or an outbound payment whose authorization expired unused',
 );
 
 const x402WalletLowBalancePayloadSchema = createWebhookPayloadSchema(

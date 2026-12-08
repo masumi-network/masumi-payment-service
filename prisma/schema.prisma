@@ -737,6 +737,16 @@ model X402PaymentAttempt {
   paymentIdentifier        String?
   errorReason              String?
   errorMessage             String?
+  // Outbound only: the usage-credit unit and row the payment reserved against the key's spend
+  // cap. Null when the key was not usage limited (nothing was debited) and on legacy rows. The
+  // outbound settlement check reads these to give the reservation back when the authorization
+  // expires unused, long after the request that reserved it has returned.
+  reservedCreditUnit       String?
+  reservedCreditRowId      String?
+  // Outbound EIP-3009 only: the signed authorization's nonce and expiry, kept in clear (neither
+  // can move funds) so the settlement check can find expired attempts without decrypting payloads.
+  authorizationNonce       String?
+  authorizationValidBefore DateTime?
   ApiKey                   ApiKey                  @relation(fields: [apiKeyId], references: [id], onDelete: Cascade)
   Network                  X402Network             @relation(fields: [networkId], references: [id], onDelete: Restrict)
   EvmWallet                X402EvmWallet?          @relation(fields: [evmWalletId], references: [id], onDelete: Restrict)
