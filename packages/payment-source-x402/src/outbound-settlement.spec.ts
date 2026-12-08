@@ -154,8 +154,8 @@ describe('resolveExpiredX402OutboundPayments', () => {
 		pending(attempt({ authorizationMethod: 'permit2', authorizationNonce: '513' }));
 		const chain = {
 			...fakeChain({ finalizedTs: VALID_BEFORE_S + 60, used: () => 0b10n }),
-			// The buyer paid this seller the same price twice in the window: only the second tx
-			// spent nonce 513 (0x201).
+			// Four equal transfers to this seller in the window: only the last tx spent nonce 513
+			// (0x201). The ones before it are unreadable, misaligned or without calldata.
 			getLogs: jest.fn(async (_args: unknown) => [
 				{ transactionHash: '0xotherpayment', args: { value: 3000n } },
 				{ transactionHash: '0xmisaligned', args: { value: 3000n } },
