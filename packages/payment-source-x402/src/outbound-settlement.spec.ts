@@ -150,9 +150,20 @@ describe('resolveExpiredX402OutboundPayments', () => {
 		expect(mockUnitValueUpdateMany).toHaveBeenCalledTimes(1);
 	});
 
-	it('reads a Permit2 nonce from the Permit2 bitmap: set bit -> Settled via the Transfer log', async () => {
+	it('reads a Permit2 nonce from the Permit2 bitmap: set bit -> Settled via the tx that carries the nonce', async () => {
 		pending(attempt({ authorizationMethod: 'permit2', authorizationNonce: '513' }));
-		const chain = fakeChain({ finalizedTs: VALID_BEFORE_S + 60, used: () => 0b10n });
+		const chain = {
+			...fakeChain({ finalizedTs: VALID_BEFORE_S + 60, used: () => 0b10n }),
+			// The buyer paid this seller the same price twice in the window: only the second tx
+			// spent nonce 513 (0x201).
+			getLogs: jest.fn(async (_args: unknown) => [
+				{ transactionHash: '0xotherpayment', args: { value: 3000n } },
+				{ transactionHash: '0xsettled', args: { value: 3000n } },
+			]),
+			getTransaction: jest.fn(async ({ hash }: { hash: string }) => ({
+				input: '0xdeadbeef' + (hash === '0xsettled' ? '201' : '202').padStart(64, '0'),
+			})),
+		};
 		mockBuildPublicClient.mockResolvedValue(chain);
 
 		const webhooks = await resolveExpiredX402OutboundPayments();
@@ -292,4 +303,30 @@ describeBase('resolveExpiredX402OutboundPayments against Base mainnet', () => {
 
 		expect(webhooks).toEqual([expect.objectContaining({ success: false })]);
 	}, 60_000);
+
+	it('picks the Permit2 tx that spent the nonce among equal transfers to the same payee', async () => {
+		// Real x402 Permit2 settlement (block 67785307). The same payer sent this payee the same
+		// amount many times around it, so only the calldata nonce tells the txs apart.
+		const settledAtMs = 1_796_747_437_000;
+		pending(
+			attempt({
+				createdAt: new Date(settledAtMs - 120_000),
+				amount: 1000n,
+				payTo: '0x47D63bf8C32186Bf279D10355c9c6194469e0606',
+				authorizationMethod: 'permit2',
+				authorizationNonce: '52889052775314332465141814119994563303264064858776385671871861080658983505685',
+				authorizationValidBefore: new Date(settledAtMs + 60_000),
+				EvmWallet: { address: '0x28835900229Dd1956e37A5081eC1C2330B385902' },
+			}),
+		);
+
+		const webhooks = await resolveExpiredX402OutboundPayments();
+
+		expect(webhooks).toEqual([
+			expect.objectContaining({
+				success: true,
+				txHash: '0xed0e3fa3b5d97ba3204da2c1e8d5e5a6315fef013fa18185fdba788a8a46b10d',
+			}),
+		]);
+	}, 120_000);
 });

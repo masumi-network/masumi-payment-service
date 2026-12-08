@@ -17,8 +17,9 @@ const UINT256_MAX = 2n ** 256n - 1n;
 
 // The seller can only have used the authorization between the attempt's creation and its
 // expiry, so the tx-hash search covers that window (plus slack for clock skew) and no more.
-// Public RPCs refuse wide eth_getLogs ranges, so it runs in small chunks with a hard cap. The hash
-// is a best-effort extra: the used-nonce read is the proof, and a miss records null.
+// Public RPCs refuse wide eth_getLogs ranges, so it runs in small chunks with a hard cap. The cap
+// scans forward from creation only (about 13 minutes of Base blocks), so a seller that settles
+// later records a null hash. The hash is a best-effort extra: the used-nonce read is the proof.
 const LOG_WINDOW_SLACK_SECONDS = 60;
 const LOG_CHUNK_BLOCKS = 200n;
 const MAX_LOG_CHUNKS = 20;
@@ -159,8 +160,9 @@ async function findLogInRange(
 		});
 		return logs[0]?.transactionHash ?? null;
 	}
-	// Permit2 emits no per-nonce event on a signature transfer; the token's Transfer from the
-	// payer to the payee for the exact amount identifies the tx.
+	// Permit2 emits no per-nonce event on a signature transfer. A Transfer from the payer to the
+	// payee for the exact amount narrows the candidates, but a buyer that pays one seller the same
+	// price twice produces several, so a candidate counts only when its calldata carries the nonce.
 	if (transfer.payTo == null) return null;
 	const logs = await client.getLogs({
 		address: transfer.asset,
@@ -169,7 +171,13 @@ async function findLogInRange(
 		fromBlock,
 		toBlock,
 	});
-	return logs.find((log) => log.args.value === transfer.amount)?.transactionHash ?? null;
+	const nonceWord = authorization.nonce.toString(16).padStart(64, '0');
+	for (const log of logs) {
+		if (log.args.value !== transfer.amount || log.transactionHash == null) continue;
+		const tx = await client.getTransaction({ hash: log.transactionHash });
+		if (tx.input.toLowerCase().includes(nonceWord)) return log.transactionHash;
+	}
+	return null;
 }
 
 /** Best-effort lookup of the tx that used the authorization. Null when not found or on RPC error. */
