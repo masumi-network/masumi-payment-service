@@ -737,6 +737,21 @@ model X402PaymentAttempt {
   paymentIdentifier        String?
   errorReason              String?
   errorMessage             String?
+  // Outbound only: the usage-credit unit and row the payment reserved against the key's spend
+  // cap. Null when the key was not usage limited (nothing was debited) and on legacy rows. The
+  // outbound settlement check reads these to give the reservation back when the authorization
+  // expires unused, long after the request that reserved it has returned.
+  reservedCreditUnit       String?
+  reservedCreditRowId      String?
+  // Outbound only: the signed authorization's method ('eip3009' or 'permit2'), nonce (0x bytes32
+  // for EIP-3009, a decimal uint256 for Permit2) and expiry, kept in clear (none can move funds)
+  // so the settlement check can find expired attempts without decrypting payloads.
+  authorizationMethod      String?
+  authorizationNonce       String?
+  authorizationValidBefore DateTime?
+  // Outbound only: the tx that used the authorization, once the settlement check finds it.
+  // Outbound attempts own no X402Settlement row: those rows record this node's inbound income.
+  settlementTxHash         String?
   ApiKey                   ApiKey                  @relation(fields: [apiKeyId], references: [id], onDelete: Cascade)
   Network                  X402Network             @relation(fields: [networkId], references: [id], onDelete: Restrict)
   EvmWallet                X402EvmWallet?          @relation(fields: [evmWalletId], references: [id], onDelete: Restrict)
@@ -754,6 +769,7 @@ model X402PaymentAttempt {
   @@index([paymentIdentifier])
   @@index([networkId, asset])
   @@index([status, createdAt])
+  @@index([status, authorizationValidBefore])
   @@index([evmWalletId])
   @@index([counterpartyWalletId])
   // Settle dedup/crash-window guards look up attempts by paymentPayloadHash

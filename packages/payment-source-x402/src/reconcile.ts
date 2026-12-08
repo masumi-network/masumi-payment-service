@@ -43,6 +43,7 @@ function buildReconciliationWebhook(attempt: ReconciliationAttempt, success: boo
 	}
 	return {
 		attemptId: attempt.id,
+		direction: X402PaymentDirection.InboundSettle,
 		paymentPayloadHash: attempt.paymentPayloadHash,
 		supportedPaymentSourceId: attempt.supportedPaymentSourceId,
 		registryRequestId: attempt.registryRequestId,

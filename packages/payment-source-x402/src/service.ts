@@ -663,6 +663,7 @@ export async function settleX402Payment({
 		// of the HTTP response schema; the route strips it before responding.
 		webhook: {
 			attemptId: attemptIdForSettle,
+			direction: X402PaymentDirection.InboundSettle,
 			paymentPayloadHash,
 			supportedPaymentSourceId,
 			registryRequestId: source.registryRequestId,

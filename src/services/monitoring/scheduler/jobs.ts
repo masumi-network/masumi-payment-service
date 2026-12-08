@@ -17,6 +17,7 @@ import {
 } from '@/services/wallets';
 import { webhookQueueService } from '@/services/webhooks';
 import { runX402LowBalanceMonitoringCycle } from '@/services/x402/low-balance-monitor';
+import { runX402OutboundSettlementCycle } from '@/services/x402/outbound-settlement-monitor';
 import type { JobDefinition } from '@/services/shared';
 import { checkHydraTransactions } from '@/services/hydra-tx-handler';
 import { reconcilePendingHydraCommits } from '@/services/hydra-commit-reconciliation';
@@ -41,6 +42,8 @@ import { isHydraInUse } from '@/services/hydra-usage';
 import { isPaymentSourceV1InUse, isPaymentSourceV2InUse } from '@/services/payment-source-usage';
 import { runHydraHostPauseCycle } from '@/services/hydra-host/pause';
 import { logger } from '@masumi/payment-core/logger';
+
+const X402_OUTBOUND_SETTLEMENT_INTERVAL_MS = 60_000;
 
 /** A stuck round alerts after ten minutes, so once a minute is plenty. */
 const HYDRA_SNAPSHOT_ROUND_WATCH_INTERVAL_MS = 60_000;
@@ -551,6 +554,15 @@ export const scheduledJobs: JobDefinition[] = [
 		startMessage: 'Starting x402 low balance monitoring',
 		finishMessage: 'Finished x402 low balance monitoring',
 		run: () => runX402LowBalanceMonitoringCycle(),
+	},
+	{
+		// Resolves outbound x402 payments once their authorization expires (Settled or Failed
+		// from the chain). A minute keeps credit refunds prompt without loading the RPC.
+		initialDelayMs: 3250,
+		intervalMs: X402_OUTBOUND_SETTLEMENT_INTERVAL_MS,
+		startMessage: 'Starting x402 outbound settlement check',
+		finishMessage: 'Finished x402 outbound settlement check',
+		run: () => runX402OutboundSettlementCycle(),
 	},
 	{
 		initialDelayMs: 50000,

@@ -487,10 +487,15 @@ describe('x402 service helpers', () => {
 					findMany: mockUnitValueFindMany,
 					// Only reached after a guarded decrement misses, to tell "row gone"
 					// (409, retryable) from "balance short" (402, terminal).
-					findFirst: mockUnitValueFindFirstAfterMiss,
+					// The refund fallback (ordered) goes to the refund mock, as below.
+					findFirst: (args: any) =>
+						args?.orderBy != null ? mockUnitValueRefundFindFirst(args) : mockUnitValueFindFirstAfterMiss(args),
 					count: mockUnitValueCount,
 					deleteMany: mockUnitValueDeleteMany,
-					updateMany: mockUnitValueUpdateMany,
+					// A failed signing refunds inside a transaction; route the increment to the refund
+					// mock so debit and refund stay distinguishable.
+					updateMany: (args: any) =>
+						args?.data?.amount?.increment != null ? mockUnitValueRefundUpdateMany(args) : mockUnitValueUpdateMany(args),
 				},
 				x402PaymentAttempt: {
 					create: async (args: any) =>
@@ -1810,12 +1815,107 @@ describe('x402 service helpers', () => {
 				}),
 			).rejects.toMatchObject({ status: 500, message: 'x402 payment signing failed' });
 
-			expect(mockX402PaymentAttemptUpdate).toHaveBeenCalledWith(
+			expect(mockX402PaymentAttemptUpdateMany).toHaveBeenCalledWith(
 				expect.objectContaining({
-					where: { id: 'attempt-outbound-1' },
+					where: { id: 'attempt-outbound-1', status: 'PaymentRequired' },
 					data: expect.objectContaining({ status: 'Failed', errorReason: 'x402_sign_failed' }),
 				}),
 			);
+		});
+
+		it('does not refund when the attempt already left PaymentRequired', async () => {
+			// The Verified write can commit while the client still sees an error. Then a signed
+			// authorization is out and the outbound settlement check resolves (and refunds) the
+			// attempt from the chain; refunding here as well would refund twice.
+			mockCreatePaymentPayload.mockRejectedValue(new Error('sign boom'));
+			mockX402PaymentAttemptUpdateMany.mockResolvedValue({ count: 0 });
+
+			await expect(
+				service.createX402Payment({
+					apiKeyId: 'api-key-1',
+					caip2NetworkLimit: [source.network],
+					evmWalletId: 'wallet-1',
+					paymentRequired,
+					usageLimited: true,
+				}),
+			).rejects.toMatchObject({ status: 500 });
+
+			expect(mockUnitValueRefundUpdateMany).not.toHaveBeenCalled();
+		});
+
+		it('records the EIP-3009 nonce and expiry the settlement check reads', async () => {
+			mockCreatePaymentPayload.mockResolvedValue({
+				...sdkPaymentPayload,
+				payload: {
+					signature: '0xabc',
+					authorization: { nonce: '0x' + 'AB'.repeat(32), value: requirements.amount, validBefore: '1800000000' },
+				},
+			});
+
+			await service.createX402Payment({
+				apiKeyId: 'api-key-1',
+				caip2NetworkLimit: [source.network],
+				evmWalletId: 'wallet-1',
+				paymentRequired,
+				usageLimited: false,
+			});
+
+			expect(mockX402PaymentAttemptUpdate).toHaveBeenCalledWith(
+				expect.objectContaining({
+					data: expect.objectContaining({
+						status: 'Verified',
+						authorizationMethod: 'eip3009',
+						authorizationNonce: '0x' + 'ab'.repeat(32),
+						authorizationValidBefore: new Date(1_800_000_000_000),
+					}),
+				}),
+			);
+		});
+
+		it('records the Permit2 nonce and deadline the settlement check reads', async () => {
+			mockCreatePaymentPayload.mockResolvedValue({
+				...sdkPaymentPayload,
+				payload: {
+					signature: '0xabc',
+					permit2Authorization: { nonce: '123456789', deadline: '1800000000', from: '0xaaaa' },
+				},
+			});
+
+			await service.createX402Payment({
+				apiKeyId: 'api-key-1',
+				caip2NetworkLimit: [source.network],
+				evmWalletId: 'wallet-1',
+				paymentRequired,
+				usageLimited: false,
+			});
+
+			expect(mockX402PaymentAttemptUpdate).toHaveBeenCalledWith(
+				expect.objectContaining({
+					data: expect.objectContaining({
+						authorizationMethod: 'permit2',
+						authorizationNonce: '123456789',
+						authorizationValidBefore: new Date(1_800_000_000_000),
+					}),
+				}),
+			);
+		});
+
+		it('refuses a forwarded requirement whose timeout exceeds the cap', async () => {
+			// The authorization (and its credit reservation) lives this long; a seller may not
+			// hold a key's credits for years.
+			await expect(
+				service.createX402Payment({
+					apiKeyId: 'api-key-1',
+					caip2NetworkLimit: [source.network],
+					evmWalletId: 'wallet-1',
+					paymentRequired: {
+						...paymentRequired,
+						accepts: [{ ...requirements, maxTimeoutSeconds: 86_401 }],
+					} as Parameters<typeof service.createX402Payment>[0]['paymentRequired'],
+					usageLimited: false,
+				}),
+			).rejects.toMatchObject({ status: 400 });
+			expect(mockCreatePaymentPayload).not.toHaveBeenCalled();
 		});
 
 		it('refunds the debited usage credits when signing throws', async () => {
@@ -1881,10 +1981,9 @@ describe('x402 service helpers', () => {
 			expect(mockUnitValueRefundUpdateMany).toHaveBeenCalledTimes(2);
 		});
 
-		it('still fails the attempt when the credit refund throws', async () => {
-			// The refund must not propagate a transient DB failure: that would skip the
-			// Failed-status update and mask the signing error, leaving the attempt open
-			// with no trace.
+		it('keeps the signing error when the credit refund throws', async () => {
+			// The refund must not propagate a transient DB failure: that would mask the signing
+			// error. Fail and refund share one transaction, so the DB rolls both back together.
 			mockCreatePaymentPayload.mockRejectedValue(new Error('sign boom'));
 			mockUnitValueRefundUpdateMany.mockRejectedValue(new Error('connection reset'));
 
@@ -1899,11 +1998,6 @@ describe('x402 service helpers', () => {
 			).rejects.toMatchObject({ status: 500, message: 'x402 payment signing failed' });
 
 			expect(mockUnitValueRefundUpdateMany).toHaveBeenCalled();
-			expect(mockX402PaymentAttemptUpdate).toHaveBeenCalledWith(
-				expect.objectContaining({
-					data: expect.objectContaining({ status: 'Failed', errorReason: 'x402_sign_failed' }),
-				}),
-			);
 		});
 
 		it('reports a vanished credit row as a retryable 409, not a terminal 402', async () => {
