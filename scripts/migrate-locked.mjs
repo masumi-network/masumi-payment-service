@@ -62,7 +62,7 @@ function connectionString(databaseUrl) {
 	return url.toString();
 }
 
-async function connect(databaseUrl) {
+async function connect(databaseUrl, shouldStop = () => false) {
 	const deadline = Date.now() + CONNECT_TIMEOUT_SECONDS * 1000;
 	for (let attempt = 1; ; attempt++) {
 		const client = new pg.Client({
@@ -70,6 +70,8 @@ async function connect(databaseUrl) {
 			// Never wait past the overall deadline on one attempt.
 			connectionTimeoutMillis: Math.max(1000, Math.min(10000, deadline - Date.now())),
 			keepAlive: true,
+			// A half-open session must not hang the heartbeat or the release.
+			query_timeout: 10000,
 			application_name: 'masumi-migrate-locked',
 		});
 		// A lost connection must not crash the process while migrate.sh runs.
@@ -87,6 +89,7 @@ async function connect(databaseUrl) {
 					`cannot connect to the database after ${attempt} attempts in ${CONNECT_TIMEOUT_SECONDS}s: ${error.message}`,
 				);
 			}
+			if (shouldStop()) throw new Error('stopped while connecting');
 			log(`database not reachable (attempt ${attempt}): ${error.message}; retrying`);
 			await sleep(POLL_MS);
 		}
@@ -118,42 +121,52 @@ async function acquireLock(client) {
 
 // The lock session is idle while migrate.sh runs. Ping it, so an idle-session
 // timeout or a NAT drop does not end it and release the lock mid-migration.
-// When the session is lost anyway, take the lock again on a new one; if another
-// container got it first, say so: its Prisma may then deadlock with this one.
+// When the session is lost anyway, take the lock again on a new one, and keep
+// trying while another container holds it: its Prisma may deadlock with ours.
 function holdLock(databaseUrl, initialClient) {
 	let client = initialClient;
+	let held = true;
 	let released = false;
-	let tick = Promise.resolve();
+	let warned = false;
 	const check = async () => {
 		if (released) return;
-		try {
-			await client.query('SELECT 1');
-		} catch (error) {
-			if (released) return;
-			log(`lost the migration lock session: ${error.message}; taking the lock again`);
-			await client.end().catch(() => {});
+		if (held) {
 			try {
-				const next = await connect(databaseUrl);
-				client = next;
-				// release() may have run while this one connected.
+				await client.query('SELECT 1');
+				return;
+			} catch (error) {
 				if (released) return;
-				if (!(await tryLock(next))) {
-					log('WARNING: another container took the migration lock while this one migrates');
-				}
-			} catch (reconnectError) {
-				log(`WARNING: cannot take the migration lock again: ${reconnectError.message}`);
+				log(`lost the migration lock session: ${error.message}; taking the lock again`);
+				held = false;
+				await client.end().catch(() => {});
 			}
+		}
+		try {
+			client = await connect(databaseUrl, () => released);
+			if (released) return;
+			held = await tryLock(client);
+			if (!held && !warned) {
+				log('WARNING: another container took the migration lock while this one migrates');
+				warned = true;
+			}
+			if (!held) await client.end().catch(() => {});
+		} catch (error) {
+			if (!released) log(`WARNING: cannot take the migration lock again: ${error.message}`);
 		}
 	};
 	// Chain the checks, so a slow reconnect never overlaps the next one.
+	let tick = Promise.resolve();
 	const timer = setInterval(() => {
-		tick = tick.then(check);
+		tick = tick.then(check).catch((error) => log(`heartbeat error: ${error.message}`));
 	}, POLL_MS);
 	return async () => {
 		released = true;
 		clearInterval(timer);
-		await tick;
+		// End the session first: that also fails a heartbeat stuck on it.
 		// Closing the session releases the advisory lock.
+		await client.end().catch(() => {});
+		await tick;
+		// A reconnect that finished meanwhile opened a new session.
 		await client.end().catch(() => {});
 	};
 }
@@ -182,12 +195,10 @@ async function main() {
 		return 1;
 	}
 
-	let stopSignal = null;
 	let child = null;
 	for (const signal of Object.keys(SIGNAL_EXIT)) {
 		process.on(signal, () => {
-			stopSignal = signal;
-			if (child) {
+			if (child && child.exitCode === null && child.signalCode === null) {
 				child.kill(signal);
 			} else {
 				log(`${signal} received, stopping`);

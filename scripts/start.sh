@@ -24,11 +24,12 @@ esac
 # Install the traps before the child starts, so no signal falls in between.
 migrate_pid=
 stopping=
-trap 'stopping=143; [ -n "$migrate_pid" ] && kill -TERM "$migrate_pid" 2>/dev/null' TERM
-trap 'stopping=130; [ -n "$migrate_pid" ] && kill -INT "$migrate_pid" 2>/dev/null' INT
+trap 'stopping=143; [ -n "$migrate_pid" ] && kill -TERM "$migrate_pid" 2>/dev/null || true' TERM
+trap 'stopping=130; [ -n "$migrate_pid" ] && kill -INT "$migrate_pid" 2>/dev/null || true' INT
 node scripts/migrate-locked.mjs &
 migrate_pid=$!
-if [ -n "$stopping" ]; then kill -TERM "$migrate_pid" 2>/dev/null || true; fi
+if [ "$stopping" = 130 ]; then kill -INT "$migrate_pid" 2>/dev/null || true; fi
+if [ "$stopping" = 143 ]; then kill -TERM "$migrate_pid" 2>/dev/null || true; fi
 status=0
 wait "$migrate_pid" || status=$?
 # wait returns early when a trapped signal arrives, so wait again until the

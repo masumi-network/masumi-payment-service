@@ -98,7 +98,7 @@ the app. You do not need a separate migrate step.
   The waiting containers poll the lock with short statements and stay idle in between, so they do not block a
   `CREATE INDEX CONCURRENTLY` migration.
 - When the database is not reachable yet, the container tries again every 2 seconds for up to
-  `MIGRATE_CONNECT_TIMEOUT_SECONDS` (default 60, plus up to 10 seconds for the last attempt), then stops with an error. A wrong password, an unknown user, or an
+  `MIGRATE_CONNECT_TIMEOUT_SECONDS` (default 60, plus about 3 seconds), then stops with an error. A wrong password, an unknown user, or an
   unknown database stops it at once.
 - A container waits for the lock for up to `MIGRATE_LOCK_TIMEOUT_SECONDS` (default 900, 15 minutes), then stops with
   an error. Increase it when a release contains a migration that runs longer.
