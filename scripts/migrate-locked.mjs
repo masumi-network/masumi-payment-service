@@ -122,29 +122,37 @@ async function acquireLock(client) {
 // container got it first, say so: its Prisma may then deadlock with this one.
 function holdLock(databaseUrl, initialClient) {
 	let client = initialClient;
-	let busy = false;
-	const timer = setInterval(async () => {
-		if (busy) return;
-		busy = true;
+	let released = false;
+	let tick = Promise.resolve();
+	const check = async () => {
+		if (released) return;
 		try {
 			await client.query('SELECT 1');
 		} catch (error) {
+			if (released) return;
 			log(`lost the migration lock session: ${error.message}; taking the lock again`);
 			await client.end().catch(() => {});
 			try {
-				client = await connect(databaseUrl);
-				if (!(await tryLock(client))) {
+				const next = await connect(databaseUrl);
+				client = next;
+				// release() may have run while this one connected.
+				if (released) return;
+				if (!(await tryLock(next))) {
 					log('WARNING: another container took the migration lock while this one migrates');
 				}
 			} catch (reconnectError) {
 				log(`WARNING: cannot take the migration lock again: ${reconnectError.message}`);
 			}
-		} finally {
-			busy = false;
 		}
+	};
+	// Chain the checks, so a slow reconnect never overlaps the next one.
+	const timer = setInterval(() => {
+		tick = tick.then(check);
 	}, POLL_MS);
 	return async () => {
+		released = true;
 		clearInterval(timer);
+		await tick;
 		// Closing the session releases the advisory lock.
 		await client.end().catch(() => {});
 	};
