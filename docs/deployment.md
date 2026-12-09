@@ -33,18 +33,18 @@ provided at container runtime, and frontend `NEXT_PUBLIC_*` values must be passe
    Do not pass backend secrets such as `DATABASE_URL`, `ENCRYPTION_KEY`, `ADMIN_KEY`, or Blockfrost server keys as
    build arguments.
 
-3. Apply the database migrations from the new image, before you start it:
+3. The container applies pending migrations each time it starts. See
+   [Migrations run on container start](#migrations-run-on-container-start).
+
+   On a new database only, migrate and seed it once before you start the container:
 
    ```
    docker run --rm --env-file .env masumi-payment-service sh scripts/migrate.sh
    ```
 
-   Do this for each new release. See [Apply migrations on each release](#apply-migrations-on-each-release).
-
-   On a new database, seed it once after this step, before you start the container. The release image cannot run
-   the seed, because it does not contain the workspace packages that `prisma/seed.ts` imports. Run the seed from a
-   checkout of the same tag or commit as the image, with the same `DATABASE_URL` and the seed variables listed
-   under Getting Started in the [README](../README.md):
+   Then run the seed. The release image cannot run the seed, because it does not contain the workspace packages
+   that `prisma/seed.ts` imports. Run the seed from a checkout of the same tag or commit as the image, with the same
+   `DATABASE_URL` and the seed variables listed under Getting Started in the [README](../README.md):
 
    ```
    pnpm run prisma:seed
@@ -85,46 +85,52 @@ provided at container runtime, and frontend `NEXT_PUBLIC_*` values must be passe
 
 Otherwise you can run the project locally by following the Quickstart guide in the [README](../README.md)
 
-## Apply migrations on each release
+## Migrations run on container start
 
-The release image contains `scripts/migrate.sh`. It runs `prisma migrate deploy` and exits non-zero on any failure,
-so a failed migration stops the release. It also stops with an error when `DATABASE_URL` is not set, or when the
-image contains no migration files.
+The image starts with `scripts/start.sh`. It applies all pending migrations with `scripts/migrate.sh`, then starts
+the app. You do not need a separate migrate step.
 
-Run it once for each release, before the new version starts. Do not run it in every app instance. A second run
-that starts while the first one migrates fails with `P1002` after about 10 seconds.
+- A failed migration stops the container, so the new version never serves a schema it does not know. The container
+  does not retry a failed migration. See [When a migration deploy fails](#when-a-migration-deploy-fails).
+- `scripts/migrate.sh` also stops with an error when the image contains no migration files.
+- Several containers can start at the same time. Before it migrates, each container takes a Postgres advisory lock
+  (`scripts/migrate-locked.mjs`). One container migrates. The others wait, then find nothing to apply and start.
+  The waiting containers poll the lock with short statements and stay idle in between, so they do not block a
+  `CREATE INDEX CONCURRENTLY` migration.
+- When the database is not reachable yet, the container tries again every 2 seconds for up to
+  `MIGRATE_CONNECT_TIMEOUT_SECONDS` (default 60, plus about 3 seconds), then stops with an error. A wrong password, an unknown user, or an
+  unknown database stops it at once.
+- A container waits for the lock for up to `MIGRATE_LOCK_TIMEOUT_SECONDS` (default 900, 15 minutes), then stops with
+  an error. Increase it when a release contains a migration that runs longer.
+- `docker stop` during the migration step stops the migration and the container at once. The interrupted migration
+  stays unfinished, so the next start stops with `P3009`. Resolve it as described in
+  [When a migration deploy fails](#when-a-migration-deploy-fails). For a `CREATE INDEX CONCURRENTLY` migration, drop
+  the invalid index first.
 
-### DigitalOcean App Platform
+To turn this off, set `MIGRATE_ON_START=false` (`0` also works; the case does not matter). The container then starts
+the app without migrating. Use it when a separate release step runs `scripts/migrate.sh` once before the containers
+start, for example a pre-deploy job.
 
-Add a pre-deploy job to the app spec. The job must run the same image as the service:
+To migrate without starting the app, run the script on its own:
 
-- If the app builds from this repository, the job uses the same source and Dockerfile as the service.
-- If the app pulls a published image, give the job the same `image` block and the same tag as the service. A job
-  that runs a different tag applies a different set of migrations.
-
-```yaml
-jobs:
-  - name: migrate
-    kind: PRE_DEPLOY
-    run_command: sh /usr/src/app/scripts/migrate.sh
-    envs:
-      - key: DATABASE_URL
-        scope: RUN_TIME
-        value: ${db.DATABASE_URL}
+```
+docker run --rm --env-file .env masumi-payment-service sh scripts/migrate.sh
 ```
 
-Replace `db` with the name of the database component. If the job fails, App Platform does not deploy the new
-version.
+`scripts/migrate.sh` reads `DATABASE_URL` only. When you run it on its own with a pooled `DATABASE_URL`, pass the
+direct URL as `DATABASE_URL`, for example with `-e DATABASE_URL=<direct URL>`. It also does not take the advisory
+lock, so do not run it while containers migrate on start.
 
 ### Use the direct database URL
 
-Migrations need a direct connection to Postgres. Do not give the migrate job a pooled (PgBouncer) URL, even when
-the app itself uses one. Set the job's own `DATABASE_URL` to the direct URL.
+Migrations need a direct connection to Postgres. A pooled (PgBouncer) URL does not work for them. When the app's
+`DATABASE_URL` is a pooled URL, set `MIGRATE_DATABASE_URL` to the direct URL. `scripts/start.sh` uses it for the
+migrations and the advisory lock only. The lock is a session lock, so it also needs the direct URL.
 
 ### Keep each migration compatible with the running version
 
-The pre-deploy job runs while the old version still serves traffic. It also applies all pending migrations in one
-step, so you cannot stop between two migrations of the same release. Write each migration so that the old version
+In a rolling deploy, the new container migrates while the old version still serves traffic. It also applies all
+pending migrations in one step, so you cannot stop between two migrations of the same release. Write each migration so that the old version
 continues to work after it is applied:
 
 - Add tables, columns, and indexes in one release.
@@ -134,15 +140,14 @@ This rule applies to new migrations. Many migrations that are already in `prisma
 example, `20260527010000_drop_transaction_history_scalars` drops two `Transaction` columns, and
 `20261027000300_drop_hydra_head_signed_snapshot` drops a table. If your database is several releases behind, the
 pending set can contain such a migration. Then the old version fails on queries that use the dropped schema, from
-the moment the job applies it until the new version starts. To prevent this, stop the old version before you run
-`scripts/migrate.sh`, and start the new version after it succeeds. The App Platform pre-deploy job above cannot do
-this, because it runs while the old version serves traffic. For such a release, plan a maintenance window, or accept
-errors from the old version during the deploy.
+the moment the new container applies it until the old version stops. To prevent this, stop the old version before
+you start the new one. For such a release, plan a maintenance window, or accept errors from the old version during
+the deploy.
 
 [docs/migrations/web3-cardano-v2.md](migrations/web3-cardano-v2.md) is the most important case. Its Migration A
 and Migration B are already in the same release, so one run of `scripts/migrate.sh` applies both, and the old
 version loses the `RegistryRequest.paymentType` column while it still uses it. If your database does not have
-Migration A yet, stop the old version before you run `scripts/migrate.sh`. The runbook's way to apply Migration A
+Migration A yet, stop the old version before you start the new one. The runbook's way to apply Migration A
 alone needs `psql` and a checkout of this repository, and the release image has neither.
 
 ## When a migration deploy fails

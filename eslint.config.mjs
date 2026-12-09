@@ -144,6 +144,9 @@ export default [
 			'jest.config.ts',
 			'jest.preload.cjs',
 			'prisma/*',
+			// Plain Node entry-point scripts that the Docker image runs; they are
+			// not in the tsconfig project, so the type-aware parser rejects them.
+			'scripts/*.mjs',
 			// Standalone Hydra L2 devnet E2E driver scripts — run ad hoc via
 			// `pnpm exec tsx`, not part of the build/tsconfig project.
 			'hydra-l2-flow/**',
