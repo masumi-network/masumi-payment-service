@@ -67,8 +67,10 @@ async function connect(databaseUrl) {
 	for (let attempt = 1; ; attempt++) {
 		const client = new pg.Client({
 			connectionString: connectionString(databaseUrl),
-			connectionTimeoutMillis: 10000,
+			// Never wait past the overall deadline on one attempt.
+			connectionTimeoutMillis: Math.max(1000, Math.min(10000, deadline - Date.now())),
 			keepAlive: true,
+			application_name: 'masumi-migrate-locked',
 		});
 		// A lost connection must not crash the process while migrate.sh runs.
 		client.on('error', (error) => log(`database connection error: ${error.message}`));
@@ -91,12 +93,16 @@ async function connect(databaseUrl) {
 	}
 }
 
-async function acquireLock(client, isStopping) {
+async function tryLock(client) {
+	const { rows } = await client.query('SELECT pg_try_advisory_lock($1) AS locked', [LOCK_KEY]);
+	return rows[0].locked === true;
+}
+
+async function acquireLock(client) {
 	const deadline = Date.now() + LOCK_TIMEOUT_SECONDS * 1000;
 	let announced = false;
-	while (!isStopping()) {
-		const { rows } = await client.query('SELECT pg_try_advisory_lock($1) AS locked', [LOCK_KEY]);
-		if (rows[0].locked) return true;
+	for (;;) {
+		if (await tryLock(client)) return;
 		if (!announced) {
 			log('another container is migrating; waiting for it to finish');
 			announced = true;
@@ -108,7 +114,40 @@ async function acquireLock(client, isStopping) {
 		}
 		await sleep(POLL_MS);
 	}
-	return false;
+}
+
+// The lock session is idle while migrate.sh runs. Ping it, so an idle-session
+// timeout or a NAT drop does not end it and release the lock mid-migration.
+// When the session is lost anyway, take the lock again on a new one; if another
+// container got it first, say so: its Prisma may then deadlock with this one.
+function holdLock(databaseUrl, initialClient) {
+	let client = initialClient;
+	let busy = false;
+	const timer = setInterval(async () => {
+		if (busy) return;
+		busy = true;
+		try {
+			await client.query('SELECT 1');
+		} catch (error) {
+			log(`lost the migration lock session: ${error.message}; taking the lock again`);
+			await client.end().catch(() => {});
+			try {
+				client = await connect(databaseUrl);
+				if (!(await tryLock(client))) {
+					log('WARNING: another container took the migration lock while this one migrates');
+				}
+			} catch (reconnectError) {
+				log(`WARNING: cannot take the migration lock again: ${reconnectError.message}`);
+			}
+		} finally {
+			busy = false;
+		}
+	}, POLL_MS);
+	return async () => {
+		clearInterval(timer);
+		// Closing the session releases the advisory lock.
+		await client.end().catch(() => {});
+	};
 }
 
 function runMigrations(databaseUrl, onChild) {
@@ -152,22 +191,20 @@ async function main() {
 	let client;
 	try {
 		client = await connect(databaseUrl);
-		if (!(await acquireLock(client, () => stopSignal !== null))) {
-			return SIGNAL_EXIT[stopSignal];
-		}
+		await acquireLock(client);
 	} catch (error) {
 		log(`ERROR: ${error.message}`);
 		await client?.end().catch(() => {});
 		return 1;
 	}
 
+	const release = holdLock(databaseUrl, client);
 	try {
 		return await runMigrations(databaseUrl, (spawned) => {
 			child = spawned;
 		});
 	} finally {
-		// Closing the session releases the advisory lock.
-		await client.end().catch(() => {});
+		await release();
 	}
 }
 

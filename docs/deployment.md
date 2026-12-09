@@ -98,11 +98,14 @@ the app. You do not need a separate migrate step.
   The waiting containers poll the lock with short statements and stay idle in between, so they do not block a
   `CREATE INDEX CONCURRENTLY` migration.
 - When the database is not reachable yet, the container tries again every 2 seconds for up to
-  `MIGRATE_CONNECT_TIMEOUT_SECONDS` (default 60), then stops with an error. A wrong password, an unknown user, or an
+  `MIGRATE_CONNECT_TIMEOUT_SECONDS` (default 60, plus up to 10 seconds for the last attempt), then stops with an error. A wrong password, an unknown user, or an
   unknown database stops it at once.
 - A container waits for the lock for up to `MIGRATE_LOCK_TIMEOUT_SECONDS` (default 900, 15 minutes), then stops with
   an error. Increase it when a release contains a migration that runs longer.
-- `docker stop` during the migration step stops the migration and the container at once.
+- `docker stop` during the migration step stops the migration and the container at once. The interrupted migration
+  stays unfinished, so the next start stops with `P3009`. Resolve it as described in
+  [When a migration deploy fails](#when-a-migration-deploy-fails). For a `CREATE INDEX CONCURRENTLY` migration, drop
+  the invalid index first.
 
 To turn this off, set `MIGRATE_ON_START=false` (`0` also works; the case does not matter). The container then starts
 the app without migrating. Use it when a separate release step runs `scripts/migrate.sh` once before the containers
