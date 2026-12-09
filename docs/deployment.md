@@ -90,15 +90,23 @@ Otherwise you can run the project locally by following the Quickstart guide in t
 The image starts with `scripts/start.sh`. It applies all pending migrations with `scripts/migrate.sh`, then starts
 the app. You do not need a separate migrate step.
 
-- A failed migration stops the container, so the new version never serves a schema it does not know.
-- `scripts/migrate.sh` also stops with an error when `DATABASE_URL` is not set, or when the image contains no
-  migration files.
-- Several containers can start at the same time. Prisma lets one of them migrate and the others fail with `P1002`
-  after about 10 seconds. `scripts/start.sh` retries up to 6 times, 5 seconds apart, so the others start after the
-  first one finishes.
+- A failed migration stops the container, so the new version never serves a schema it does not know. The container
+  does not retry a failed migration. See [When a migration deploy fails](#when-a-migration-deploy-fails).
+- `scripts/migrate.sh` also stops with an error when the image contains no migration files.
+- Several containers can start at the same time. Before it migrates, each container takes a Postgres advisory lock
+  (`scripts/migrate-locked.mjs`). One container migrates. The others wait, then find nothing to apply and start.
+  The waiting containers poll the lock with short statements and stay idle in between, so they do not block a
+  `CREATE INDEX CONCURRENTLY` migration.
+- When the database is not reachable yet, the container tries again every 2 seconds for up to
+  `MIGRATE_CONNECT_TIMEOUT_SECONDS` (default 60), then stops with an error. A wrong password, an unknown user, or an
+  unknown database stops it at once.
+- A container waits for the lock for up to `MIGRATE_LOCK_TIMEOUT_SECONDS` (default 900, 15 minutes), then stops with
+  an error. Increase it when a release contains a migration that runs longer.
+- `docker stop` during the migration step stops the migration and the container at once.
 
-To turn this off, set `MIGRATE_ON_START=false`. The container then starts the app without migrating. Use it when a
-separate release step runs `scripts/migrate.sh` once before the containers start, for example a pre-deploy job.
+To turn this off, set `MIGRATE_ON_START=false` (`0` also works; the case does not matter). The container then starts
+the app without migrating. Use it when a separate release step runs `scripts/migrate.sh` once before the containers
+start, for example a pre-deploy job.
 
 To migrate without starting the app, run the script on its own:
 
@@ -106,11 +114,15 @@ To migrate without starting the app, run the script on its own:
 docker run --rm --env-file .env masumi-payment-service sh scripts/migrate.sh
 ```
 
+`scripts/migrate.sh` reads `DATABASE_URL` only. When you run it on its own with a pooled `DATABASE_URL`, pass the
+direct URL as `DATABASE_URL`, for example with `-e DATABASE_URL=<direct URL>`. It also does not take the advisory
+lock, so do not run it while containers migrate on start.
+
 ### Use the direct database URL
 
 Migrations need a direct connection to Postgres. A pooled (PgBouncer) URL does not work for them. When the app's
 `DATABASE_URL` is a pooled URL, set `MIGRATE_DATABASE_URL` to the direct URL. `scripts/start.sh` uses it for the
-migrations only.
+migrations and the advisory lock only. The lock is a session lock, so it also needs the direct URL.
 
 ### Keep each migration compatible with the running version
 

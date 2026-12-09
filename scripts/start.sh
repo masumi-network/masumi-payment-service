@@ -6,31 +6,41 @@ set -eu
 
 cd "$(dirname "$0")/.."
 
-# Opt out with MIGRATE_ON_START=false, for example when a separate release step
-# runs scripts/migrate.sh once before the containers start.
-if [ "${MIGRATE_ON_START:-true}" = "false" ]; then
-	echo "MIGRATE_ON_START=false: skipping database migrations"
+# Opt out with MIGRATE_ON_START=false (or 0, any case), for example when a
+# separate release step runs scripts/migrate.sh before the containers start.
+case "$(printf '%s' "${MIGRATE_ON_START:-true}" | tr '[:upper:]' '[:lower:]')" in
+false | 0)
+	echo "MIGRATE_ON_START=${MIGRATE_ON_START}: skipping database migrations"
 	exec pnpm run start
-fi
+	;;
+esac
 
-# Migrations need a direct Postgres connection. Set MIGRATE_DATABASE_URL when the
-# app's DATABASE_URL goes through a pooler (PgBouncer).
-MIGRATE_DATABASE_URL="${MIGRATE_DATABASE_URL:-${DATABASE_URL:-}}"
-
-# Prisma holds an advisory lock while it migrates. A second container that starts
-# at the same time gives up after about 10 s with P1002, so retry: the next run
-# finds the migrations applied and exits at once.
-MAX_ATTEMPTS=6
-RETRY_SECONDS=5
-attempt=1
-until DATABASE_URL="$MIGRATE_DATABASE_URL" sh scripts/migrate.sh; do
-	if [ "$attempt" -ge "$MAX_ATTEMPTS" ]; then
-		echo "ERROR: database migrations failed after $attempt attempts" >&2
-		exit 1
-	fi
-	echo "Database migrations failed (attempt $attempt/$MAX_ATTEMPTS), retrying in ${RETRY_SECONDS}s" >&2
-	attempt=$((attempt + 1))
-	sleep "$RETRY_SECONDS"
+# migrate-locked.mjs takes a Postgres advisory lock, so containers that start at
+# the same time migrate one after the other. It uses MIGRATE_DATABASE_URL when
+# set, else DATABASE_URL. It does not retry a failed migration.
+#
+# This shell is PID 1 and ignores SIGTERM by default, so forward it: docker stop
+# then ends the migration step at once instead of after the kill timeout.
+node scripts/migrate-locked.mjs &
+migrate_pid=$!
+stopping=
+trap 'stopping=1; kill -TERM "$migrate_pid" 2>/dev/null' TERM INT
+status=0
+wait "$migrate_pid" || status=$?
+# wait returns early when a trapped signal arrives, so wait again until the
+# process is gone and keep its real exit status.
+while kill -0 "$migrate_pid" 2>/dev/null; do
+	status=0
+	wait "$migrate_pid" || status=$?
 done
+trap - TERM INT
+if [ -n "$stopping" ]; then
+	echo "Stop signal received during database migrations, exiting" >&2
+	exit 143
+fi
+if [ "$status" -ne 0 ]; then
+	echo "ERROR: database migrations failed (exit $status), not starting the app" >&2
+	exit "$status"
+fi
 
 exec pnpm run start

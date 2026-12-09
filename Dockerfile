@@ -70,7 +70,7 @@ COPY --from=backend-builder /usr/src/app/public ./public
 COPY --from=backend-builder /usr/src/app/tsconfig.json ./tsconfig.json
 COPY --from=backend-builder /usr/src/app/eslint.config.mjs ./eslint.config.mjs
 # Not a build output, so it comes from the build context.
-COPY scripts/migrate.sh scripts/start.sh ./scripts/
+COPY scripts/migrate.sh scripts/migrate-locked.mjs scripts/start.sh ./scripts/
 
 # Copy frontend files
 COPY --from=frontend-builder /usr/src/app/frontend/dist ./frontend/dist
