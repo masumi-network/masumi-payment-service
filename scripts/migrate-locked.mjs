@@ -50,6 +50,22 @@ function readSeconds(name, fallback) {
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+// Close a session without hanging. pg's end() waits for the server to close an
+// idle socket, which never happens on a half-open session; cut it off instead.
+async function endSession(client) {
+	let ended = false;
+	const done = client
+		.end()
+		.catch(() => {})
+		.then(() => {
+			ended = true;
+		});
+	let timer;
+	await Promise.race([done, new Promise((resolve) => (timer = setTimeout(resolve, POLL_MS)))]);
+	clearTimeout(timer);
+	if (!ended) client.connection.stream.destroy();
+}
+
 // Mirror the app: with DATABASE_CA_CERT set, verify the server against it.
 function connectionString(databaseUrl) {
 	const cert = process.env.DATABASE_CA_CERT;
@@ -138,9 +154,10 @@ function holdLock(databaseUrl, initialClient) {
 				if (released) return;
 				log(`lost the migration lock session: ${error.message}; taking the lock again`);
 				held = false;
-				await client.end().catch(() => {});
+				await endSession(client);
 			}
 		}
+		if (released) return;
 		try {
 			client = await connect(databaseUrl, () => released);
 			if (released) return;
@@ -149,8 +166,10 @@ function holdLock(databaseUrl, initialClient) {
 				log('WARNING: another container took the migration lock while this one migrates');
 				warned = true;
 			}
-			if (!held) await client.end().catch(() => {});
+			if (!held) await endSession(client);
 		} catch (error) {
+			// A timed-out lock query leaves its session open; close it.
+			await endSession(client);
 			if (!released) log(`WARNING: cannot take the migration lock again: ${error.message}`);
 		}
 	};
@@ -164,10 +183,10 @@ function holdLock(databaseUrl, initialClient) {
 		clearInterval(timer);
 		// End the session first: that also fails a heartbeat stuck on it.
 		// Closing the session releases the advisory lock.
-		await client.end().catch(() => {});
+		await endSession(client);
 		await tick;
 		// A reconnect that finished meanwhile opened a new session.
-		await client.end().catch(() => {});
+		await endSession(client);
 	};
 }
 
@@ -213,7 +232,7 @@ async function main() {
 		await acquireLock(client);
 	} catch (error) {
 		log(`ERROR: ${error.message}`);
-		await client?.end().catch(() => {});
+		if (client) await endSession(client);
 		return 1;
 	}
 
