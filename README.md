@@ -84,9 +84,10 @@ are still cramped below ~1024px.
 
 ### Database migrations for contributors
 
-Use `pnpm run prisma:migrate` to apply checked-in migrations when installing or
-deploying — it runs `prisma migrate deploy` and does **not** need a shadow
-database.
+Use `pnpm run prisma:migrate` to apply checked-in migrations to a local or
+source install. It runs `prisma migrate deploy` and does **not** need a shadow
+database. The Docker image applies them itself on start, see
+[Migrations run on container start](docs/deployment.md#migrations-run-on-container-start).
 
 Use `pnpm run prisma:migrate:dev` only when you **author or edit** migrations.
 That command runs `prisma migrate dev`, which creates a temporary shadow

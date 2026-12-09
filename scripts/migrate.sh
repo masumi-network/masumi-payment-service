@@ -1,6 +1,8 @@
 #!/bin/sh
-# Apply the checked-in database migrations. Run it once per release, from the
-# release image, before the new version starts.
+# Apply the checked-in database migrations. The image runs it on every start
+# through scripts/start.sh. Run it on its own only with MIGRATE_ON_START=false,
+# from the release image, before the new version starts. It reads DATABASE_URL
+# only; it ignores MIGRATE_DATABASE_URL.
 set -eu
 
 cd "$(dirname "$0")/.."

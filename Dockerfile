@@ -70,7 +70,7 @@ COPY --from=backend-builder /usr/src/app/public ./public
 COPY --from=backend-builder /usr/src/app/tsconfig.json ./tsconfig.json
 COPY --from=backend-builder /usr/src/app/eslint.config.mjs ./eslint.config.mjs
 # Not a build output, so it comes from the build context.
-COPY scripts/migrate.sh ./scripts/migrate.sh
+COPY scripts/migrate.sh scripts/migrate-locked.mjs scripts/start.sh ./scripts/
 
 # Copy frontend files
 COPY --from=frontend-builder /usr/src/app/frontend/dist ./frontend/dist
@@ -87,4 +87,5 @@ EXPOSE 3001
 ENV NODE_ENV=production \
 	MASUMI_RELEASE_VERSION=${MASUMI_RELEASE_VERSION} \
 	MASUMI_RELEASE_COMMIT=${MASUMI_RELEASE_COMMIT}
-CMD [ "pnpm", "run", "start" ]
+# Applies pending migrations on every start, then starts the app.
+CMD [ "sh", "scripts/start.sh" ]

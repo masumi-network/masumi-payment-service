@@ -28,6 +28,15 @@ If you run the service with Docker:
   self-signed certificates). Use literal `\n` for newlines in the env var value. When set, the service
   automatically writes the certificate to `certs/ca-certificate.crt` at startup and appends
   `sslrootcert=<path>` to the database connection string.
+- Migrations on container start (Docker image only, see
+  [deployment.md](deployment.md#migrations-run-on-container-start)):
+  - **MIGRATE_ON_START** _(optional)_: set `false` or `0` (any case) to start the app without applying migrations
+    (default `true`)
+  - **MIGRATE_DATABASE_URL** _(optional)_: direct Postgres URL for migrations, when `DATABASE_URL` goes through a
+    pooler such as PgBouncer (default `DATABASE_URL`)
+  - **MIGRATE_CONNECT_TIMEOUT_SECONDS** _(optional)_: how long to retry when the database is not reachable yet
+    (default 60)
+  - **MIGRATE_LOCK_TIMEOUT_SECONDS** _(optional)_: how long to wait while another container migrates (default 900)
 - OPTIONAL: The services will run the following jobs whenever previous ones completed or after the provided
   time. (Defaults apply if not set)
   - **CHECK_WALLET_TRANSACTION_HASH_INTERVAL**: delay in seconds for checking wallet transaction hash. This also
