@@ -1,3 +1,4 @@
+import { meshBlockfrost } from '@/utils/blockfrost/endpoint';
 import { BlockfrostProvider, Network } from '@meshsdk/core';
 
 export function extractNetworkFromProjectId(projectId: string): Network {
@@ -15,5 +16,5 @@ export function extractNetworkFromProjectId(projectId: string): Network {
 }
 
 export function makeBlockfrostProviderFromProjectId(projectId: string): BlockfrostProvider {
-	return new BlockfrostProvider(projectId);
+	return meshBlockfrost(projectId);
 }

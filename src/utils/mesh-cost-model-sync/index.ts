@@ -1,3 +1,4 @@
+import { blockfrostOptions, meshBlockfrost } from '../blockfrost/endpoint';
 // Sync mesh-sdk's bundled Plutus cost models with what the chain actually
 // uses. This is a workaround for an upstream gap in @meshsdk/core
 // 1.9.0-beta.* up to and including the current `latest` on npm (.102):
@@ -115,7 +116,7 @@ export function getCachedRawCostModels(blockfrostApiKey: string): RawCostModels 
 const EPOCH_STRADDLE_MAX_ATTEMPTS = 3;
 
 async function fetchAndPatch(blockfrostApiKey: string): Promise<unknown> {
-	const api = new BlockFrostAPI({ projectId: blockfrostApiKey });
+	const api = new BlockFrostAPI(blockfrostOptions(blockfrostApiKey));
 	// Fetch in parallel: BlockFrostAPI gives raw cost_models we need to mutate
 	// mesh's static arrays, and the cached `BlockfrostProvider` (one per API
 	// key, see `getCachedBlockfrostProvider`) returns the mesh-format Protocol
@@ -227,7 +228,7 @@ const providerCache = new Map<string, BlockfrostProvider>();
 export function getCachedBlockfrostProvider(blockfrostApiKey: string): BlockfrostProvider {
 	let provider = providerCache.get(blockfrostApiKey);
 	if (provider == null) {
-		provider = new BlockfrostProvider(blockfrostApiKey);
+		provider = meshBlockfrost(blockfrostApiKey);
 		providerCache.set(blockfrostApiKey, provider);
 	}
 	return provider;

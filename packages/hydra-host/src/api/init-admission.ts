@@ -43,7 +43,17 @@ export async function readBlockfrostLatestParameters(
 	const controller = new AbortController();
 	const timer = setTimeout(() => controller.abort(), BLOCKFROST_TIMEOUT_MS);
 	try {
-		const response = await fetchImpl(`${BLOCKFROST_BASE_URL[network]}/epochs/latest/parameters`, {
+		const suffix = network.toUpperCase();
+		const root = process.env[`BLOCKFROST_BASE_URL_${suffix}`]?.trim();
+		const url = new URL(root || BLOCKFROST_BASE_URL[network]);
+		if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash) throw unavailableL1();
+		if (root) {
+			const customKey = process.env[`BLOCKFROST_CUSTOM_KEY_${suffix}`]?.trim();
+			if (!customKey || /\s/.test(customKey) || Buffer.byteLength(customKey) > MAX_PROJECT_ID_BYTES)
+				throw unavailableL1();
+			projectId = customKey;
+		}
+		const response = await fetchImpl(`${url.href.replace(/\/+$/, '')}/epochs/latest/parameters`, {
 			headers: { project_id: projectId },
 			signal: controller.signal,
 			redirect: 'error',

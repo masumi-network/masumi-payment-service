@@ -1,3 +1,4 @@
+import { blockfrostOptions } from '@/utils/blockfrost/endpoint';
 import { Lucid, Blockfrost, C } from 'lucid-cardano';
 import { TxBuilderLucidV3 } from '@sundaeswap/core/lucid';
 import { QueryProviderSundaeSwap } from '@sundaeswap/core';
@@ -55,7 +56,11 @@ export interface SwapParams {
 }
 
 async function initializeLucid(blockfrostApiKey: string): Promise<Lucid> {
-	return await Lucid.new(new Blockfrost('https://cardano-mainnet.blockfrost.io/api/v0', blockfrostApiKey), 'Mainnet');
+	const options = blockfrostOptions(blockfrostApiKey, 'mainnet');
+	return await Lucid.new(
+		new Blockfrost(options.customBackend ?? 'https://cardano-mainnet.blockfrost.io/api/v0', options.projectId),
+		'Mainnet',
+	);
 }
 
 async function getWalletFromMnemonic(

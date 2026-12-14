@@ -1,3 +1,4 @@
+import { blockfrostOptions } from '../src/utils/blockfrost/endpoint';
 import { HotWalletType, Network, PaymentSourceType, PrismaClient, RPCProvider } from '../src/generated/prisma/client';
 import dotenv from 'dotenv';
 import { resolvePaymentKeyHash } from '@meshsdk/core-cst';
@@ -67,9 +68,7 @@ function readExtraMnemonics(baseEnvName: string): string[] {
 }
 
 async function queryLatestTxHash(blockfrostApiKey: string, smartContractAddress: string, networkLabel: string) {
-	const blockfrostApi = new BlockFrostAPI({
-		projectId: blockfrostApiKey,
-	});
+	const blockfrostApi = new BlockFrostAPI(blockfrostOptions(blockfrostApiKey, networkLabel.startsWith('mainnet') ? 'mainnet' : 'preprod'));
 
 	try {
 		const latestTx = await blockfrostApi.addressesTransactions(smartContractAddress, { count: 1, order: 'desc' });
