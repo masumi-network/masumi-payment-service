@@ -29,7 +29,7 @@ Formatting Standards
 - Include trailing commas in all multi-line structures.
 - End all statements with semicolons.
 - Maximum line length is 120 characters in the backend and 100 in `frontend/`.
-- Run `pnpm run lint` and `pnpm run format` before committing.
+- Follow the changed-file checks in `AGENTS.md` under Formatting Standards before committing code.
 
 Naming Conventions
 
