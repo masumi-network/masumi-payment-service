@@ -97,7 +97,10 @@ export async function lookupHydraDepositOutcome(params: {
 		const utxos = await blockfrost.txsUtxos(params.depositTxHash);
 		const output = utxos.outputs.find((candidate) => candidate.output_index === deposit.outputIndex);
 		if (!output || output.address !== deposit.address) return 'unknown';
-		const consumed = (output as { consumed_by_tx?: string | null }).consumed_by_tx;
+		let consumed = (output as { consumed_by_tx?: string | null }).consumed_by_tx;
+		if (consumed === undefined && blockfrost.lookupOutputSpend) {
+			consumed = await blockfrost.lookupOutputSpend(params.depositTxHash, deposit.outputIndex, deposit.address);
+		}
 		// Blockfrost's field is optional. An omitted value says nothing about
 		// whether a prior recoverTx is waiting or confirmed.
 		if (consumed === undefined) return 'unknown';

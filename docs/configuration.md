@@ -61,6 +61,18 @@ If you run the service with Docker:
   - **CHECK_HYDRA_TX_INTERVAL**: interval in seconds for the Hydra L2 passes and deposit reconciliation (minimum 5, default 10)
   - **HYDRA_ESCROW_RECONCILE_INTERVAL**: minimum seconds between live-snapshot passes of the Hydra L2 escrow-state reconcile per head, the safety net behind live in-head confirmations; replay catch-up and finalized heads still run every CHECK_HYDRA_TX_INTERVAL (minimum 5, default 60)
 
+### Cardano provider selection
+
+Choose a provider for each network and restart the service. Existing sources keep their network-prefixed RPC keys. No database update is needed. The provider selector applies to every source on that network. Configure Hydra Host separately if it runs in another process.
+
+For Iagon Insight's [Blockfrost-compatible API](https://insight.iagon.com/docs/api/openapi.json), set `BLOCKFROST_BASE_URL_PREPROD=https://preprod.insight.iagon.com/api/v0` and supply the Insight key in `BLOCKFROST_CUSTOM_KEY_PREPROD`. The client sends it as `project_id`. To switch back to Blockfrost, unset both variables and use a valid Blockfrost project ID.
+
+For native Koios, set `CARDANO_PROVIDER_PREPROD=koios`. Optionally set `KOIOS_BASE_URL_PREPROD` to a full API root and `KOIOS_API_KEY_PREPROD` to a bearer token without the Bearer prefix. The default root is `https://preprod.koios.rest/api/v1`. Koios never receives the stored Blockfrost key. For a fresh Koios-only seed use `BLOCKFROST_API_KEY_PREPROD=preprod:koios` as a network marker. Keep the existing RPC provider enum in the API. Returning to Blockfrost requires replacing that marker with a project ID.
+
+Use the same settings with the `_MAINNET` suffix for Mainnet. The default Koios root is `https://api.koios.rest/api/v1`. The Mainnet marker is `mainnet:koios`.
+
+The Koios deployment must provide transaction CBOR, Ogmios evaluation and transaction submission. Check its request limits before enabling a busy indexer. A missing CBOR record for an indexed transaction counts as an incomplete read. Deposit reconciliation checks at most 120 candidate transactions per lookup and leaves the outcome unknown if it cannot prove the spend. Lucid swaps require a separate Blockfrost-compatible Mainnet URL and custom key. The external hydra-node chain follower uses its own configuration.
+
 ### Seeding a new database
 
 The seed script reads **network-specific** Blockfrost keys — there is no generic `BLOCKFROST_API_KEY` variable.

@@ -1,3 +1,5 @@
+import { koiosConfig } from '@/utils/koios/client';
+import { koiosApi } from '@/utils/koios/api';
 import { blockfrostOptions } from './endpoint';
 // Cache BlockFrostAPI instances to prevent memory leaks from repeated instantiation
 
@@ -5,22 +7,28 @@ import { BlockFrostAPI } from '@blockfrost/blockfrost-js';
 import { $Enums } from '@/generated/prisma/client';
 import { logger } from '@masumi/payment-core/logger';
 
+type ChainClient = BlockFrostAPI & Partial<Pick<ReturnType<typeof koiosApi>, 'lookupOutputSpend'>>;
+
 // Key format: `${network}-${apiKey}`
-const blockfrostInstanceCache = new Map<string, BlockFrostAPI>();
+const blockfrostInstanceCache = new Map<string, ChainClient>();
 
 export type InvalidAsset = {
 	asset: string;
 	errorMessage: string;
 };
 
-export function getBlockfrostInstance(network: $Enums.Network, apiKey: string): BlockFrostAPI {
+export function getBlockfrostInstance(network: $Enums.Network, apiKey: string): ChainClient {
 	const cacheKey = `${network}-${apiKey}`;
 	let instance = blockfrostInstanceCache.get(cacheKey);
 
 	if (!instance) {
-		instance = new BlockFrostAPI(blockfrostOptions(apiKey, network === $Enums.Network.Mainnet ? 'mainnet' : 'preprod'));
+		const chain = network === $Enums.Network.Mainnet ? 'mainnet' : 'preprod';
+		const koios = koiosConfig(apiKey, chain);
+		instance = koios
+			? (koiosApi(koios) as unknown as ChainClient)
+			: new BlockFrostAPI(blockfrostOptions(apiKey, chain));
 		blockfrostInstanceCache.set(cacheKey, instance);
-		logger.info('Created new BlockFrostAPI instance', { network });
+		logger.info('Created Cardano client', { network, provider: koios ? 'koios' : 'blockfrost' });
 	}
 
 	return instance;

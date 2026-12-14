@@ -1,3 +1,5 @@
+import { koiosConfig } from '@/utils/koios/client';
+import { koiosApi } from '@/utils/koios/api';
 import { blockfrostOptions, meshBlockfrost } from '../blockfrost/endpoint';
 // Sync mesh-sdk's bundled Plutus cost models with what the chain actually
 // uses. This is a workaround for an upstream gap in @meshsdk/core
@@ -116,7 +118,10 @@ export function getCachedRawCostModels(blockfrostApiKey: string): RawCostModels 
 const EPOCH_STRADDLE_MAX_ATTEMPTS = 3;
 
 async function fetchAndPatch(blockfrostApiKey: string): Promise<unknown> {
-	const api = new BlockFrostAPI(blockfrostOptions(blockfrostApiKey));
+	const koios = koiosConfig(blockfrostApiKey);
+	const api: { epochsLatestParameters(): Promise<unknown> } = koios
+		? koiosApi(koios)
+		: new BlockFrostAPI(blockfrostOptions(blockfrostApiKey));
 	// Fetch in parallel: BlockFrostAPI gives raw cost_models we need to mutate
 	// mesh's static arrays, and the cached `BlockfrostProvider` (one per API
 	// key, see `getCachedBlockfrostProvider`) returns the mesh-format Protocol
@@ -154,7 +159,7 @@ async function fetchAndPatch(blockfrostApiKey: string): Promise<unknown> {
 		// Re-read the latest epoch AFTER both fetches resolved. If it still
 		// equals the epoch the cost-models response reported, no boundary was
 		// crossed during the pair and the two values are consistent.
-		const epochCheck = (await api.epochsLatestParameters()) as unknown as { epoch?: number | null };
+		const epochCheck = (await api.epochsLatestParameters()) as { epoch?: number | null };
 		const fetchedEpoch = fetchedRaw?.epoch;
 		const currentEpoch = epochCheck?.epoch;
 

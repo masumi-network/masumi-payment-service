@@ -1,3 +1,5 @@
+import { koiosConfig } from '../koios/client';
+import { meshKoios } from '../koios/mesh';
 import { BlockfrostProvider } from '@meshsdk/core';
 import createHttpError from 'http-errors';
 
@@ -45,6 +47,8 @@ export function blockfrostOptions(key: string, network?: Chain) {
 }
 
 export function meshBlockfrost(key: string): BlockfrostProvider {
+	const koios = koiosConfig(key);
+	if (koios) return meshKoios(koios);
 	const options = blockfrostOptions(key);
 	if (!options.customBackend) return new BlockfrostProvider(key);
 	// The pinned Mesh URL constructor forces mainnet and drops project_id.
