@@ -327,7 +327,7 @@ const paymentPayload = {
 	accepted: requirements,
 	payload: {
 		signature: '0xabc',
-		authorization: { nonce: '0x01', value: requirements.amount },
+		permit2Authorization: { nonce: '1', permitted: { amount: requirements.amount } },
 	},
 };
 const typedPaymentPayload = paymentPayload as Parameters<typeof service.settleX402Payment>[0]['paymentPayload'];
@@ -531,7 +531,7 @@ describe('x402 service helpers', () => {
 		};
 		const second = {
 			payload: {
-				authorization: { value: requirements.amount, nonce: '0x01' },
+				permit2Authorization: { permitted: { amount: requirements.amount }, nonce: '1' },
 				signature: '0xabc',
 			},
 			accepted: {
@@ -823,6 +823,7 @@ describe('x402 service helpers', () => {
 		const eip3009Payload = {
 			...paymentPayload,
 			accepted: eip3009Accepted,
+			payload: { signature: '0xabc', authorization: { nonce: '0x01', value: requirements.amount } },
 		} as Parameters<typeof service.settleX402Payment>[0]['paymentPayload'];
 
 		it('verifies a standard EIP-3009 payment against the seller EIP-712 domain', async () => {
@@ -902,6 +903,27 @@ describe('x402 service helpers', () => {
 					paymentPayload: erc7710Payload,
 				}),
 			).rejects.toMatchObject({ status: 400, message: 'Unsupported x402 asset transfer method' });
+
+			expect(mockFacilitatorSettle).not.toHaveBeenCalled();
+		});
+
+		it('refuses a Permit2 authorization that does not declare Permit2', async () => {
+			const undeclaredPermit2Payload = {
+				...paymentPayload,
+				accepted: eip3009Accepted,
+			} as Parameters<typeof service.settleX402Payment>[0]['paymentPayload'];
+
+			await expect(
+				service.settleX402Payment({
+					apiKeyId: 'api-key-1',
+					caip2NetworkLimit: [source.network],
+					supportedPaymentSourceId: source.id,
+					paymentPayload: undeclaredPermit2Payload,
+				}),
+			).rejects.toMatchObject({
+				status: 400,
+				message: 'x402 payment payload does not match its declared asset transfer method',
+			});
 
 			expect(mockFacilitatorSettle).not.toHaveBeenCalled();
 		});

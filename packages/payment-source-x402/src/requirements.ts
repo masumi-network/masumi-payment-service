@@ -49,29 +49,42 @@ function toRequirementExtra(value: unknown): X402RequirementExtra {
 
 export function assetTransferMethodOf(requirements: Pick<PaymentRequirements, 'extra'>): AssetTransferMethod {
 	const method = toRequirementExtra(requirements.extra).assetTransferMethod;
-	if (method === undefined || method === AUTHORIZATION_METHOD_EIP3009) return AUTHORIZATION_METHOD_EIP3009;
+	// Absent (or null, as @x402/evm reads it) means the x402 default, EIP-3009.
+	if (method == null || method === AUTHORIZATION_METHOD_EIP3009) return AUTHORIZATION_METHOD_EIP3009;
 	if (method === AUTHORIZATION_METHOD_PERMIT2) return AUTHORIZATION_METHOD_PERMIT2;
 	throw createHttpError(400, 'Unsupported x402 asset transfer method');
+}
+
+// The local facilitator runs the method the payload's shape names, not the declared one, and the
+// x402 spec makes a Permit2 payment declare itself. So the two must agree.
+export function signedAssetTransferMethodOf(paymentPayload: Pick<PaymentPayload, 'accepted' | 'payload'>) {
+	const declared = assetTransferMethodOf(paymentPayload.accepted);
+	const signed =
+		'permit2Authorization' in paymentPayload.payload ? AUTHORIZATION_METHOD_PERMIT2 : AUTHORIZATION_METHOD_EIP3009;
+	if (declared !== signed) {
+		throw createHttpError(400, 'x402 payment payload does not match its declared asset transfer method');
+	}
+	return declared;
 }
 
 function isNonEmptyString(value: unknown): value is string {
 	return typeof value === 'string' && value.length > 0;
 }
 
-// EIP-3009 signs under the token's own EIP-712 domain. Take it from the seller's
-// trusted extra (registry or owner-issued runtime requirements), else from the
-// @x402/evm default asset table. A token that table marks Permit2-only has no
-// transferWithAuthorization, so EIP-3009 is refused for it whatever the extra says.
+// EIP-3009 signs under the token's own EIP-712 domain. Take it from the @x402/evm
+// default asset table when it knows the token, else from the seller's trusted extra
+// (registry or owner-issued runtime requirements). A token that table marks
+// Permit2-only has no transferWithAuthorization, so EIP-3009 is refused for it.
 function eip3009Domain(sellerExtra: X402RequirementExtra, asset: string, network: Network) {
 	const knownAsset = findDefaultAsset(asset, network);
 	if (knownAsset?.assetTransferMethod === AUTHORIZATION_METHOD_PERMIT2) {
 		throw createHttpError(400, 'x402 asset does not support EIP-3009; pay with Permit2');
 	}
-	if (isNonEmptyString(sellerExtra.name) && isNonEmptyString(sellerExtra.version)) {
-		return { name: sellerExtra.name, version: sellerExtra.version };
-	}
 	if (knownAsset != null) {
 		return { name: knownAsset.name, version: knownAsset.version };
+	}
+	if (isNonEmptyString(sellerExtra.name) && isNonEmptyString(sellerExtra.version)) {
+		return { name: sellerExtra.name, version: sellerExtra.version };
 	}
 	throw createHttpError(400, 'x402 asset has no known EIP-712 domain for EIP-3009; pay with Permit2');
 }
@@ -273,10 +286,10 @@ function assertRequirementsMatchRegisteredSource(requirements: PaymentRequiremen
 		// Pin maxTimeoutSeconds too, mirroring requirementsMatch, so the signing window
 		// cannot drift from the registered policy.
 		requirements.maxTimeoutSeconds !== expected.maxTimeoutSeconds ||
-		assetTransferMethodOf(requirements) !== assetTransferMethodOf(expected) ||
 		// decimals arrives untyped from the wire (may be number or string); compare
-		// by canonical string form so 6 and "6" are treated as equal.
-		String(requirementsExtra.decimals) !== String(expectedExtra.decimals)
+		// by canonical string form so 6 and "6" are treated as equal. Standard x402
+		// sellers send no decimals (amount is already atomic), so absent is accepted.
+		String(requirementsExtra.decimals ?? expectedExtra.decimals) !== String(expectedExtra.decimals)
 	) {
 		throw createHttpError(400, 'Remote x402 payment requirements do not match the registered resource');
 	}
