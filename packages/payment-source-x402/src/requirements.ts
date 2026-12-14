@@ -188,8 +188,10 @@ export function sourceToRequirements(
 
 	// Runtime extra (owner-issued, only present for Dynamic) wins over the
 	// persisted registry extra: dynamic sellers may vary EIP-712 domain
-	// details per 402 and the buyer signed the runtime values. The transfer
-	// method and decimals stay pinned by this service regardless of input.
+	// details per 402 and the buyer signed the runtime values. For EIP-3009 the
+	// default asset table still wins for tokens it knows (see eip3009Domain).
+	// The transfer method comes from the buyer's signed payload, never from the
+	// extra; decimals stay pinned by this service regardless of input.
 	const { assetTransferMethod: _sellerTransferMethod, ...sellerExtra } = {
 		...toJsonObject(source.extra),
 		...runtimeExtra,
