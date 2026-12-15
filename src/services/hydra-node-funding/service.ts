@@ -351,7 +351,7 @@ export async function readNodeFundingState(localParticipantId: string): Promise<
 
 	if (balance === null) {
 		// Unknown is not underfunded: refusing an action because a chain lookup
-		// failed would turn a Blockfrost hiccup into an outage.
+		// failed would turn a provider error into an outage.
 		return { address, balanceLovelace: 0n, isUnderfunded: false, shortfallLovelace: 0n, checked: false };
 	}
 	return {

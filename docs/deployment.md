@@ -30,7 +30,7 @@ provided at container runtime, and frontend `NEXT_PUBLIC_*` values must be passe
    Optional public frontend build arguments supported by the image:
    - `NEXT_PUBLIC_PAYMENT_API_BASE_URL`
 
-   Do not pass backend secrets such as `DATABASE_URL`, `ENCRYPTION_KEY`, `ADMIN_KEY`, or Blockfrost server keys as
+   Do not pass backend secrets such as `DATABASE_URL`, `ENCRYPTION_KEY`, `ADMIN_KEY`, or Cardano provider credentials as
    build arguments.
 
 3. The container applies pending migrations each time it starts. See

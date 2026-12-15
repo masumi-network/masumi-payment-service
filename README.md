@@ -25,18 +25,23 @@ Learn more about Masumi in our [Introduction Guide](https://www.masumi.network/d
 
 ## Getting Started
 
-Prerequisites: Node.js ≥ 20, [pnpm](https://pnpm.io), and a PostgreSQL ≥ 13 database (the x402 migrations use the built-in `gen_random_uuid()`).
+Prerequisites: Node.js 24.22.1 or later in the 24.x line, [pnpm](https://pnpm.io), and a PostgreSQL ≥ 13 database (the x402 migrations use the built-in `gen_random_uuid()`).
+
+For Iagon Insight, native Koios or an existing deployment, see [Cardano providers](docs/configuration.md#cardano-provider-selection). The seed requires Preprod. Mainnet is optional.
 
 ```bash
 git clone https://github.com/masumi-network/masumi-payment-service.git
 cd masumi-payment-service
 pnpm install                    # installs deps + generates the Prisma client
 
-cp .env.example .env            # then fill in DATABASE_URL, ENCRYPTION_KEY,
-                                # BLOCKFROST_API_KEY_PREPROD, ... (see docs/configuration.md)
-
-# Required before seeding Preprod payment sources (minimum for a new install):
-#   DATABASE_URL, ENCRYPTION_KEY, BLOCKFROST_API_KEY_PREPROD
+cp .env.example .env
+# Set DATABASE_URL and ENCRYPTION_KEY. Choose the Cardano provider before seeding.
+# Example for public Koios on Preprod, in .env
+# CARDANO_PROVIDER_PREPROD=koios
+# BLOCKFROST_API_KEY_PREPROD=preprod:koios
+# To add Mainnet with Koios, also set
+# CARDANO_PROVIDER_MAINNET=koios
+# BLOCKFROST_API_KEY_MAINNET=mainnet:koios
 # Recommended: ADMIN_KEY (a secure value; the seed falls back to a public default if unset)
 # Optional wallet mnemonics: PURCHASE_WALLET_* / SELLING_WALLET_* (brewed and printed if blank)
 # Legacy V1 sources: set SEED_V1_LEGACY=true (requires separate PURCHASE/SELLING_WALLET_V2_* when seeding both types)

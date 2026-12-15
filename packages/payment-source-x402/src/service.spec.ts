@@ -220,6 +220,9 @@ jest.unstable_mockModule('./remote-facilitator', () => ({
 jest.unstable_mockModule('@x402/evm', () => ({
 	toClientEvmSigner: jest.fn(() => ({ signer: 'client-signer' })),
 	toFacilitatorEvmSigner: jest.fn(() => ({ signer: 'facilitator-signer' })),
+	// No default asset table here: EIP-3009 cases below take the domain from the seller's extra.
+	// requirements.spec.ts covers the real table lookup.
+	findDefaultAsset: jest.fn(() => undefined),
 }));
 
 jest.unstable_mockModule('@x402/evm/exact/client', () => ({
@@ -324,7 +327,7 @@ const paymentPayload = {
 	accepted: requirements,
 	payload: {
 		signature: '0xabc',
-		authorization: { nonce: '0x01', value: requirements.amount },
+		permit2Authorization: { nonce: '1', permitted: { amount: requirements.amount } },
 	},
 };
 const typedPaymentPayload = paymentPayload as Parameters<typeof service.settleX402Payment>[0]['paymentPayload'];
@@ -528,7 +531,7 @@ describe('x402 service helpers', () => {
 		};
 		const second = {
 			payload: {
-				authorization: { value: requirements.amount, nonce: '0x01' },
+				permit2Authorization: { permitted: { amount: requirements.amount }, nonce: '1' },
 				signature: '0xabc',
 			},
 			accepted: {
@@ -810,6 +813,120 @@ describe('x402 service helpers', () => {
 		).resolves.toMatchObject({ attemptId: 'attempt-fixed-runtime' });
 
 		expect(mockFacilitatorVerify).toHaveBeenCalledTimes(1);
+	});
+
+	describe('EIP-3009 payments', () => {
+		const eip3009Accepted = {
+			...requirements,
+			extra: { name: 'USDC', version: '2', decimals: source.decimals },
+		};
+		const eip3009Payload = {
+			...paymentPayload,
+			accepted: eip3009Accepted,
+			payload: { signature: '0xabc', authorization: { nonce: '0x01', value: requirements.amount } },
+		} as Parameters<typeof service.settleX402Payment>[0]['paymentPayload'];
+
+		it('verifies a standard EIP-3009 payment against the seller EIP-712 domain', async () => {
+			mockSupportedPaymentSourceFindUnique.mockResolvedValueOnce({
+				...source,
+				extra: { name: 'USDC', version: '2' },
+			});
+			mockX402PaymentAttemptCreate.mockResolvedValueOnce({ id: 'attempt-eip3009' });
+
+			await expect(
+				service.verifyX402Payment({
+					apiKeyId: 'api-key-1',
+					caip2NetworkLimit: [source.network],
+					supportedPaymentSourceId: source.id,
+					paymentPayload: eip3009Payload,
+				}),
+			).resolves.toMatchObject({ attemptId: 'attempt-eip3009' });
+
+			expect(mockFacilitatorVerify).toHaveBeenCalledWith(eip3009Payload, {
+				...requirements,
+				extra: { name: 'USDC', version: '2', decimals: source.decimals },
+			});
+		});
+
+		it('settles an EIP-3009 payment that names its transfer method', async () => {
+			mockSupportedPaymentSourceFindUnique.mockResolvedValueOnce({
+				...source,
+				extra: { name: 'USDC', version: '2', assetTransferMethod: 'permit2' },
+			});
+			const namedPayload = {
+				...eip3009Payload,
+				accepted: { ...eip3009Accepted, extra: { ...eip3009Accepted.extra, assetTransferMethod: 'eip3009' } },
+			} as Parameters<typeof service.settleX402Payment>[0]['paymentPayload'];
+
+			await expect(
+				service.settleX402Payment({
+					apiKeyId: 'api-key-1',
+					caip2NetworkLimit: [source.network],
+					supportedPaymentSourceId: source.id,
+					paymentPayload: namedPayload,
+				}),
+			).resolves.toMatchObject({ replay: false });
+
+			expect(mockFacilitatorSettle).toHaveBeenCalledWith(namedPayload, {
+				...requirements,
+				extra: { name: 'USDC', version: '2', decimals: source.decimals },
+			});
+		});
+
+		it('refuses EIP-3009 when no EIP-712 domain is known for the asset', async () => {
+			await expect(
+				service.verifyX402Payment({
+					apiKeyId: 'api-key-1',
+					caip2NetworkLimit: [source.network],
+					supportedPaymentSourceId: source.id,
+					paymentPayload: eip3009Payload,
+				}),
+			).rejects.toMatchObject({
+				status: 400,
+				message: 'x402 asset has no known EIP-712 domain for EIP-3009; pay with Permit2',
+			});
+
+			expect(mockFacilitatorVerify).not.toHaveBeenCalled();
+		});
+
+		it('refuses a transfer method other than EIP-3009 or Permit2', async () => {
+			const erc7710Payload = {
+				...paymentPayload,
+				accepted: { ...requirements, extra: { ...requirements.extra, assetTransferMethod: 'erc7710' } },
+			} as Parameters<typeof service.settleX402Payment>[0]['paymentPayload'];
+
+			await expect(
+				service.settleX402Payment({
+					apiKeyId: 'api-key-1',
+					caip2NetworkLimit: [source.network],
+					supportedPaymentSourceId: source.id,
+					paymentPayload: erc7710Payload,
+				}),
+			).rejects.toMatchObject({ status: 400, message: 'Unsupported x402 asset transfer method' });
+
+			expect(mockFacilitatorSettle).not.toHaveBeenCalled();
+		});
+
+		it('refuses a Permit2 authorization that does not declare Permit2', async () => {
+			const undeclaredPermit2Payload = {
+				...paymentPayload,
+				accepted: eip3009Accepted,
+			} as Parameters<typeof service.settleX402Payment>[0]['paymentPayload'];
+
+			await expect(
+				service.settleX402Payment({
+					apiKeyId: 'api-key-1',
+					caip2NetworkLimit: [source.network],
+					supportedPaymentSourceId: source.id,
+					paymentPayload: undeclaredPermit2Payload,
+				}),
+			).rejects.toMatchObject({
+				status: 400,
+				message: 'x402 payment payload does not match its declared asset transfer method',
+			});
+
+			expect(mockFacilitatorSettle).not.toHaveBeenCalled();
+		});
 	});
 
 	it('deduplicates settle replays by canonical payment payload hash bound to the same source', async () => {

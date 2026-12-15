@@ -9,7 +9,7 @@
 //
 // This helper is invoked by the wallet-timeouts cron (`updateWalletTransactionHash`)
 // after it confirms a tx is on chain AND fetches `valid_contract = false` from
-// Blockfrost. It:
+// the chain provider. It:
 //   1. Marks the Transaction as failed (`FailedViaTimeout`, `validContract=false`).
 //   2. Walks every PaymentRequest / PurchaseRequest with `currentTransactionId`
 //      pointing at this tx, advances NextAction → `WaitingForManualAction`.
@@ -264,7 +264,7 @@ export async function markTransactionPhase2Failed(
 				// intentional sequential — Prisma serializes interactive-tx queries on a single connection
 				for (const walletId of uniqueWalletIds) {
 					// Fenced on the failing transaction. The caller reads the wallet,
-					// then spends a Blockfrost round trip deciding phase-2 before
+					// then spends a provider round trip deciding phase-2 before
 					// getting here; in that window another poller can settle the same
 					// tx and free the wallet, and a Hydra L1 deposit can claim it
 					// (claimHotWalletForL1 needs only pendingTransactionId: null).

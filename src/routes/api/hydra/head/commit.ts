@@ -299,7 +299,7 @@ export const commitHeadPost = adminAuthenticatedEndpointFactory.build({
 			await assertNodeReadyForDeposit(localParticipant.id);
 
 			// Submit the signed commit tx through the hydra-node connected to the
-			// head's L1. Promotion still requires independent Blockfrost evidence;
+			// head's L1. Promotion still requires independent L1 evidence;
 			// private devnets therefore need a separately trusted L1 observer and
 			// otherwise remain fail-closed until the signed validity window expires.
 			const committedLovelace = validatedDraft.committedValue.get('lovelace') ?? 0n;
@@ -398,7 +398,7 @@ export const commitHeadPost = adminAuthenticatedEndpointFactory.build({
 		} finally {
 			// Held while a commit of ours is still unconfirmed on L1. The handler
 			// returns as soon as the transaction is submitted, and the inputs it
-			// spends still read as unspent from Blockfrost until it lands, so a
+			// spends still read as unspent from the provider until it lands, so a
 			// batcher that took the wallet here would build a second transaction
 			// over the same input. `reconcilePendingHydraCommits` releases it when
 			// the commit confirms or is cleared; the stale-lock window covers the

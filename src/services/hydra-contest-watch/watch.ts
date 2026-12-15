@@ -429,7 +429,7 @@ export async function runHydraContestWatch(): Promise<void> {
 			}
 		}),
 	);
-	// Bound Blockfrost calls while continuing past each unavailable observer.
+	// Bound provider calls while continuing past each unavailable observer.
 	await mapWithConcurrency(
 		heads,
 		CONTEST_WATCH_CONCURRENCY,
