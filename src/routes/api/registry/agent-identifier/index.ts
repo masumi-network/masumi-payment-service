@@ -213,7 +213,7 @@ export const queryAgentByIdentifierGet = agentIdentifierEndpointFactory.build({
 			}
 		}
 
-		// Step 5: Get Blockfrost instance
+		// Step 5: Get the network’s chain client
 		const blockfrost = getBlockfrostInstance(input.network, paymentSource.PaymentSourceConfig.rpcProviderApiKey);
 
 		// Step 6: Query asset metadata from blockchain with try-catch

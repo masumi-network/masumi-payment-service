@@ -25,7 +25,7 @@ export const unregisterAgentSchemaInput = z.object({
 		.min(57)
 		.max(250)
 		// PolicyId (56 hex) + assetName (1..64 hex). Reject non-hex up front so
-		// downstream `extractPolicyId` / Blockfrost calls cannot be fed garbage.
+		// downstream `extractPolicyId` / provider calls cannot be fed garbage.
 		.regex(/^[0-9a-fA-F]+$/, 'agentIdentifier must be a hex string (policyId + assetName)')
 		.describe('The identifier of the registration (asset) to be deregistered'),
 	network: z.nativeEnum(Network).describe('The network the registration was made on'),

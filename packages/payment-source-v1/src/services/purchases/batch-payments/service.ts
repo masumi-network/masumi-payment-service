@@ -257,7 +257,7 @@ async function executeSpecificBatchPayment(
 	unsignedTx.txBuilder.invalidHereafter(invalidAfter);
 
 	// build()/signTx run BEFORE submitTx and BEFORE intendedTxHash is recorded — a
-	// throw here (insufficient balance, Blockfrost 5xx, serialization) means the tx
+	// throw here (insufficient balance, provider 5xx, serialization) means the tx
 	// was NEVER broadcast. Classify as pre-submit-failed so the aggregator reverts +
 	// unlocks (requeuing transient causes) instead of stranding the wallet.
 	let completeTx: string;
@@ -921,7 +921,7 @@ export async function batchLatestPaymentEntriesV1() {
 							case 'pre-submit-failed': {
 								// Definitive failure with no on-chain effect (or no broadcast
 								// attempted). Safe to revert request state + unlock the wallet. A
-								// transient pre-submit cause (Blockfrost 5xx / transport drop during
+								// transient pre-submit cause (provider 5xx / transport drop during
 								// build) is not a real failure — requeue to FundsLockingRequested so
 								// the next tick re-batches instead of parking an operator ticket.
 								//

@@ -1387,7 +1387,7 @@ export async function batchLatestPaymentEntriesV2() {
 								// SAFE to revert request state and unlock the wallet.
 								//
 								// A pre-submit failure caused by a TRANSIENT error (cost-model sync /
-								// Blockfrost 5xx / transport drop during build+sign) is not a real
+								// provider 5xx / transport drop during build+sign) is not a real
 								// failure — the tx was never broadcast and a later tick can succeed.
 								// Revert those to FundsLockingRequested so the scheduler re-batches
 								// them instead of parking a whole batch in WaitingForManualAction for

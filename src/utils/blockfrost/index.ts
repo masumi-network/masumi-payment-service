@@ -1,7 +1,7 @@
 import { koiosConfig } from '@/utils/koios/client';
 import { koiosApi } from '@/utils/koios/api';
 import { blockfrostOptions } from './endpoint';
-// Cache BlockFrostAPI instances to prevent memory leaks from repeated instantiation
+// Cache chain clients to prevent memory leaks from repeated instantiation
 
 import { BlockFrostAPI } from '@blockfrost/blockfrost-js';
 import { $Enums } from '@/generated/prisma/client';
@@ -35,10 +35,10 @@ export function getBlockfrostInstance(network: $Enums.Network, apiKey: string): 
 }
 
 /**
- * Validates that assets exist on-chain using Blockfrost.
+ * Validates that assets exist through the configured chain provider.
  * Skips ADA/lovelace (empty string or "lovelace").
  *
- * @param blockfrost - BlockFrostAPI instance
+ * @param blockfrost - Network-specific chain client
  * @param assetUnits - Array of asset units to validate (policyId + assetName in hex)
  * @returns Object containing arrays of valid and invalid assets
  */

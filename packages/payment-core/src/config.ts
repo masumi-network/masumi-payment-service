@@ -375,7 +375,7 @@ export const CONSTANTS = {
 	// Requests beyond this cap remain Pending and are picked up by a later batch.
 	FUND_DISTRIBUTION_MAX_OUTPUTS_PER_TX: 100,
 	// Grace before a submitted distribution is even checked for confirmation.
-	// Blockfrost has not indexed a tx submitted in the current cycle, and a
+	// The provider has not indexed a tx submitted in the current cycle, and a
 	// not-found there would otherwise look like a failure.
 	FUND_DISTRIBUTION_CONFIRMATION_DELAY_MS: 5 * 60 * 1000, // 5 minutes
 	// Upper bound for the configurable batch window. Also keeps the value
@@ -385,7 +385,7 @@ export const CONSTANTS = {
 	// After a distribution attempt fails pre-broadcast, wait this long before
 	// re-creating a request for the same target. Retrying is correct (the
 	// wallets are still low), but without a cooldown a persistent failure
-	// (bad Blockfrost key, malformed address) re-fired FUND_DISTRIBUTION_FAILED
+	// (invalid provider settings, malformed address) re-fired FUND_DISTRIBUTION_FAILED
 	// every 30s cycle.
 	FUND_DISTRIBUTION_FAILURE_RETRY_COOLDOWN_MS: 5 * 60 * 1000, // 5 minutes
 	// Minimum gap between "fund wallet itself is underfunded" alerts. The

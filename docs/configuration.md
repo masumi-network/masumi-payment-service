@@ -1,7 +1,6 @@
 # Configuration
 
-Configure the environment variables by copying the `.env.example` file to `.env`or `.env.local` and setup the
-variables
+Copy `.env.example` to `.env` and edit the settings below.
 
 If you run the service directly on your machine, the process reads `.env` through `dotenv`.
 
@@ -12,7 +11,7 @@ If you run the service with Docker:
 - pass only explicit `NEXT_PUBLIC_*` frontend values as Docker `--build-arg`
 - treat every `NEXT_PUBLIC_*` variable as public client-side data
 
-**TLDR;** Most of the variables can be left as the example values, if you want to just test the service. However you will need to set the following:
+For a new installation, choose a [Cardano provider](#cardano-provider-selection) and set these database and wallet settings.
 
 - **DATABASE_URL**: The endpoint for a PostgreSQL database to be used
 - **ENCRYPTION_KEY**: The key for encrypting the wallets in the database (Please see the [Security](#security)
@@ -63,26 +62,51 @@ If you run the service with Docker:
 
 ### Cardano provider selection
 
-Choose a provider for each network and restart the service. Existing sources keep their network-prefixed RPC keys. No database update is needed. The provider selector applies to every source on that network. Configure Hydra Host separately if it runs in another process.
+Choose a provider separately for Preprod and Mainnet. Restart the service after changing settings. Use only the lines for the networks you operate. Existing sources can keep their stored network-prefixed keys. Changing a seed variable does not rotate an existing source key.
 
-For Iagon Insight's [Blockfrost-compatible API](https://insight.iagon.com/docs/api/openapi.json), set `BLOCKFROST_BASE_URL_PREPROD=https://preprod.insight.iagon.com/api/v0` and supply the Insight key in `BLOCKFROST_CUSTOM_KEY_PREPROD`. The client sends it as `project_id`. To switch back to Blockfrost, unset both variables and use a valid Blockfrost project ID.
+#### Native Koios
 
-For native Koios, set `CARDANO_PROVIDER_PREPROD=koios`. Optionally set `KOIOS_BASE_URL_PREPROD` to a full API root and `KOIOS_API_KEY_PREPROD` to a bearer token without the Bearer prefix. The default root is `https://preprod.koios.rest/api/v1`. Koios never receives the stored Blockfrost key. For a fresh Koios-only seed use `BLOCKFROST_API_KEY_PREPROD=preprod:koios` as a network marker. Keep the existing RPC provider enum in the API. Returning to Blockfrost requires replacing that marker with a project ID.
+```dotenv
+CARDANO_PROVIDER_PREPROD=koios
+KOIOS_BASE_URL_PREPROD=https://preprod.koios.rest/api/v1
+CARDANO_PROVIDER_MAINNET=koios
+KOIOS_BASE_URL_MAINNET=https://api.koios.rest/api/v1
+```
 
-Use the same settings with the `_MAINNET` suffix for Mainnet. The default Koios root is `https://api.koios.rest/api/v1`. The Mainnet marker is `mainnet:koios`.
+The URLs shown are the defaults. For authenticated access set `KOIOS_API_KEY_PREPROD` or `KOIOS_API_KEY_MAINNET` to the token without the Bearer prefix.
 
-The Koios deployment must provide transaction CBOR, Ogmios evaluation and transaction submission. Check its request limits before enabling a busy indexer. A missing CBOR record for an indexed transaction counts as an incomplete read. Deposit reconciliation checks at most 120 candidate transactions per lookup and leaves the outcome unknown if it cannot prove the spend. Lucid swaps require a separate Blockfrost-compatible Mainnet URL and custom key. The external hydra-node chain follower uses its own configuration.
+#### Iagon Insight
+
+```dotenv
+CARDANO_PROVIDER_PREPROD=blockfrost
+BLOCKFROST_BASE_URL_PREPROD=https://preprod.insight.iagon.com/api/v0
+BLOCKFROST_CUSTOM_KEY_PREPROD=<preprod-insight-key>
+CARDANO_PROVIDER_MAINNET=blockfrost
+BLOCKFROST_BASE_URL_MAINNET=https://mainnet.insight.iagon.com/api/v0
+BLOCKFROST_CUSTOM_KEY_MAINNET=<mainnet-insight-key>
+```
+
+The default selector `blockfrost` selects the compatible API format. Replace the placeholders with server-side [Insight](https://insight.iagon.com/docs/api/openapi.json) keys. The client sends the matching key as `project_id`. To use the default Blockfrost service, remove the custom URL and key and use a valid project ID for that network.
+
+#### Fresh installation
+
+The seed still reads the legacy variable names below. Choose one row per network. A marker identifies the network and requires the matching server configuration above. Keep provider tokens out of markers.
+
+| Provider | `BLOCKFROST_API_KEY_PREPROD` | `BLOCKFROST_API_KEY_MAINNET` |
+| --- | --- | --- |
+| Koios | `preprod:koios` | `mainnet:koios` |
+| Iagon with server key | `preprod:iagon` | `mainnet:iagon` |
+| Default | Preprod project ID | Mainnet project ID |
+
+Preprod is required for the seed. Leave the Mainnet value empty unless you want Mainnet sources too. Use the same values in the admin setup wizard or API field `rpcProviderApiKey`. Keep `rpcProvider=Blockfrost` for API compatibility. The server selects the provider for all sources on each network.
+
+#### Service requirements
+
+Configure Hydra Host admission separately in the host process. The Koios deployment must provide transaction CBOR, Ogmios evaluation and transaction submission. Check its request limits before enabling a busy indexer. A missing CBOR record for an indexed transaction counts as an incomplete read. Deposit reconciliation checks at most 120 candidate transactions per lookup and leaves the outcome unknown if it cannot prove the spend. Lucid swaps require a separate Blockfrost-compatible Mainnet URL and custom key. The external hydra-node chain follower uses its own configuration.
 
 ### Seeding a new database
 
-The seed script reads **network-specific** Blockfrost keys — there is no generic `BLOCKFROST_API_KEY` variable.
-
-| Network | Required for seed                                | Variable                       |
-| ------- | ------------------------------------------------ | ------------------------------ |
-| Preprod | Yes (default install path)                       | **BLOCKFROST_API_KEY_PREPROD** |
-| Mainnet | Only when mainnet payment sources are configured | **BLOCKFROST_API_KEY_MAINNET** |
-
-Obtain free API keys at [https://blockfrost.io/](https://blockfrost.io/) for the network you are using.
+Set the [network seed values](#cardano-provider-selection) before running the seed.
 
 When seeding, you also need:
 

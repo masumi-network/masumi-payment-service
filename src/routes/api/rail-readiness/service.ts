@@ -82,7 +82,7 @@ export function evaluateCardanoReadiness(input: CardanoReadinessInput): RailRead
 					'No active Web3CardanoV2 payment source exists for this network',
 				),
 				check('cardano.contract_current', 'Current contract', false, 'Needs a payment source first'),
-				check('cardano.rpc_provider', 'Blockfrost API key', false, 'Needs a payment source first'),
+				check('cardano.rpc_provider', 'Cardano provider key or marker', false, 'Needs a payment source first'),
 				check('cardano.admin_signatures', 'Admin wallets', false, 'Needs a payment source first'),
 				check('cardano.selling_wallet', 'Selling wallet', false, 'Needs a payment source first'),
 				check('cardano.purchasing_wallet', 'Purchasing wallet', false, 'Needs a payment source first'),
@@ -121,7 +121,7 @@ export function evaluateCardanoReadiness(input: CardanoReadinessInput): RailRead
 			),
 			check(
 				'cardano.rpc_provider',
-				'Blockfrost API key',
+				'Cardano provider key or marker',
 				hasRpcKey,
 				hasRpcKey ? null : 'No RPC provider key configured',
 			),

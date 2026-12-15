@@ -66,7 +66,7 @@ export type ValidatedAuthorizeRefundItem = {
 // prefix to signal "skip this item, leave it in *Requested for the next tick"
 // rather than parking in WaitingForManualAction. Authority for terminal
 // transitions belongs to tx-sync; action services should never short-circuit
-// chain-state inference based on a transient blockfrost miss.
+// chain-state inference based on a transient provider miss.
 
 // `fetchUTxOsWithDeferOnEmpty` is imported from ../../utxo-fetch-helpers — see
 // that file for the retry/backoff rationale.

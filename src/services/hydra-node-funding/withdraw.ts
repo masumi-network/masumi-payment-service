@@ -176,7 +176,7 @@ export async function withdrawNodeFunds(localParticipantId: string): Promise<Nod
 	// What the chain shows is only the whole balance when nothing is on its way.
 	// The funding cycle claims a transfer before it is built, and the worker
 	// submits it whenever the hot wallet next comes free — the wait is minutes,
-	// and a submitted transfer is invisible to Blockfrost for a while longer. A
+	// and a submitted transfer is invisible to the indexer for a while longer. A
 	// sweep during that window reads an empty address, reports `dust`, and the
 	// release that follows deletes the only key that could ever spend the 30 ADA
 	// still in flight. So an in-flight transfer means "come back later", not

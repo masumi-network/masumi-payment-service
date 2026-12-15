@@ -169,7 +169,7 @@ export async function reconcileRecoveredHydraTopups(): Promise<void> {
 		}),
 	]);
 
-	// Bounded across all budgets, so the concurrent Blockfrost burst is capped.
+	// Bounded across all budgets, so the concurrent provider burst is capped.
 	await mapWithConcurrency(
 		[...pending, ...settled, ...terminal],
 		RECOVERY_LOOKUP_CONCURRENCY,
