@@ -278,7 +278,7 @@ export async function processPaymentSource(
 //
 // We use a 5-minute grace after payByTime to avoid racing late blockchain
 // confirmations: a buyer's lock tx may have been broadcast right at the
-// deadline and is still propagating to Blockfrost. The grace gives tx-sync
+// deadline and is still propagating to the indexer. The grace gives tx-sync
 // a chance to observe it before we declare the request dead.
 const TIMEOUT_GRACE_MS = 1000 * 60 * 5;
 

@@ -1014,9 +1014,9 @@ export const getBalance = <ThrowOnError extends boolean = false>(options: Option
 });
 
 /**
- * List Blockfrost API keys. (admin access required)
+ * List RPC source keys (admin access required)
  *
- * Gets rpc api keys, currently only blockfrost is supported (internal)
+ * Lists stored source keys and network markers. Provider credentials configured through environment variables are excluded.
  */
 export const getRpcApiKeys = <ThrowOnError extends boolean = false>(options?: Options<GetRpcApiKeysData, ThrowOnError>): RequestResult<GetRpcApiKeysResponses, GetRpcApiKeysErrors, ThrowOnError> => (options?.client ?? client).get<GetRpcApiKeysResponses, GetRpcApiKeysErrors, ThrowOnError>({
     responseTransformer: getRpcApiKeysResponseTransformer,

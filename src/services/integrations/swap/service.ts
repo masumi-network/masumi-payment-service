@@ -1,3 +1,5 @@
+import createHttpError from 'http-errors';
+import { koiosConfig } from '@/utils/koios/client';
 import { blockfrostOptions } from '@/utils/blockfrost/endpoint';
 import { Lucid, Blockfrost, C } from 'lucid-cardano';
 import { TxBuilderLucidV3 } from '@sundaeswap/core/lucid';
@@ -56,6 +58,9 @@ export interface SwapParams {
 }
 
 async function initializeLucid(blockfrostApiKey: string): Promise<Lucid> {
+	if (koiosConfig(blockfrostApiKey, 'mainnet') && !process.env.BLOCKFROST_BASE_URL_MAINNET?.trim()) {
+		throw createHttpError(503, 'Lucid swaps require a Blockfrost-compatible Mainnet endpoint');
+	}
 	const options = blockfrostOptions(blockfrostApiKey, 'mainnet');
 	return await Lucid.new(
 		new Blockfrost(options.customBackend ?? 'https://cardano-mainnet.blockfrost.io/api/v0', options.projectId),

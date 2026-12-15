@@ -904,8 +904,9 @@ export function registerRegistrySupportPaths({ registry, apiKeyAuth }: SwaggerRe
 	registry.registerPath({
 		method: 'get',
 		path: '/rpc-api-keys',
-		description: 'Gets rpc api keys, currently only blockfrost is supported (internal)',
-		summary: 'List Blockfrost API keys. (admin access required)',
+		description:
+			'Lists stored source keys and network markers. Provider credentials configured through environment variables are excluded.',
+		summary: 'List RPC source keys (admin access required)',
 		tags: ['rpc-api-keys'],
 		security: [{ [apiKeyAuth.name]: [] }],
 		request: {
@@ -917,12 +918,12 @@ export function registerRegistrySupportPaths({ registry, apiKeyAuth }: SwaggerRe
 			}),
 		},
 		responses: {
-			200: successResponse('Blockfrost keys', getRpcProviderKeysSchemaOutput, {
+			200: successResponse('RPC source keys', getRpcProviderKeysSchemaOutput, {
 				RpcProviderKeys: [
 					{
 						network: Network.Preprod,
 						id: 'unique_cuid_v2',
-						rpcProviderApiKey: 'blockfrost_api_key',
+						rpcProviderApiKey: 'preprod:koios',
 						rpcProvider: RPCProvider.Blockfrost,
 						createdAt: new Date(1713636260),
 						updatedAt: new Date(1713636260),

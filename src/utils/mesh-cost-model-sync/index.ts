@@ -1,3 +1,5 @@
+import { koiosConfig } from '@/utils/koios/client';
+import { koiosApi } from '@/utils/koios/api';
 import { blockfrostOptions, meshBlockfrost } from '../blockfrost/endpoint';
 // Sync mesh-sdk's bundled Plutus cost models with what the chain actually
 // uses. This is a workaround for an upstream gap in @meshsdk/core
@@ -21,14 +23,10 @@ import { blockfrostOptions, meshBlockfrost } from '../blockfrost/endpoint';
 // the array in place (clearing it and pushing chain values) updates what
 // mesh sees from the next tx build onward.
 //
-// We pull `cost_models_raw` from Blockfrost's `/epochs/latest/parameters`
-// because that response already contains the canonical ordered list the
-// ledger uses; no need to re-derive ordering. The same call returns the
-// mesh-format Protocol that `MeshTxBuilder.protocolParams(...)` accepts, so
-// we cache both alongside one another and let tx builders skip a second
-// roundtrip. The sync is memoized per Blockfrost API key for
-// {@link CACHE_TTL_MS} so we do not hammer Blockfrost.
-//
+// The chain adapter exposes ordered ledger cost models as cost_models_raw.
+// Cache them with the Mesh protocol parameters for {@link CACHE_TTL_MS}
+// so builders reuse both values for the same source key.
+
 // Long-term fix: upstream PR to mesh-sdk to expose a cost-model setter on
 // MeshTxBuilder, or migrate off mesh-sdk for tx building.
 
@@ -116,22 +114,13 @@ export function getCachedRawCostModels(blockfrostApiKey: string): RawCostModels 
 const EPOCH_STRADDLE_MAX_ATTEMPTS = 3;
 
 async function fetchAndPatch(blockfrostApiKey: string): Promise<unknown> {
-	const api = new BlockFrostAPI(blockfrostOptions(blockfrostApiKey));
-	// Fetch in parallel: BlockFrostAPI gives raw cost_models we need to mutate
-	// mesh's static arrays, and the cached `BlockfrostProvider` (one per API
-	// key, see `getCachedBlockfrostProvider`) returns the mesh-format Protocol
-	// object that `MeshTxBuilder.protocolParams(...)` accepts. Caching both
-	// alongside the cost-model sync means callers don't pay a second roundtrip
-	// to `/epochs/latest/parameters` on every tx build.
-	//
-	// Epoch-straddle guard: the cost models (from `rawResponse`) and the mesh
-	// Protocol (from the provider) are two independent requests. If an epoch
-	// boundary falls between them they can disagree by one epoch. Both requests
-	// resolve `/epochs/latest/parameters`, whose payload carries `.epoch`, so
-	// after fetching we re-read the latest epoch and, if it advanced past the
-	// epoch the cost-models response reported, discard the pair and retry. This
-	// guarantees the cached cost-models + protocol-params pair is internally
-	// consistent (same epoch) before it is applied to the process-global arrays.
+	const koios = koiosConfig(blockfrostApiKey);
+	const api: { epochsLatestParameters(): Promise<unknown> } = koios
+		? koiosApi(koios)
+		: new BlockFrostAPI(blockfrostOptions(blockfrostApiKey));
+	// Fetch raw cost models and Mesh protocol parameters in parallel. Recheck
+	// the epoch before updating the shared arrays so a boundary between the
+	// requests cannot leave us with data from two different epochs.
 	const provider = getCachedBlockfrostProvider(blockfrostApiKey);
 
 	let rawResponse: {
@@ -154,7 +143,7 @@ async function fetchAndPatch(blockfrostApiKey: string): Promise<unknown> {
 		// Re-read the latest epoch AFTER both fetches resolved. If it still
 		// equals the epoch the cost-models response reported, no boundary was
 		// crossed during the pair and the two values are consistent.
-		const epochCheck = (await api.epochsLatestParameters()) as unknown as { epoch?: number | null };
+		const epochCheck = (await api.epochsLatestParameters()) as { epoch?: number | null };
 		const fetchedEpoch = fetchedRaw?.epoch;
 		const currentEpoch = epochCheck?.epoch;
 
@@ -199,7 +188,7 @@ async function fetchAndPatch(blockfrostApiKey: string): Promise<unknown> {
 	} else {
 		// Cache the raw payload so V2-pinned consumers can patch their own
 		// mesh-sdk cost-model arrays (separate npm install, separate globals)
-		// without re-fetching from Blockfrost.
+		// without another provider request.
 		lastRawCostModelsByKey.set(blockfrostApiKey, raw);
 
 		const v1Patched = replaceListInPlace(DEFAULT_V1_COST_MODEL_LIST, raw.PlutusV1);
@@ -219,11 +208,7 @@ async function fetchAndPatch(blockfrostApiKey: string): Promise<unknown> {
 	return meshProtocol;
 }
 
-// Singleton BlockfrostProvider per API key. Multiple services + tx builders
-// used to each instantiate their own `new BlockfrostProvider(apiKey)`, which
-// gave each one its own internal cache and burned extra connections under
-// load. Reusing one instance also keeps the chain-params cache (below)
-// consistent with whatever the builder uses for its own internal calls.
+// Share a Mesh provider per source key so builders reuse connections and caches.
 const providerCache = new Map<string, BlockfrostProvider>();
 export function getCachedBlockfrostProvider(blockfrostApiKey: string): BlockfrostProvider {
 	let provider = providerCache.get(blockfrostApiKey);
@@ -251,7 +236,7 @@ export function getCachedChainProtocolParameters(blockfrostApiKey: string): unkn
  * Ensure mesh-sdk's bundled Plutus cost-model arrays reflect the chain's
  * current `cost_models_raw`, and refresh the cached mesh-format protocol
  * parameters at the same time. Safe to call before every tx build — memoized
- * for {@link CACHE_TTL_MS} so we don't hammer Blockfrost.
+ * for {@link CACHE_TTL_MS} so we don't overload the provider.
  *
  * Pass `forceRefresh: true` to bypass the cache, e.g. after a
  * PPViewHashesDontMatch retry.

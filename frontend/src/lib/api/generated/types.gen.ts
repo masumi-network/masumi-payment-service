@@ -2484,11 +2484,11 @@ export type PaymentSourceExtended = {
      */
     PaymentSourceConfig: {
         /**
-         * The RPC provider API key (e.g., Blockfrost project ID). Operator secret: only returned to keys with admin access, omitted for Read/ReadAndPay keys.
+         * The RPC project ID or network marker. Operator secret: only returned to keys with admin access, omitted for Read/ReadAndPay keys.
          */
         rpcProviderApiKey?: string;
         /**
-         * The RPC provider type (e.g., Blockfrost)
+         * Legacy RPC type. The server selects the provider per network.
          */
         rpcProvider: 'Blockfrost';
     };
@@ -10860,7 +10860,7 @@ export type PatchPaymentSourceExtendedData = {
         id: string;
         PaymentSourceConfig?: {
             /**
-             * The rpc provider (blockfrost) api key to be used for the payment source
+             * Project ID or network marker matching the server configuration, for example preprod:koios or mainnet:iagon.
              */
             rpcProviderApiKey: string;
             /**
@@ -10961,7 +10961,7 @@ export type PostPaymentSourceExtendedData = {
         paymentSourceType?: 'Web3CardanoV1' | 'Web3CardanoV2';
         PaymentSourceConfig: {
             /**
-             * The rpc provider (blockfrost) api key to be used for the payment source
+             * Project ID or network marker matching the server configuration, for example preprod:koios or mainnet:iagon.
              */
             rpcProviderApiKey: string;
             /**
@@ -11158,7 +11158,7 @@ export type GetRpcApiKeysErrors = {
 
 export type GetRpcApiKeysResponses = {
     /**
-     * Blockfrost keys
+     * RPC source keys
      */
     200: {
         status: 'success';

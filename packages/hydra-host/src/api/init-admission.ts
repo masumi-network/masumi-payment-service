@@ -21,40 +21,52 @@ export type ReadCurrentL1Parameters = (
 ) => Promise<unknown>;
 
 function unavailableL1(): HostApiError {
-	return new HostApiError('Could not read current L1 protocol parameters from Blockfrost; Init was not posted', 503);
+	return new HostApiError(
+		'Could not read current L1 protocol parameters from the chain provider; Init was not posted',
+		503,
+	);
 }
 
-/** Read the Host's existing Blockfrost secret, then fetch a bounded fresh response. */
+/** Read fresh L1 parameters with a bounded response and provider-specific credentials. */
 export async function readBlockfrostLatestParameters(
 	network: HostConfig['network'],
 	projectFile: string,
 	fetchImpl: typeof fetch = fetch,
 ): Promise<unknown> {
-	let projectId: string;
-	try {
-		projectId = (await readFile(projectFile, 'utf8')).trim();
-	} catch {
-		throw new HostApiError('Could not read the Blockfrost project ID; Init was not posted', 503);
+	const suffix = network.toUpperCase();
+	const selection = process.env[`CARDANO_PROVIDER_${suffix}`]?.trim() || 'blockfrost';
+	if (selection !== 'blockfrost' && selection !== 'koios') throw unavailableL1();
+	const koios = selection === 'koios';
+	const root = process.env[`${koios ? 'KOIOS' : 'BLOCKFROST'}_BASE_URL_${suffix}`]?.trim();
+	const headers: Record<string, string> = {};
+	if (koios) {
+		const token = process.env[`KOIOS_API_KEY_${suffix}`]?.trim();
+		if (token) headers.Authorization = `Bearer ${token}`;
+	} else {
+		let projectId: string;
+		try {
+			projectId = root
+				? (process.env[`BLOCKFROST_CUSTOM_KEY_${suffix}`]?.trim() ?? '')
+				: (await readFile(projectFile, 'utf8')).trim();
+		} catch {
+			throw new HostApiError('Could not read the Blockfrost project ID; Init was not posted', 503);
+		}
+		if (!projectId || Buffer.byteLength(projectId) > MAX_PROJECT_ID_BYTES || /\s/.test(projectId)) {
+			throw new HostApiError('The Blockfrost project ID is invalid; Init was not posted', 503);
+		}
+		headers.project_id = projectId;
 	}
-	if (projectId.length === 0 || Buffer.byteLength(projectId) > MAX_PROJECT_ID_BYTES || /\s/.test(projectId)) {
-		throw new HostApiError('The Blockfrost project ID is invalid; Init was not posted', 503);
-	}
-
 	const controller = new AbortController();
 	const timer = setTimeout(() => controller.abort(), BLOCKFROST_TIMEOUT_MS);
 	try {
-		const suffix = network.toUpperCase();
-		const root = process.env[`BLOCKFROST_BASE_URL_${suffix}`]?.trim();
-		const url = new URL(root || BLOCKFROST_BASE_URL[network]);
+		const fallback = koios
+			? `https://${network === 'mainnet' ? 'api' : network}.koios.rest/api/v1`
+			: BLOCKFROST_BASE_URL[network];
+		const url = new URL(root || fallback);
 		if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash) throw unavailableL1();
-		if (root) {
-			const customKey = process.env[`BLOCKFROST_CUSTOM_KEY_${suffix}`]?.trim();
-			if (!customKey || /\s/.test(customKey) || Buffer.byteLength(customKey) > MAX_PROJECT_ID_BYTES)
-				throw unavailableL1();
-			projectId = customKey;
-		}
-		const response = await fetchImpl(`${url.href.replace(/\/+$/, '')}/epochs/latest/parameters`, {
-			headers: { project_id: projectId },
+		const path = koios ? 'epoch_params?order=epoch_no.desc&limit=1' : 'epochs/latest/parameters';
+		const response = await fetchImpl(`${url.href.replace(/\/+$/, '')}/${path}`, {
+			headers,
 			signal: controller.signal,
 			redirect: 'error',
 		});
@@ -74,7 +86,10 @@ export async function readBlockfrostLatestParameters(
 			}
 			chunks.push(Buffer.from(chunk.value));
 		}
-		return JSON.parse(Buffer.concat(chunks, totalBytes).toString('utf8')) as unknown;
+		const result: unknown = JSON.parse(Buffer.concat(chunks, totalBytes).toString('utf8'));
+		if (!koios) return result;
+		if (!Array.isArray(result) || result.length !== 1 || !isPlainObject(result[0])) throw unavailableL1();
+		return result[0];
 	} catch {
 		throw unavailableL1();
 	} finally {

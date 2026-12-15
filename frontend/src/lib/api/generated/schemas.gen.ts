@@ -4863,14 +4863,14 @@ export const PaymentSourceExtendedSchema = {
             properties: {
                 rpcProviderApiKey: {
                     type: 'string',
-                    description: 'The RPC provider API key (e.g., Blockfrost project ID). Operator secret: only returned to keys with admin access, omitted for Read/ReadAndPay keys.'
+                    description: 'The RPC project ID or network marker. Operator secret: only returned to keys with admin access, omitted for Read/ReadAndPay keys.'
                 },
                 rpcProvider: {
                     type: 'string',
                     enum: [
                         'Blockfrost'
                     ],
-                    description: 'The RPC provider type (e.g., Blockfrost)'
+                    description: 'Legacy RPC type. The server selects the provider per network.'
                 }
             },
             required: [

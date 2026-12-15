@@ -391,7 +391,7 @@ export const scheduledJobs: JobDefinition[] = [
 		run: checkLatestTransactions,
 	},
 	{
-		// Offset from the scanner so the two are not contending for Blockfrost
+		// Offset from the scanner so the two are not contending for provider
 		// quota in the same instant — the quarantine exists largely because of
 		// rate-limited lookups, and having the drain compete with the scanner
 		// would be self-defeating.
@@ -541,7 +541,7 @@ export const scheduledJobs: JobDefinition[] = [
 	{
 		// 57500 keeps the staggered startup on its own scheduler slot — 55000
 		// and 60000 are taken by the fund-transfer processor and confirmation
-		// checker, which also lock hot wallets and call Blockfrost at startup.
+		// checker, which also lock hot wallets and call the provider at startup.
 		initialDelayMs: 57500,
 		intervalMs: CONSTANTS.FUND_DISTRIBUTION_CHECK_INTERVAL_S * 1000,
 		startMessage: 'Starting fund distribution processing',

@@ -4869,14 +4869,14 @@
                         "properties": {
                             "rpcProviderApiKey": {
                                 "type": "string",
-                                "description": "The RPC provider API key (e.g., Blockfrost project ID). Operator secret: only returned to keys with admin access, omitted for Read/ReadAndPay keys."
+                                "description": "The RPC project ID or network marker. Operator secret: only returned to keys with admin access, omitted for Read/ReadAndPay keys."
                             },
                             "rpcProvider": {
                                 "type": "string",
                                 "enum": [
                                     "Blockfrost"
                                 ],
-                                "description": "The RPC provider type (e.g., Blockfrost)"
+                                "description": "Legacy RPC type. The server selects the provider per network."
                             }
                         },
                         "required": [
@@ -24357,7 +24357,7 @@
                                             "rpcProviderApiKey": {
                                                 "type": "string",
                                                 "maxLength": 250,
-                                                "description": "The rpc provider (blockfrost) api key to be used for the payment source"
+                                                "description": "Project ID or network marker matching the server configuration, for example preprod:koios or mainnet:iagon."
                                             },
                                             "rpcProvider": {
                                                 "type": "string",
@@ -24629,7 +24629,7 @@
                                             "rpcProviderApiKey": {
                                                 "type": "string",
                                                 "maxLength": 250,
-                                                "description": "The rpc provider (blockfrost) api key to be used for the payment source"
+                                                "description": "Project ID or network marker matching the server configuration, for example preprod:koios or mainnet:iagon."
                                             },
                                             "rpcProvider": {
                                                 "type": "string",
@@ -25187,8 +25187,8 @@
         },
         "/rpc-api-keys": {
             "get": {
-                "description": "Gets rpc api keys, currently only blockfrost is supported (internal)",
-                "summary": "List Blockfrost API keys. (admin access required)",
+                "description": "Lists stored source keys and network markers. Provider credentials configured through environment variables are excluded.",
+                "summary": "List RPC source keys (admin access required)",
                 "tags": [
                     "rpc-api-keys"
                 ],
@@ -25226,7 +25226,7 @@
                 ],
                 "responses": {
                     "200": {
-                        "description": "Blockfrost keys",
+                        "description": "RPC source keys",
                         "content": {
                             "application/json": {
                                 "schema": {
@@ -25265,7 +25265,7 @@
                                                 {
                                                     "network": "Preprod",
                                                     "id": "unique_cuid_v2",
-                                                    "rpcProviderApiKey": "blockfrost_api_key",
+                                                    "rpcProviderApiKey": "preprod:koios",
                                                     "rpcProvider": "Blockfrost",
                                                     "createdAt": "1970-01-20T20:00:36.260Z",
                                                     "updatedAt": "1970-01-20T20:00:36.260Z"
@@ -39410,7 +39410,7 @@
                                                                 },
                                                                 {
                                                                     "id": "cardano.rpc_provider",
-                                                                    "label": "Blockfrost API key",
+                                                                    "label": "Cardano provider key or marker",
                                                                     "isComplete": true,
                                                                     "detail": null
                                                                 },
@@ -39450,7 +39450,7 @@
                                                         },
                                                         {
                                                             "id": "cardano.rpc_provider",
-                                                            "label": "Blockfrost API key",
+                                                            "label": "Cardano provider key or marker",
                                                             "isComplete": true,
                                                             "detail": null
                                                         },

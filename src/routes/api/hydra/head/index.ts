@@ -391,7 +391,7 @@ export async function verifyPersistedHydraHeadOnChain(
 	}
 	// Anchor resolution is best-effort and immutable once stored: the parent
 	// point of an L1-confirmed InitTx block never changes, so skip the three
-	// Blockfrost round-trips on every later verification (top-up, decommit,
+	// provider round-trips on every later verification (top-up, decommit,
 	// commit all pass through here). A transient failure yields null instead of
 	// throwing — the anchor must never take down a verification that already
 	// proved the InitTx — and the init backfill retries null anchors.
