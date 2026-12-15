@@ -27,7 +27,7 @@ Learn more about Masumi in our [Introduction Guide](https://www.masumi.network/d
 
 Prerequisites: Node.js 24.22.1 or later in the 24.x line, [pnpm](https://pnpm.io), and a PostgreSQL ≥ 13 database (the x402 migrations use the built-in `gen_random_uuid()`).
 
-For Iagon Insight, native Koios or an existing deployment, see [Cardano providers](docs/configuration.md#cardano-provider-selection). The seed requires Preprod. Mainnet is optional.
+Choose native Koios, Iagon Insight, Demeter.run or the default Blockfrost service for each network. See [Cardano provider setup](docs/configuration.md#cardano-provider-selection) for Preprod and Mainnet examples. The seed requires Preprod. Mainnet is optional.
 
 ```bash
 git clone https://github.com/masumi-network/masumi-payment-service.git
