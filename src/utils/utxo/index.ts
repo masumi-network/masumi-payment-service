@@ -210,12 +210,7 @@ export function selectCollateralUtxo(
 }
 
 /**
- * Sorts UTXOs by lovelace amount in descending order (O(n log n)), pure-ADA
- * UTxOs ahead of token-carrying ones.
- *
- * Registry paths take `[0]` as the forced tx input; leading with a pure-ADA
- * UTxO keeps the agent NFT / other tokens from being moved as a side effect.
- * A token-carrying UTxO still leads when the wallet has no pure-ADA one.
+ * Sorts UTXOs by lovelace amount in descending order (O(n log n)).
  *
  * Uses BigInt comparisons throughout — see `getLovelaceFromUtxo`. The
  * comparator cannot return `bigint`, so it converts the sign of the
@@ -224,13 +219,11 @@ export function selectCollateralUtxo(
 export function sortUtxosByLovelaceDesc(utxos: UTxO[]): UTxO[] {
 	const utxosWithLovelace = utxos.map((utxo) => ({
 		utxo,
-		isPureAda: isPureAdaUtxo(utxo),
 		lovelace: getLovelaceFromUtxo(utxo),
 	}));
 
 	return utxosWithLovelace
 		.sort((a, b) => {
-			if (a.isPureAda !== b.isPureAda) return a.isPureAda ? -1 : 1;
 			if (b.lovelace > a.lovelace) return 1;
 			if (b.lovelace < a.lovelace) return -1;
 			// Deterministic tie-break. Registry paths take `[0]` as the tx's

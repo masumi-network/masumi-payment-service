@@ -9,7 +9,7 @@ import { DEFAULTS } from '@masumi/payment-core/config';
 import { getRegistryScriptFromNetworkHandlerV2 } from '@/utils/generator/contract-generator';
 import { getCachedChainProtocolParameters } from '@/utils/mesh-cost-model-sync';
 import { Mutex, MutexInterface, tryAcquire } from 'async-mutex';
-import { sortUtxosByLovelaceDesc } from '@/utils/utxo';
+import { preferAdaOnlyUtxos, sortUtxosByLovelaceDesc } from '@/utils/utxo';
 import {
 	connectExistingTransaction,
 	createMeshProvider,
@@ -219,7 +219,7 @@ export async function registerInboxAgentV2() {
 				// disambiguated by a distinct nonce. A 1-UTxO wallet can drive a full
 				// batch (Conway phase-1 lets that UTxO double as collateral too).
 				const spendableUtxos = sortUtxosByLovelaceDesc(utxos);
-				const sharedFirstUtxo = spendableUtxos[0];
+				const sharedFirstUtxo = preferAdaOnlyUtxos(spendableUtxos)[0];
 
 				// Nonce range caps mints-per-input at 240; REGISTRY_BATCH_SIZE is far
 				// below that. Guard anyway: defer any overflow to the next tick.

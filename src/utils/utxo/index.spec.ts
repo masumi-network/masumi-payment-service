@@ -142,21 +142,20 @@ describe('sortUtxosByLovelaceDesc', () => {
 	});
 });
 
-describe('sortUtxosByLovelaceDesc with token-carrying UTxOs', () => {
-	it('leads with a pure-ADA UTxO even when a token UTxO holds more lovelace', () => {
-		const tokenUtxo = makeUtxo({ txHash: 'agent-nft', amount: [lovelace(90_000_000), token(1)] });
-		const adaUtxo = makeUtxo({ txHash: 'ada', amount: [lovelace(10_000_000)] });
+describe('registry inputs with token-carrying UTxOs', () => {
+	it('keeps the largest input first for single mints that reuse it as collateral', () => {
+		const mixed = makeUtxo({ txHash: 'agent-nft', amount: [lovelace(90_000_000), token(1)] });
+		const small = makeUtxo({ txHash: 'ada', amount: [lovelace(1_000_000)] });
+		const sorted = sortUtxosByLovelaceDesc([small, mixed]);
 
-		expect(sortUtxosByLovelaceDesc([tokenUtxo, adaUtxo]).map((utxo) => utxo.input.txHash)).toEqual([
-			'ada',
-			'agent-nft',
-		]);
+		expect(sorted[0]).toBe(mixed);
+		// Batch mints choose collateral separately and can prefer the smaller input.
+		expect(preferAdaOnlyUtxos(sorted)[0]).toBe(small);
 	});
 
-	it('leads with the token UTxO when the wallet has no pure-ADA UTxO', () => {
-		const tokenUtxo = makeUtxo({ txHash: 'agent-nft', amount: [lovelace(90_000_000), token(1)] });
-
-		expect(sortUtxosByLovelaceDesc([tokenUtxo])[0]).toBe(tokenUtxo);
+	it('uses the largest mixed input when there is no pure-ADA input', () => {
+		const mixed = makeUtxo({ txHash: 'agent-nft', amount: [lovelace(90_000_000), token(1)] });
+		expect(preferAdaOnlyUtxos(sortUtxosByLovelaceDesc([mixed]))[0]).toBe(mixed);
 	});
 });
 
