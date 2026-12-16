@@ -89,7 +89,6 @@ import {
 
 const HEAD_ID = 'cuid_v2_auto_generated';
 const TAG = ['hydra'];
-
 const jsonBody = (schema: Parameters<typeof successResponse>[1], example: unknown) => ({
 	content: { 'application/json': { schema: schema.openapi({ example }) } },
 });
@@ -528,7 +527,7 @@ export function registerHydraPaths({ registry, apiKeyAuth }: SwaggerRegistrarCon
 		path: '/hydra/head/topup/recover',
 		summary: 'Recover a deposit the head never absorbed. (admin access required)',
 		description:
-			'A hydra-node only considers a deposit while it is inside its window, so a deposit can confirm on L1 and never reach the head. This asks the node to return it to the wallet it came from; it is refused before the deposit deadline has passed. After a prior attempt, the operator must inspect wallet, L1, and mempool and set acknowledgePendingRecoveryRisk. The server checks fresh L1 and node state, but cannot prove the earlier recovery is absent from the mempool.',
+			'A hydra-node only considers a deposit while it is inside its window, so a deposit can confirm on L1 and never reach the head. This asks the node to return it to the wallet it came from; it is refused before the deposit deadline has passed. Without a live node (head closed, disabled or quarantined) the service posts the recover on L1 itself and the participant hot wallet pays the fee. After a prior attempt, the operator must inspect wallet, L1, and mempool and set acknowledgePendingRecoveryRisk. The server checks fresh L1 and node state, but cannot prove the earlier recovery is absent from the mempool.',
 		tags: TAG,
 		security: secured,
 		request: { body: jsonBody(recoverTopupInput, { topupId: 'cuid_v2_auto_generated' }) },
@@ -541,6 +540,7 @@ export function registerHydraPaths({ registry, apiKeyAuth }: SwaggerRegistrarCon
 			...unauthorized,
 			...notFound,
 			409: { description: 'The deposit is not recoverable yet, or has already been absorbed or recovered' },
+			502: { description: 'The recover could not be built or submitted on L1' },
 		},
 	});
 	registry.registerPath({
