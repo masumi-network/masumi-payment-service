@@ -254,6 +254,33 @@ describe('provisionNode', () => {
 		expect(replay.record.nodeId).toBe(record.nodeId);
 		expect(replay.record.depositActivationSeconds).toBe(REQUEST.depositActivationSeconds);
 	});
+
+	it('reuses a supplied hydraSigningKey across separate nodes while generating fresh Cardano keys', async () => {
+		const first = await provisionNode(REQUEST, deps);
+		const suppliedSk = first.secrets!.hydraSigningKey;
+		const second = await provisionNode(
+			{ ...REQUEST, idempotencyKey: 'idem-reused', hydraSigningKey: suppliedSk },
+			deps,
+		);
+
+		expect(second.record.nodeId).not.toBe(first.record.nodeId);
+		expect(second.record.hydraVerificationKey).toBe(first.record.hydraVerificationKey);
+		expect(second.record.cardanoVerificationKey).not.toBe(first.record.cardanoVerificationKey);
+		expect(second.secrets?.hydraSigningKey).toBe(suppliedSk);
+	});
+
+	it('400s a malformed hydraSigningKey', async () => {
+		await expect(
+			provisionNode({ ...REQUEST, idempotencyKey: 'idem-bad-key', hydraSigningKey: 'not-a-key' }, deps),
+		).rejects.toMatchObject({ status: 400 });
+	});
+
+	it('409s a replayed idempotency key carrying a different hydraSigningKey', async () => {
+		await provisionNode(REQUEST, deps);
+		await expect(provisionNode({ ...REQUEST, hydraSigningKey: `5820${'ab'.repeat(32)}` }, deps)).rejects.toThrow(
+			/hydraSigningKey/,
+		);
+	});
 });
 
 describe('acknowledgeEscrow', () => {

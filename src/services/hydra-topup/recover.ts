@@ -19,6 +19,7 @@ import { HydraHeadStatus, HydraTopupStatus, type Network } from '@/generated/pri
 import { prisma } from '@masumi/payment-core/db';
 import { logger } from '@masumi/payment-core/logger';
 import { getHydraConnectionManager } from '@/services/hydra-connection-manager/hydra-connection-manager.service';
+import { recoverDepositWithoutNode } from '@/services/hydra-deposit-recovery/recover-on-l1';
 import { HYDRA_HEAD_STATUS_RANK } from '@/services/hydra-connection-manager/head-status-rank';
 import { HydraTransportAmbiguousError, HydraTransportError } from '@/lib/hydra/hydra/errors';
 import type { HydraNode } from '@/lib/hydra/hydra/node';
@@ -44,9 +45,10 @@ export type DepositRecovery = {
 /**
  * Ask the node to return one deposit's funds.
  *
- * The node is the only party that can do this: the deposit script is spendable
- * by a recover transaction it builds, and only after the deadline written into
- * the deposit's own datum.
+ * The node builds the recover transaction, which spends the deposit script only
+ * after the deadline written into the deposit's own datum. Without a live node
+ * the service builds the same transaction on L1 and the participant's hot wallet
+ * pays the fee: the deposit validator checks no signer, only the deadline.
  */
 export async function recoverHydraDeposit(
 	topupId: string,
@@ -67,6 +69,7 @@ export async function recoverHydraDeposit(
 			HydraHead: { select: { status: true, headIdentifier: true } },
 			LocalParticipant: {
 				select: {
+					walletId: true,
 					Wallet: {
 						select: {
 							PaymentSource: {
@@ -143,10 +146,17 @@ export async function recoverHydraDeposit(
 	const manager = getHydraConnectionManager();
 	const node = manager.getNode(topup.hydraHeadId);
 	if (node === null) {
-		throw createHttpError(
-			502,
-			'no live connection to this head’s node, so the recovery cannot be requested. Check the connection and try again',
-		);
+		const { recoverTxHash } = await recoverDepositWithoutNode({
+			hotWalletId: topup.LocalParticipant.walletId,
+			depositTxHash: topup.depositTxHash,
+			headIdentifier: topup.HydraHead.headIdentifier,
+		});
+		await markRecoveryRequested(topup.id);
+		return {
+			depositTxHash: topup.depositTxHash,
+			requested: true,
+			reason: `no live connection to this head’s node, so the service posted recover ${recoverTxHash} on L1. Watch the wallet`,
+		};
 	}
 
 	// A closed head confirms no more snapshots, and its fanout pays out only
@@ -360,5 +370,17 @@ async function restoreRecoveryClaim(topupId: string, claimAt: Date, previousAtte
 	} catch (error) {
 		logger.warn(`hydra: could not restore the recovery attempt marker for ${topupId}`, { error });
 		return false;
+	}
+}
+
+/** Record that an L1 fallback recovery was posted (only set once). */
+async function markRecoveryRequested(topupId: string): Promise<void> {
+	try {
+		await prisma.hydraTopup.updateMany({
+			where: { id: topupId, recoveryRequestedAt: null },
+			data: { recoveryRequestedAt: new Date() },
+		});
+	} catch (error) {
+		logger.warn(`hydra: could not record the recovery request for ${topupId}`, { error });
 	}
 }
