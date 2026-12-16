@@ -105,7 +105,11 @@ export function GuardedWalletSummary({
               <span className="font-mono" title={guarded.hydraPartyVkey}>
                 {guarded.hydraPartyVkey.slice(0, 10)}...{guarded.hydraPartyVkey.slice(-8)}
               </span>
-              <CopyButton value={guarded.hydraPartyVkey} className="h-6 w-6" />
+              <CopyButton
+                value={guarded.hydraPartyVkey}
+                className="h-6 w-6"
+                label="Copy Hydra party key"
+              />
             </div>
           )}
         </div>
