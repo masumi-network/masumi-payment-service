@@ -10,7 +10,7 @@ import { getRegistryScriptFromNetworkHandlerV2 } from '@/utils/generator/contrac
 import { getCachedChainProtocolParameters } from '@/utils/mesh-cost-model-sync';
 import { Mutex, MutexInterface, tryAcquire } from 'async-mutex';
 import { interpretBlockchainError } from '@masumi/payment-core/blockchain-error-interpreter';
-import { sortUtxosByLovelaceDesc } from '@/utils/utxo';
+import { preferAdaOnlyUtxos, sortUtxosByLovelaceDesc } from '@/utils/utxo';
 import {
 	connectExistingTransaction,
 	createMeshProvider,
@@ -310,11 +310,11 @@ export async function registerAgentV2() {
 					// single `firstUtxo` and is disambiguated by a distinct nonce
 					// (0x10, 0x11, …). This means even a 1-UTxO wallet can register a
 					// full batch (the prior code wrongly demanded one wallet UTxO per
-					// agent). We pick the largest UTxO as the shared firstUtxo; the
+					// agent). We prefer the largest pure-ADA input here. The
 					// builder de-dupes it down to a single txIn, and Conway phase-1
 					// permits it to double as collateral, so no extra UTxO is needed.
 					const spendableUtxos = sortUtxosByLovelaceDesc(utxos);
-					const sharedFirstUtxo = spendableUtxos[0];
+					const sharedFirstUtxo = preferAdaOnlyUtxos(spendableUtxos)[0];
 
 					// The nonce range caps mints-per-input at 240. REGISTRY_BATCH_SIZE is
 					// far below that, but guard anyway: process at most that many this
