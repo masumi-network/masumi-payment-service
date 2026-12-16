@@ -29,6 +29,26 @@ function parseNumberEnv(name: string, rawValue: string | undefined, fallback: st
 	return parsed;
 }
 
+const DEFAULT_RETENTION_DAYS = 30;
+const MAX_RETENTION_DAYS = 36_500;
+
+// Whole days a cleanup job keeps finished rows before it deletes them. 0 keeps
+// all history. An empty value counts as unset. Digits only, so exponents and
+// long decimals cannot round to 0 or 1 inside Number().
+export function parseRetentionDaysEnv(name: string, rawValue: string | undefined): number | null {
+	const value = rawValue?.trim() || String(DEFAULT_RETENTION_DAYS);
+	if (!/^\d+$/.test(value)) {
+		throw new Error(`${name} must be a whole number of days (0 keeps all history)`);
+	}
+	const days = Number(value);
+	if (days === 0) return null;
+	// A fixed cap keeps every cutoff a valid Postgres timestamp, whatever the clock does.
+	if (days > MAX_RETENTION_DAYS) {
+		throw new Error(`${name} must be at most ${MAX_RETENTION_DAYS}; use 0 to keep all history`);
+	}
+	return days;
+}
+
 const batchPaymentInterval = parseNumberEnv('BATCH_PAYMENT_INTERVAL', process.env.BATCH_PAYMENT_INTERVAL, '30', 5);
 const checkTxInterval = parseNumberEnv('CHECK_TX_INTERVAL', process.env.CHECK_TX_INTERVAL, '20', 15);
 const checkCollectionInterval = parseNumberEnv(
@@ -331,6 +351,15 @@ export const CONFIG = {
 		10,
 		parseNumberEnv('ORPHAN_ACTION_CLEANUP_BATCH_SIZE', process.env.ORPHAN_ACTION_CLEANUP_BATCH_SIZE, '500', 0),
 	),
+	// Retention in days for rows that only grow. null keeps all history.
+	WEBHOOK_DELIVERY_RETENTION_DAYS: parseRetentionDaysEnv(
+		'WEBHOOK_DELIVERY_RETENTION_DAYS',
+		process.env.WEBHOOK_DELIVERY_RETENTION_DAYS,
+	),
+	TX_SYNC_QUARANTINE_RETENTION_DAYS: parseRetentionDaysEnv(
+		'TX_SYNC_QUARANTINE_RETENTION_DAYS',
+		process.env.TX_SYNC_QUARANTINE_RETENTION_DAYS,
+	),
 };
 
 export const CONSTANTS = {
@@ -346,7 +375,7 @@ export const CONSTANTS = {
 	// Requests beyond this cap remain Pending and are picked up by a later batch.
 	FUND_DISTRIBUTION_MAX_OUTPUTS_PER_TX: 100,
 	// Grace before a submitted distribution is even checked for confirmation.
-	// Blockfrost has not indexed a tx submitted in the current cycle, and a
+	// The provider has not indexed a tx submitted in the current cycle, and a
 	// not-found there would otherwise look like a failure.
 	FUND_DISTRIBUTION_CONFIRMATION_DELAY_MS: 5 * 60 * 1000, // 5 minutes
 	// Upper bound for the configurable batch window. Also keeps the value
@@ -356,7 +385,7 @@ export const CONSTANTS = {
 	// After a distribution attempt fails pre-broadcast, wait this long before
 	// re-creating a request for the same target. Retrying is correct (the
 	// wallets are still low), but without a cooldown a persistent failure
-	// (bad Blockfrost key, malformed address) re-fired FUND_DISTRIBUTION_FAILED
+	// (invalid provider settings, malformed address) re-fired FUND_DISTRIBUTION_FAILED
 	// every 30s cycle.
 	FUND_DISTRIBUTION_FAILURE_RETRY_COOLDOWN_MS: 5 * 60 * 1000, // 5 minutes
 	// Minimum gap between "fund wallet itself is underfunded" alerts. The

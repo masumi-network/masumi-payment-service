@@ -238,7 +238,7 @@ export function sortUtxosByLovelaceDesc(utxos: UTxO[]): UTxO[] {
 			// equal-lovelace UTxOs must not swap places between builds. Array
 			// sort is stable, but the provider's UTxO order is not guaranteed
 			// stable across calls, so equal sizes previously left the asset name
-			// dependent on whatever order Blockfrost happened to return.
+			// dependent on whatever order the provider happened to return.
 			return utxoRefKey(a.utxo.input).localeCompare(utxoRefKey(b.utxo.input));
 		})
 		.map((item) => item.utxo);

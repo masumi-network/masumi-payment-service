@@ -336,11 +336,19 @@ export async function validateRepairTransaction(params: {
 		if (decoded.blockchainIdentifier !== params.blockchainIdentifier) continue;
 		matchingDatumCount += 1;
 
-		if (output.consumed_by_tx === undefined) {
+		let consumed = output.consumed_by_tx;
+		if (consumed === undefined && blockfrost.lookupOutputSpend) {
+			try {
+				consumed = await blockfrost.lookupOutputSpend(params.txHash, output.output_index, output.address);
+			} catch (error) {
+				throw chainReadError(error);
+			}
+		}
+		if (consumed === undefined) {
 			unknownSpentStatusCount += 1;
 			continue;
 		}
-		if (output.consumed_by_tx !== null) {
+		if (consumed !== null) {
 			spentMatchingDatumCount += 1;
 			continue;
 		}

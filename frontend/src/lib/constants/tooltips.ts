@@ -6,9 +6,8 @@ export const TOOLTIP_TEXTS = {
   FEE_RECEIVER_WALLET:
     'The wallet address that will receive transaction fees from all payments processed through this payment source. This should be a wallet you control and can access.',
   NETWORK:
-    'Choose between Mainnet (live transactions with real ADA) or Preprod (testnet for development and testing). Make sure your Blockfrost API key matches the selected network.',
-  BLOCKFROST_API_KEY:
-    'Your Blockfrost API key is required to interact with the Cardano blockchain. Get your free API key from blockfrost.io/dashboard and ensure it matches your selected network (Mainnet or Preprod).',
+    'Choose between Mainnet (live transactions with real ADA) or Preprod (testnet for development and testing). Use the provider configured for that network.',
+  PROVIDER_KEY: 'Use a provider key or marker for the selected network (Mainnet or Preprod).',
   FEE_PERMILLE: 'The fee percentage charged per transaction (0–100%). One decimal place.',
   ADMIN_WALLETS:
     'Admin wallets have special permissions to manage this payment source, including updating configurations and handling administrative tasks. You can use default wallets or specify custom ones.',

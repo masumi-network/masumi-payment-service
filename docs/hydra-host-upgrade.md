@@ -248,9 +248,9 @@ Keep the pause as short as you can. Three limits apply:
 
 The payment service image comes from the same tag:
 `ghcr.io/masumi-network/masumi-payment-service:<tag>`. Its version shows on the
-main page of the admin UI. Upgrade it the same way you deploy it today, and run
-its database migrations as part of the deploy. See
-[deployment.md](deployment.md).
+main page of the admin UI. Upgrade it the same way you deploy it today. The
+container applies its database migrations when it starts. See
+[deployment.md](deployment.md#migrations-run-on-container-start).
 
 ## Rotate Host tokens
 

@@ -8,16 +8,7 @@ import { Label } from '@/components/ui/label';
 import { Input } from '@/components/ui/input';
 import { Spinner } from '@/components/ui/spinner';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
-import {
-  Key,
-  ArrowRight,
-  Copy,
-  AlertTriangle,
-  ChevronDown,
-  ChevronUp,
-  Info,
-  ExternalLink,
-} from 'lucide-react';
+import { Key, ArrowRight, Copy, AlertTriangle, ChevronDown, ChevronUp, Info } from 'lucide-react';
 import { useAppContext } from '@/lib/contexts/AppContext';
 import { cn, shortenAddress } from '@/lib/utils';
 import { PaymentSourceTypeBadge } from '@/components/payment-sources/PaymentSourceTypeBadge';
@@ -52,7 +43,7 @@ export function PaymentSourceSetupScreen({
   } = useForm<PaymentSourceFormValues>({
     resolver: zodResolver(paymentSourceSchema),
     defaultValues: {
-      blockfrostApiKey: '',
+      rpcProviderApiKey: '',
       requiredAdminSignatures: 2,
     },
   });
@@ -68,7 +59,7 @@ export function PaymentSourceSetupScreen({
         badge={
           <PaymentSourceTypeBadge paymentSourceType={DEFAULT_PAYMENT_SOURCE_TYPE} showDefault />
         }
-        description="Connect to Blockfrost and create the V2 source. Your wallets from the previous step are linked automatically."
+        description="Create the V2 source. Your wallets from the previous step are linked automatically."
       />
 
       <div className="rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-950 dark:border-amber-900/50 dark:bg-amber-950/20 dark:text-amber-100">
@@ -99,9 +90,9 @@ export function PaymentSourceSetupScreen({
                 <Key className="h-5 w-5 text-primary" />
               </div>
               <div>
-                <CardTitle className="text-base">Blockfrost API key</CardTitle>
+                <CardTitle className="text-base">Cardano provider</CardTitle>
                 <CardDescription className="mt-0.5">
-                  Required to connect to the Cardano blockchain
+                  Use the provider configured for {network}
                 </CardDescription>
               </div>
             </div>
@@ -109,59 +100,49 @@ export function PaymentSourceSetupScreen({
           <CardContent className="space-y-4">
             <div className="space-y-3">
               <div className="flex items-center gap-2">
-                <Label htmlFor="blockfrostApiKey" className="text-sm font-medium">
-                  API key <span className="text-destructive">*</span>
+                <Label htmlFor="rpcProviderApiKey" className="text-sm font-medium">
+                  Key or network marker <span className="text-destructive">*</span>
                 </Label>
                 <Tooltip>
                   <TooltipTrigger asChild>
                     <button
                       type="button"
-                      aria-label="About the Blockfrost API key"
+                      aria-label="About the Cardano provider"
                       className="inline-flex rounded-full p-1 text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                     >
                       <Info className="size-4" aria-hidden />
                     </button>
                   </TooltipTrigger>
                   <TooltipContent>
-                    <p>Get a free API key at blockfrost.io</p>
-                    <p className="text-xs text-muted-foreground mt-1">
-                      Make sure to select the correct network (
-                      {network === 'Mainnet' ? 'Mainnet' : 'Preprod'})
-                    </p>
+                    <p>The server selects the provider for each network.</p>
+                    <p>Configure Iagon keys and Koios tokens on the server.</p>
                   </TooltipContent>
                 </Tooltip>
               </div>
               <div className="flex flex-col gap-3 sm:flex-row sm:items-center">
                 <Input
-                  id="blockfrostApiKey"
-                  type="text"
-                  placeholder={`Enter your ${network === 'Mainnet' ? 'Mainnet' : 'Preprod'} API key`}
-                  {...register('blockfrostApiKey')}
+                  id="rpcProviderApiKey"
+                  type="password"
+                  required
+                  spellCheck={false}
+                  aria-describedby="provider-help"
+                  aria-invalid={!!errors.rpcProviderApiKey}
+                  placeholder="Enter a key or network marker"
+                  {...register('rpcProviderApiKey')}
                   className={cn(
                     'sm:flex-1 transition-all focus:ring-2 focus:ring-primary/20',
-                    errors.blockfrostApiKey && 'border-destructive',
+                    errors.rpcProviderApiKey && 'border-destructive',
                   )}
                 />
-                <a
-                  href="https://blockfrost.io"
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-flex items-center justify-center gap-1.5 rounded-lg border bg-muted/30 px-4 py-2 text-sm font-medium text-primary hover:bg-muted/50 transition-all hover:translate-y-[-1px] group"
-                >
-                  Get API key{' '}
-                  <ExternalLink className="h-3.5 w-3.5 transition-transform group-hover:translate-x-0.5" />
-                </a>
               </div>
-              <p className="text-xs text-muted-foreground">
-                Your key must be for the{' '}
-                <span className="font-medium text-foreground">
-                  {network === 'Mainnet' ? 'Mainnet' : 'Preprod Testnet'}
-                </span>{' '}
-                network
+              <p id="provider-help" className="text-xs text-muted-foreground">
+                For {network}, enter your Blockfrost project ID, or use{' '}
+                <code>{network.toLowerCase()}:koios</code> for Koios or{' '}
+                <code>{network.toLowerCase()}:iagon</code> for Iagon with a server key.
               </p>
-              {errors.blockfrostApiKey && (
+              {errors.rpcProviderApiKey && (
                 <p className="text-xs text-destructive animate-fade-in">
-                  {errors.blockfrostApiKey.message}
+                  {errors.rpcProviderApiKey.message}
                 </p>
               )}
             </div>
