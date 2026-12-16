@@ -1,6 +1,7 @@
 import { beforeAll, beforeEach, describe, expect, it, jest } from '@jest/globals';
 import type { Mock } from 'jest-mock';
 import { HydraHeadStatus } from '@/generated/prisma/client';
+import { HydraCommandRefusedUnsyncedError } from '@/lib/hydra/hydra/errors';
 
 type AnyMock = Mock<(...args: any[]) => any>;
 
@@ -30,9 +31,11 @@ jest.unstable_mockModule('@/services/hydra-connection-manager/hydra-connection-m
 
 let handler: (args: { input: Record<string, unknown> }) => Promise<Record<string, unknown>>;
 let remainingHandler: typeof handler;
+let fanoutsInFlight: Set<string>;
 
 beforeAll(async () => {
 	const { partialFanoutHeadPost, fanoutRemainingGet } = await import('./partial-fanout');
+	({ fanoutsInFlight } = await import('./fanout-in-flight'));
 	handler = (partialFanoutHeadPost as unknown as { handler: typeof handler }).handler;
 	remainingHandler = (fanoutRemainingGet as unknown as { handler: typeof handler }).handler;
 });
@@ -69,6 +72,7 @@ const fanningOutNodeState = (remainingOutputs: Record<string, unknown>, mode: st
 
 beforeEach(() => {
 	jest.resetAllMocks();
+	fanoutsInFlight.clear();
 	mockFindHead.mockResolvedValueOnce(closedHead).mockResolvedValue({ status: HydraHeadStatus.FanningOut });
 	mockNodeGet.mockResolvedValue(closedNodeState({ [A]: OUTPUT, [B]: OUTPUT, [C]: OUTPUT }));
 });
@@ -90,6 +94,15 @@ describe('fanoutRemainingGet', () => {
 });
 
 describe('partialFanoutHeadPost', () => {
+	it('reserves the head before the asynchronous node read', async () => {
+		mockNodeGet.mockImplementation(async () => {
+			expect(fanoutsInFlight.has('head-1')).toBe(true);
+			return closedNodeState({ [A]: OUTPUT });
+		});
+		await handler({ input: { headId: 'head-1', outputRefs: [A] } });
+		expect(fanoutsInFlight.has('head-1')).toBe(false);
+	});
+
 	it('sends the selected outputs from the closed head state before the first step', async () => {
 		await expect(handler({ input: { headId: 'head-1', outputRefs: [A, B.toUpperCase()] } })).resolves.toEqual({
 			headId: 'head-1',
@@ -173,6 +186,20 @@ describe('partialFanoutHeadPost', () => {
 		},
 	);
 
+	it('answers an unsynced refusal as not posted, without a head error', async () => {
+		mockPartialFanout.mockRejectedValue(
+			new HydraCommandRefusedUnsyncedError(
+				'Command PartialFanout was refused: the node is not synced with the chain (drift 90s)',
+			),
+		);
+
+		await expect(handler({ input: { headId: 'head-1', outputRefs: [A] } })).rejects.toMatchObject({
+			statusCode: 503,
+			message: expect.stringMatching(/step was not posted/),
+		});
+		expect(mockRecordHeadError).not.toHaveBeenCalled();
+	});
+
 	it('records a refused step on the head', async () => {
 		const refused = new Error('Command PartialFanout failed');
 		mockPartialFanout.mockRejectedValue(refused);
@@ -185,5 +212,25 @@ describe('partialFanoutHeadPost', () => {
 			refused,
 			'PartialFanout',
 		);
+	});
+
+	// A refusal of either step would fail both waiters, the one that landed included.
+	it('refuses a second step while the first is in flight, without recording an error', async () => {
+		mockFindHead.mockReset();
+		mockFindHead.mockResolvedValue(closedHead);
+		let landFirst!: () => void;
+		mockPartialFanout.mockImplementationOnce(() => new Promise<void>((resolve) => (landFirst = resolve)));
+
+		const first = handler({ input: { headId: 'head-1', outputRefs: [A] } });
+		await new Promise((resolve) => setImmediate(resolve));
+		await expect(handler({ input: { headId: 'head-1', outputRefs: [B] } })).rejects.toMatchObject({
+			status: 409,
+			message: 'Hydra head fanout is already in progress',
+		});
+		landFirst();
+
+		await expect(first).resolves.toMatchObject({ headId: 'head-1', selectedCount: 1 });
+		expect(mockPartialFanout).toHaveBeenCalledTimes(1);
+		expect(mockRecordHeadError).not.toHaveBeenCalled();
 	});
 });

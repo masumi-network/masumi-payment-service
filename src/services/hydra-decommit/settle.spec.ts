@@ -4,10 +4,9 @@ type AnyMock = jest.Mock<(...args: any[]) => any>;
 
 const mockUpdateMany = jest.fn() as AnyMock;
 const mockFindMany = jest.fn() as AnyMock;
-const mockUpdate = jest.fn() as AnyMock;
 
 jest.unstable_mockModule('@masumi/payment-core/db', () => ({
-	prisma: { hydraDecommit: { updateMany: mockUpdateMany, findMany: mockFindMany, update: mockUpdate } },
+	prisma: { hydraDecommit: { updateMany: mockUpdateMany, findMany: mockFindMany } },
 }));
 
 // Identifying the payout is a chain lookup that runs after the status is
@@ -20,32 +19,24 @@ jest.unstable_mockModule('@masumi/payment-core/logger', () => ({
 }));
 
 const { applyDecommitOutcome } = await import('./settle');
-const { PENDING_EXPIRED_REASON, PENDING_EXPIRED_REASONS } = await import('./stale');
+const { PENDING_EXPIRED_REASONS } = await import('./stale');
 
 const HEAD = 'head-1';
 const TX = 'a'.repeat(64);
 
 const OBSERVED_AT = new Date('2026-08-05T22:37:49.553Z');
 
-const OPEN_ROW = { id: 'decommit-1', approvedAt: null, l1TxId: null };
+const OPEN_ROW = { id: 'decommit-1', approvedAt: null, l1ObservedAt: null, l1TxId: null };
 
 beforeEach(() => {
 	jest.clearAllMocks();
 	mockUpdateMany.mockResolvedValue({ count: 1 });
 	mockFindMany.mockResolvedValue([OPEN_ROW]);
-	mockUpdate.mockResolvedValue(OPEN_ROW);
 	mockResolvePayout.mockResolvedValue(undefined);
 });
 
-/** The open statuses the call was made with, whatever shape it took. */
-function statusFilter(callIndex = 0): string[] {
-	const where = mockUpdateMany.mock.calls[callIndex]![0].where;
-	return where.OR?.[0]?.status?.in ?? where.status?.in ?? [];
-}
-
-/** The finalization lookup's clauses, which are ANDed together. */
-function findClauses(callIndex = 0): any[] {
-	return mockFindMany.mock.calls[callIndex]![0].where.AND;
+function finalizationWhere(): any {
+	return mockFindMany.mock.calls[0]![0].where;
 }
 
 /** The clause that lets an outcome reach a row this service expired. */
@@ -62,39 +53,34 @@ describe('applyDecommitOutcome', () => {
 		expect(call.where.decommitTxId).toBe(TX);
 	});
 
-	// The point of no return. A refusal arriving after the head has signed the
-	// removal would otherwise report money as still in the head when it is not.
-	it('never lets a late refusal undo an approval', async () => {
-		await applyDecommitOutcome({ hydraHeadId: HEAD, decommitTxId: TX, outcome: 'invalid', reason: 'too late' });
+	// A peer can send a different witness set for the same transaction body.
+	// The body hash matches our pending row, but the peer's rejected submission
+	// says nothing about whether the locally signed one will be approved.
+	it('does not fail a local withdrawal when a same-id submission is rejected', async () => {
+		expect(
+			await applyDecommitOutcome({
+				hydraHeadId: HEAD,
+				decommitTxId: TX,
+				outcome: 'invalid',
+				reason: 'ValueNotConservedUTxO',
+			}),
+		).toBe(false);
 
-		expect(statusFilter()).toEqual(['Preparing', 'Pending']);
-		expect(statusFilter()).not.toContain('Approved');
+		expect(mockUpdateMany).not.toHaveBeenCalled();
+		expect(mockFindMany).not.toHaveBeenCalled();
+		expect(await applyDecommitOutcome({ hydraHeadId: HEAD, decommitTxId: TX, outcome: 'approved' })).toBe(true);
+		expect(mockUpdateMany.mock.calls[0]![0].data.status).toBe('Approved');
 	});
 
-	it('keeps the head’s own wording when it refuses', async () => {
-		await applyDecommitOutcome({
-			hydraHeadId: HEAD,
-			decommitTxId: TX,
-			outcome: 'invalid',
-			reason: 'ValueNotConservedUTxO',
-		});
-
-		expect(mockUpdateMany.mock.calls[0]![0].data.failureReason).toBe('ValueNotConservedUTxO');
-	});
-
-	it('falls back to a plain reason when the node gave none', async () => {
-		await applyDecommitOutcome({ hydraHeadId: HEAD, decommitTxId: TX, outcome: 'invalid' });
-
-		expect(mockUpdateMany.mock.calls[0]![0].data.failureReason).toContain('refused');
-	});
-
-	// A replay starting mid-history, or a restart between the two events, would
-	// otherwise leave a finalized withdrawal claiming it was never approved.
+	// A replay starting mid-history must still record the head's approval,
+	// while independent L1 proof remains outstanding.
 	it('stamps the approval when finalization is seen without it', async () => {
 		await applyDecommitOutcome({ hydraHeadId: HEAD, decommitTxId: TX, outcome: 'finalized' });
 
-		const data = mockUpdate.mock.calls[0]![0].data;
-		expect(data.status).toBe('Finalized');
+		const data = mockUpdateMany.mock.calls[0]![0].data;
+		expect(data.status).toBe('Approved');
+		expect(data.l1ObservedAt).toBeInstanceOf(Date);
+		expect(data.finalizedAt).toBeUndefined();
 		expect(data.approvedAt).toBeInstanceOf(Date);
 	});
 
@@ -105,82 +91,92 @@ describe('applyDecommitOutcome', () => {
 
 		await applyDecommitOutcome({ hydraHeadId: HEAD, decommitTxId: TX, outcome: 'finalized' });
 
-		expect(mockUpdate.mock.calls[0]![0].data.approvedAt).toBeUndefined();
+		expect(mockUpdateMany.mock.calls[0]![0].data.approvedAt).toBeUndefined();
 	});
 
-	// Finalization can arrive for a row already at Approved, which is the normal
-	// order, so Approved has to remain a status it can move away from.
-	it('finalizes a withdrawal that was already approved', async () => {
+	// Exact identity permits replay to repair a row whose earlier anonymous
+	// finalization stored a peer's amount. Independent L1 proof still gates finality.
+	it('accepts the exact named finalization for an already observed Approved row', async () => {
 		await applyDecommitOutcome({ hydraHeadId: HEAD, decommitTxId: TX, outcome: 'finalized' });
 
-		expect(findClauses()[0].OR[0].status.in).toContain('Approved');
+		expect(finalizationWhere()).toMatchObject({ hydraHeadId: HEAD, decommitTxId: TX });
+		expect(finalizationWhere().OR[0].status.in).toContain('Approved');
+		expect(finalizationWhere()).not.toHaveProperty('l1ObservedAt');
 	});
 
-	// The head reports finalization without naming a withdrawal, so the row is
-	// found by head alone. Requiring an id here dropped every finalization and
-	// left settled withdrawals reading as still paying out.
-	it('finalizes a withdrawal the head did not name', async () => {
-		expect(await applyDecommitOutcome({ hydraHeadId: HEAD, outcome: 'finalized', observedAt: OBSERVED_AT })).toBe(true);
+	// Every history pass replays the finalization. A repeat must leave the payout
+	// scan to its scheduled pass, and a corrected amount must still repair the row.
+	describe('a replayed finalization of an already observed row', () => {
+		const distributed = { lovelace: 5_000_000n, assets: { [`${'b'.repeat(56)}74`]: '3' } };
+		const observedRow = {
+			...OPEN_ROW,
+			status: 'Approved',
+			approvedAt: OBSERVED_AT,
+			l1ObservedAt: OBSERVED_AT,
+			settledLovelace: distributed.lovelace,
+			settledAssets: { ...distributed.assets },
+		};
+		const replay = (value?: typeof distributed) =>
+			applyDecommitOutcome({ hydraHeadId: HEAD, decommitTxId: TX, outcome: 'finalized', distributed: value });
 
-		expect(findClauses()[0].decommitTxId).toBeUndefined();
-		expect(mockUpdate.mock.calls[0]![0].data.status).toBe('Finalized');
+		it.each([
+			['the same value', distributed],
+			['no value', undefined],
+		])('does not rewrite the row or scan L1 again for %s', async (_scenario, value) => {
+			mockFindMany.mockResolvedValue([observedRow]);
+
+			expect(await replay(value)).toBe(false);
+			expect(mockUpdateMany).not.toHaveBeenCalled();
+			expect(mockResolvePayout).not.toHaveBeenCalled();
+		});
+
+		it.each([
+			['lovelace', { ...distributed, lovelace: 4_000_000n }],
+			['assets', { ...distributed, assets: {} }],
+			['asset quantity', { ...distributed, assets: { [`${'b'.repeat(56)}74`]: '4' } }],
+		])('repairs a different settled %s', async (_field, value) => {
+			mockFindMany.mockResolvedValue([observedRow]);
+
+			expect(await replay(value)).toBe(true);
+			expect(mockUpdateMany.mock.calls[0]![0].data).toMatchObject({ settledLovelace: value.lovelace });
+			expect(mockResolvePayout).toHaveBeenCalledWith({ decommitId: OPEN_ROW.id, distributed: value });
+		});
 	});
 
-	// A head replays its whole history on every reconnection, so a finalization
-	// from an earlier withdrawal arrives again beside today's pending one. Without
-	// the age filter the old event marks the new withdrawal paid out while its
-	// funds are still in the head.
-	it('only considers withdrawals that existed when the head produced the event', async () => {
-		const observedAt = new Date('2026-08-05T22:37:49.553Z');
-
-		await applyDecommitOutcome({ hydraHeadId: HEAD, outcome: 'finalized', observedAt });
-
-		// Filtered on the approval, which a finalization can never precede — and,
-		// for a row whose approval was never written, on when the row was created,
-		// since `approvedAt: { lte: … }` matches no NULL and would otherwise leave
-		// that withdrawal open with its funds already on L1.
-		expect(findClauses()[1].OR).toEqual([
-			{ approvedAt: { lte: observedAt } },
-			{ approvedAt: null, createdAt: { lte: observedAt } },
-		]);
-	});
-
-	// The row the stamping branch below was written for: approved but never
-	// recorded as approved, which is what a missed frame or a failed write leaves.
-	it('attributes a finalization to a withdrawal whose approval was never written', async () => {
-		const observedAt = new Date('2026-08-05T22:37:49.553Z');
-		mockFindMany.mockResolvedValue([{ ...OPEN_ROW, approvedAt: null }]);
-
-		expect(await applyDecommitOutcome({ hydraHeadId: HEAD, outcome: 'finalized', observedAt })).toBe(true);
-		expect(mockUpdate.mock.calls[0]![0].data.status).toBe('Finalized');
-		expect(mockUpdate.mock.calls[0]![0].data.approvedAt).toBeInstanceOf(Date);
-	});
-
-	// M3: without a time the age filter cannot run, so a replayed finalization
-	// from an earlier withdrawal would settle the sole one open today.
-	it('ignores an unnamed finalization that carries no timestamp', async () => {
-		expect(await applyDecommitOutcome({ hydraHeadId: HEAD, outcome: 'finalized' })).toBe(false);
-
-		expect(mockFindMany).not.toHaveBeenCalled();
-		expect(mockUpdate).not.toHaveBeenCalled();
-	});
-
-	// A named finalization is matched by its id, so it needs no time.
-	it('does not filter a named finalization by age when the head reported no timestamp', async () => {
-		await applyDecommitOutcome({ hydraHeadId: HEAD, decommitTxId: TX, outcome: 'finalized' });
-
-		expect(findClauses()).toHaveLength(1);
-	});
-
-	// Guessing wrong marks the wrong withdrawal paid out, which is worse than
-	// leaving both alone until a named event arrives.
-	it('refuses to attribute an unnamed finalization when several are open', async () => {
-		mockFindMany.mockResolvedValue([OPEN_ROW, { ...OPEN_ROW, id: 'decommit-2' }]);
-
+	// A timestamp after the local approval can also belong to a peer withdrawal.
+	// The stream must correlate its approval before this writer sees it.
+	it('ignores an unnamed finalization even when exactly one Approved row exists', async () => {
 		expect(await applyDecommitOutcome({ hydraHeadId: HEAD, outcome: 'finalized', observedAt: OBSERVED_AT })).toBe(
 			false,
 		);
-		expect(mockUpdate).not.toHaveBeenCalled();
+		expect(mockFindMany).not.toHaveBeenCalled();
+		expect(mockUpdateMany).not.toHaveBeenCalled();
+	});
+
+	it('attributes a named finalization to an Approved withdrawal with no approval time', async () => {
+		mockFindMany.mockResolvedValue([{ ...OPEN_ROW, status: 'Approved', approvedAt: null }]);
+		expect(
+			await applyDecommitOutcome({
+				hydraHeadId: HEAD,
+				decommitTxId: TX,
+				outcome: 'finalized',
+				observedAt: OBSERVED_AT,
+			}),
+		).toBe(true);
+		expect(mockUpdateMany.mock.calls[0]![0].data.status).toBe('Approved');
+		expect(mockUpdateMany.mock.calls[0]![0].data.approvedAt).toBeInstanceOf(Date);
+	});
+
+	it('ignores an unnamed finalization that carries no timestamp', async () => {
+		expect(await applyDecommitOutcome({ hydraHeadId: HEAD, outcome: 'finalized' })).toBe(false);
+		expect(mockFindMany).not.toHaveBeenCalled();
+		expect(mockUpdateMany).not.toHaveBeenCalled();
+	});
+
+	it('matches a named finalization without an event timestamp by its exact identity', async () => {
+		await applyDecommitOutcome({ hydraHeadId: HEAD, decommitTxId: TX, outcome: 'finalized' });
+		expect(finalizationWhere()).toMatchObject({ hydraHeadId: HEAD, decommitTxId: TX });
+		expect(finalizationWhere()).not.toHaveProperty('approvedAt');
 	});
 
 	// What arrives can differ from what was asked for: a decommit takes whole
@@ -189,12 +185,13 @@ describe('applyDecommitOutcome', () => {
 	it('records what actually landed when the head says so', async () => {
 		await applyDecommitOutcome({
 			hydraHeadId: HEAD,
+			decommitTxId: TX,
 			outcome: 'finalized',
 			observedAt: OBSERVED_AT,
 			distributed: { lovelace: 4_829_879n, assets: { '67ab': '1' } },
 		});
 
-		const data = mockUpdate.mock.calls[0]![0].data;
+		const data = mockUpdateMany.mock.calls[0]![0].data;
 		expect(data.settledLovelace).toBe(4_829_879n);
 		expect(data.settledAssets).toEqual({ '67ab': '1' });
 		// The record of intent survives, which is what makes a surprise noticeable.
@@ -220,7 +217,7 @@ describe('applyDecommitOutcome', () => {
 		await applyDecommitOutcome({ hydraHeadId: HEAD, decommitTxId: TX, outcome: 'finalized' });
 
 		expect(mockFindMany.mock.calls[0]![0].where.hydraHeadId).toBe(HEAD);
-		expect(mockUpdate.mock.calls[0]![0].where.id).toBe(OPEN_ROW.id);
+		expect(mockUpdateMany.mock.calls[0]![0].where.id).toBe(OPEN_ROW.id);
 	});
 });
 
@@ -262,7 +259,12 @@ describe('applyDecommitOutcome on an expired withdrawal', () => {
 		mockUpdateMany.mockReturnValueOnce(new Promise((resolve) => (releaseApproval = resolve)));
 
 		const approval = applyDecommitOutcome({ hydraHeadId: HEAD, decommitTxId: TX, outcome: 'approved' });
-		const finalization = applyDecommitOutcome({ hydraHeadId: HEAD, outcome: 'finalized', observedAt: OBSERVED_AT });
+		const finalization = applyDecommitOutcome({
+			hydraHeadId: HEAD,
+			decommitTxId: TX,
+			outcome: 'finalized',
+			observedAt: OBSERVED_AT,
+		});
 		await new Promise((resolve) => setImmediate(resolve));
 		expect(mockFindMany).not.toHaveBeenCalled();
 
@@ -271,41 +273,17 @@ describe('applyDecommitOutcome on an expired withdrawal', () => {
 		expect(mockFindMany).toHaveBeenCalledTimes(1);
 	});
 
-	it('lets a late refusal of the same transaction record the head’s reason', async () => {
-		await applyDecommitOutcome({
-			hydraHeadId: HEAD,
-			decommitTxId: TX,
-			outcome: 'invalid',
-			reason: 'DecommitTxInvalid',
-		});
-
-		const call = mockUpdateMany.mock.calls[0]![0];
-		expect(call.where.OR).toContainEqual(EXPIRED_CLAUSE);
-		expect(call.data.failureReason).toBe('DecommitTxInvalid');
-	});
-
-	// A refusal from the node or the head is final. Only the expiry marker opens
-	// a Failed row, so a real failure can never be turned into an approval.
-	it('reopens only rows failed by expiry, never a real failure', async () => {
-		await applyDecommitOutcome({ hydraHeadId: HEAD, decommitTxId: TX, outcome: 'invalid' });
-
-		const failedClauses = mockUpdateMany.mock.calls[0]![0].where.OR.filter((clause: any) => clause.status === 'Failed');
-		expect(failedClauses).toEqual([EXPIRED_CLAUSE]);
-		expect(PENDING_EXPIRED_REASONS).toContain(PENDING_EXPIRED_REASON);
-		// Rows expired before the node was asked carry the older wording.
-		expect(PENDING_EXPIRED_REASONS).toContain('the head never answered the withdrawal request');
-	});
-
 	it('finalizes an expired row when the finalization names it, and clears the expiry', async () => {
 		mockFindMany.mockResolvedValue([{ ...OPEN_ROW, approvedAt: null }]);
 
 		expect(await applyDecommitOutcome({ hydraHeadId: HEAD, decommitTxId: TX, outcome: 'finalized' })).toBe(true);
 
-		expect(findClauses()[0]).toEqual({
+		expect(finalizationWhere()).toEqual({
+			hydraHeadId: HEAD,
 			decommitTxId: TX,
 			OR: [{ status: { in: ['Preparing', 'Pending', 'Approved'] } }, EXPIRED_CLAUSE],
 		});
-		expect(mockUpdate.mock.calls[0]![0].data).toMatchObject({ status: 'Finalized', failureReason: null });
+		expect(mockUpdateMany.mock.calls[0]![0].data).toMatchObject({ status: 'Approved', failureReason: null });
 	});
 
 	// An unnamed finalization could belong to any withdrawal of the head: a
@@ -313,6 +291,6 @@ describe('applyDecommitOutcome on an expired withdrawal', () => {
 	it('never attributes an unnamed finalization to an expired row', async () => {
 		await applyDecommitOutcome({ hydraHeadId: HEAD, outcome: 'finalized', observedAt: OBSERVED_AT });
 
-		expect(findClauses()[0]).toEqual({ status: { in: ['Preparing', 'Pending', 'Approved'] } });
+		expect(mockFindMany).not.toHaveBeenCalled();
 	});
 });

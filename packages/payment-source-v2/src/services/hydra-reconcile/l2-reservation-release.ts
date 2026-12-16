@@ -11,8 +11,11 @@
  * nudge, which spends the body's wallet inputs, appeared in a verified snapshot
  * or in the fanned-out final snapshot of a Final head (see
  * `./l2-reservation-recovery`, `./final-l2-reservation-release` and
- * `./l2-release-nudge-proof`). An admin can release a reservation with no proof
- * as `proof: 'operator'` (`./operator-l2-reservation-release`).
+ * `./l2-release-nudge-proof`). An expired non-locking action, which has no nudge,
+ * is released as `proof: 'unspent-inputs'` once its body is shown unapplied and
+ * unable to apply (`releaseActionIfBodyUnapplied`). An admin can release a
+ * reservation with no proof as `proof: 'operator'`
+ * (`./operator-l2-reservation-release`).
  */
 
 import {
@@ -76,8 +79,10 @@ export function purchaseL2ActionRetry(action: PurchasingAction | undefined): Pur
 export async function releaseRejectedL2Reservation(
 	reservation: ReleasableL2Reservation,
 	database: typeof prisma,
-	proof: 'head-rejection' | 'spent-by-release-nudge' | 'operator',
+	proof: 'spent-by-release-nudge' | 'operator' | 'unspent-inputs',
 ): Promise<boolean> {
+	if (proof !== 'spent-by-release-nudge' && proof !== 'operator' && proof !== 'unspent-inputs') return false;
+
 	try {
 		return await database.$transaction(
 			async (tx) => {
@@ -89,7 +94,6 @@ export async function releaseRejectedL2Reservation(
 					select: {
 						status: true,
 						txHash: true,
-						l2RejectedByHeadAt: true,
 						l2ReleaseNudgeTx: true,
 						PurchaseRequestCurrent: {
 							select: { id: true, nextActionId: true, NextAction: { select: { requestedAction: true } } },
@@ -109,7 +113,6 @@ export async function releaseRejectedL2Reservation(
 					// A TxValid row (txHash set) may already be paired with the seller's
 					// PaymentRequest, which this helper does not restore. Keep those manual.
 					current.txHash != null ||
-					(proof === 'head-rejection' && current.l2RejectedByHeadAt == null) ||
 					// The proof holds only for the nudge it was read from. A nudge
 					// recorded after the decision may still be in flight; freeing the
 					// wallet now would let a new lock select its inputs.
@@ -124,6 +127,8 @@ export async function releaseRejectedL2Reservation(
 				// request's action now, says which restore applies.
 				const previousTransactionId = reservation.l2ReservationPreviousTransactionId;
 				const isAction = previousTransactionId != null;
+				// The weaker proof of an action must never free an initial lock.
+				if (proof === 'unspent-inputs' && !isAction) return false;
 				const actionPurchases = isAction ? current.PurchaseRequestCurrent : [];
 				const lockPurchases = isAction ? [] : current.PurchaseRequestCurrent;
 				const hasUnmappedAction =
@@ -151,6 +156,7 @@ export async function releaseRejectedL2Reservation(
 						lastCheckedAt: new Date(),
 						...(proof === 'spent-by-release-nudge' ? { l2ReleasedByInputProofAt: new Date() } : {}),
 						...(proof === 'operator' ? { l2ReleasedByOperatorAt: new Date() } : {}),
+						...(proof === 'unspent-inputs' ? { l2ReleasedByUnspentInputsAt: new Date() } : {}),
 					},
 				});
 

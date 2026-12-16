@@ -20,12 +20,7 @@ import { logger } from '@masumi/payment-core/logger';
 import { nonceLogRef } from '@/services/hydra-invite/nonce-log-ref';
 import { HydraInviteRole, HydraInviteStatus, Network } from '@/generated/prisma/client';
 import { decrypt } from '@/utils/security/encryption';
-import {
-	fetchHostRedemptions,
-	forgetHostInvite,
-	HydraHostRequestError,
-	removeHostNode,
-} from '@/services/hydra-host/client';
+import { fetchHostRedemptions, forgetHostInvite, removeHostNode } from '@/services/hydra-host/client';
 import {
 	CONTESTATION_PERIOD_BOUNDS_SECONDS,
 	DEPOSIT_PERIOD_BOUNDS_SECONDS,
@@ -44,9 +39,11 @@ import {
 	resolveCounterpartyIdentity,
 	type CounterpartyIdentity,
 } from '@/services/hydra-invite/counterparty-identity';
+import { isHostNodeGone } from '@/services/hydra-host/node-gone';
+import { newestFirstOrder } from '@/routes/api/hydra/head/newest-first-cursor';
 
 /**
- * Registry identity for the wallet that signed an invite.
+ * Unverified registry entries held by the wallet that signed an invite.
  *
  * Needs a Blockfrost key, which belongs to a payment source rather than to the
  * invite — so the source for that network is asked. An operator with no
@@ -129,6 +126,7 @@ function toPublicInvite(row: InviteRow) {
 
 export const getInviteSchemaInput = z.object({
 	limit: z.coerce.number().int().min(1).max(100).default(25),
+	cursorId: z.string().min(1).optional().describe('Resume at this invite ID, inclusive'),
 	status: z.nativeEnum(HydraInviteStatus).optional(),
 	/** Same scoping as the head list: an invite becomes a head on one network. */
 	network: z.nativeEnum(Network).optional().describe('Filter by Cardano network'),
@@ -146,8 +144,9 @@ export const queryInviteGet = adminAuthenticatedEndpointFactory.build({
 				...(input.status === undefined ? {} : { status: input.status }),
 				...(input.network === undefined ? {} : { network: input.network }),
 			},
-			orderBy: { createdAt: 'desc' },
+			orderBy: newestFirstOrder,
 			take: input.limit,
+			cursor: input.cursorId ? { id: input.cursorId } : undefined,
 		});
 		return { invites: rows.map(toPublicInvite) };
 	},
@@ -296,7 +295,7 @@ export const previewInviteSchemaOutput = z.object({
 			entries: z.array(z.object({ unit: z.string(), assetName: z.string(), name: z.string().nullable() })),
 			lookupError: z.string().nullable(),
 		})
-		.describe('Registry entries held by the issuing wallet, so an operator can recognise who this is'),
+		.describe('Unverified, self-declared registry entries held by the issuing wallet'),
 });
 
 /**
@@ -325,7 +324,7 @@ function previewExpiryIso(rawExpiresAt: string): string {
  *
  * Separate from redemption on purpose: redeeming provisions a node and tells a
  * counterparty we are ready, and an operator should see who they are dealing
- * with — wallet, registry identity, terms — before any of that happens.
+ * with by checking the signed wallet address through a trusted channel.
  */
 export const previewInvitePost = adminAuthenticatedEndpointFactory.build({
 	method: 'post',
@@ -382,6 +381,11 @@ export const previewInvitePost = adminAuthenticatedEndpointFactory.build({
 
 export const redeemInviteSchemaInput = z.object({
 	code: z.string().min(1),
+	expectedIssuerWalletAddress: z
+		.string()
+		.trim()
+		.min(1)
+		.describe('Full issuer wallet address obtained through a separate trusted channel'),
 	hotWalletId: z.string().min(1).describe('Wallet that will identify us on the resulting head'),
 	autoFund: z
 		.boolean()
@@ -408,8 +412,12 @@ export const redeemInvitePost = adminAuthenticatedEndpointFactory.build({
 	input: redeemInviteSchemaInput,
 	output: redeemInviteSchemaOutput,
 	handler: async ({ input }) => {
+		const invite = decodeInviteCode(input.code);
+		if (input.expectedIssuerWalletAddress !== invite.payload.issuerWalletAddress) {
+			throw createHttpError(400, 'expected issuer wallet address does not match the invite');
+		}
 		const redeemed = await redeemHeadInvite({
-			invite: decodeInviteCode(input.code),
+			invite,
 			localHotWalletId: input.hotWalletId,
 			autoFund: input.autoFund,
 			allowInsecureExchangeHttp: input.allowInsecureExchangeHttp,
@@ -472,6 +480,7 @@ async function abandonStuckRedemption(
 		throw createHttpError(
 			502,
 			`the redemption is abandoned here, but its host refused the cleanup; node ${invite.hostNodeId} must be removed by hand`,
+			{ expose: true },
 		);
 	}
 	logger.info(`hydra: abandoned redemption ${nonceLogRef(invite.nonce)}`);
@@ -526,12 +535,16 @@ export const deleteInviteDelete = adminAuthenticatedEndpointFactory.build({
 		// remove a node it has set peers on — and leave them with a live head
 		// whose peer can never join and us with nothing to reconstruct it from.
 		const held = await fetchHostRedemptions(invite.HydraHost.baseUrl, adminToken, 0, transport);
-		if (held.invites.some((record) => record.nonce === invite.nonce && record.redeemedAt !== null)) {
+		const isUnreadable = held.unreadableNonces.includes(invite.nonce);
+		if (isUnreadable || held.invites.some((record) => record.nonce === invite.nonce && record.redeemedAt !== null)) {
 			if (input.discardRedemption !== true) {
 				throw createHttpError(
 					409,
-					'this invite has already been redeemed by the counterparty; it becomes a head within seconds and can be closed from there. ' +
-						'If it never becomes one, revoke it again with discardRedemption set',
+					isUnreadable
+						? 'its host holds a redemption of this invite in a form this service cannot read, so it cannot become a head until this service or its host is upgraded. ' +
+								'To give it up instead, revoke it again with discardRedemption set'
+						: 'this invite has already been redeemed by the counterparty; it becomes a head within seconds and can be closed from there. ' +
+								'If it never becomes one, revoke it again with discardRedemption set',
 				);
 			}
 			// Force skips the Host's head-state guard, so a node a head here
@@ -555,6 +568,7 @@ export const deleteInviteDelete = adminAuthenticatedEndpointFactory.build({
 				throw createHttpError(
 					502,
 					`the invite is revoked here, but its host refused the cleanup; node ${invite.hostNodeId} must be removed by hand`,
+					{ expose: true },
 				);
 			}
 			logger.info(`hydra: revoked redeemed invite ${nonceLogRef(invite.nonce)} and discarded its redemption`);
@@ -577,7 +591,7 @@ export const deleteInviteDelete = adminAuthenticatedEndpointFactory.build({
 			// second attempt 404s on a node the first one already took, the local
 			// invite is never marked Revoked, and its participant stays held until
 			// the invite expires on its own.
-			if (!(error instanceof HydraHostRequestError && error.status === 404)) throw error;
+			if (!isHostNodeGone(error)) throw error;
 		}
 
 		// Revoked first, released second. Releasing sweeps the node's fuel back to

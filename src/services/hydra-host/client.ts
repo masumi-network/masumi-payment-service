@@ -11,11 +11,13 @@ import { createHash } from 'node:crypto';
 import { HydraProtocolError } from '@/lib/hydra/hydra/errors';
 import { hydraAuthHeaders } from '@/lib/hydra/hydra/auth';
 import { validateHydraHttpUrl } from '@/lib/hydra/hydra/node-url';
-import { readBoundedHttpResponse } from '@/lib/hydra/hydra/node-frames';
+import { readBoundedHttpResponse } from '@/lib/hydra/hydra/node-http-response';
 import { getOwnString, getOwnValue, isPlainObject } from '@masumi/payment-core/object-properties';
 import { logger } from '@masumi/payment-core/logger';
+import { z } from '@masumi/payment-core/zod';
 import { nonceLogRef } from '@/services/hydra-invite/nonce-log-ref';
 import { normalizeReleaseInfo, type ReleaseInfo } from '@/services/release/release-info';
+import { fetchHydraHost } from './transport';
 
 const DEFAULT_TIMEOUT_MS = 15_000;
 
@@ -93,10 +95,9 @@ async function request(
 	const controller = new AbortController();
 	const timer = setTimeout(() => controller.abort(), DEFAULT_TIMEOUT_MS);
 	try {
-		const response = await fetch(joinUrl(baseUrl, path, transport), {
+		const response = await fetchHydraHost(joinUrl(baseUrl, path, transport), {
 			method: init.method ?? 'GET',
 			headers,
-			redirect: 'error',
 			signal: controller.signal,
 			...(init.body === undefined ? {} : { body: JSON.stringify(init.body) }),
 		});
@@ -107,11 +108,15 @@ async function request(
 		const parsed: unknown = text.length === 0 ? null : safeParse(text);
 
 		if (!response.ok) {
-			// Truncated: callers log this message on every poll, and the body
-			// came from the Host, so its size is the Host's choice up to the read cap.
-			const detail = truncateError(isPlainObject(parsed) ? (getOwnString(parsed, 'error') ?? text) : text);
+			// Only the `error` a Host reports, which is what an operator acts on (a
+			// full Host, a refused peer). Anything else at this address is not the
+			// Host's to say: a registered address can be a service that was never a
+			// Host, and its reply would be shown to whoever asked. Truncated, because
+			// callers log this message on every poll.
+			const reported = isPlainObject(parsed) ? getOwnString(parsed, 'error') : undefined;
+			const detail = reported === undefined ? '' : `: ${truncateError(reported)}`;
 			throw new HydraHostRequestError(
-				`${init.method ?? 'GET'} ${init.logPath ?? path} on the hydra host failed (${response.status}): ${detail}`,
+				`${init.method ?? 'GET'} ${init.logPath ?? path} on the hydra host failed (${response.status})${detail}`,
 				response.status,
 			);
 		}
@@ -371,6 +376,30 @@ export async function checkHostPeerTarget(
 	return { supported: true, allowed, reason: allowed ? null : (getOwnString(body, 'reason') ?? null) };
 }
 
+/** The Host's own cap on a supervisor observation (MAX_HEALTH_OBSERVATION_AGE_MS in hydra-host). */
+const HOST_OBSERVATION_MAX_AGE_MS = 60_000;
+
+/**
+ * Whether the Host's last supervisor probe is recent enough to act on.
+ *
+ * A Host that reports `observationFresh` has already applied the cap. A Host
+ * built before that field still reports `lastCheckedAt`, which is the same
+ * observation time, so the cap is applied here instead. Without this every
+ * deposit, top-up, withdrawal and consolidation against an older Host failed
+ * as "not checked recently" while the node was healthy. No `lastCheckedAt`
+ * at all stays unverified.
+ */
+function readObservationFresh(body: object): boolean {
+	const reported = getOwnValue(body, 'observationFresh');
+	if (typeof reported === 'boolean') return reported;
+	const lastCheckedAt = getOwnString(body, 'lastCheckedAt');
+	if (lastCheckedAt === undefined) return false;
+	// Cross-clock comparison: the Host stamped the time on its own clock. A
+	// time still in the future on this clock is a skew too large to trust.
+	const ageMs = Date.now() - Date.parse(lastCheckedAt);
+	return Number.isFinite(ageMs) && ageMs >= 0 && ageMs <= HOST_OBSERVATION_MAX_AGE_MS;
+}
+
 export type HostNodeHealth = {
 	state: string;
 	/** The state an operator asked for. A stop request leaves `state` Running until the node drains. */
@@ -379,7 +408,12 @@ export type HostNodeHealth = {
 	restartRequested: boolean;
 	usable: boolean;
 	responsive: boolean;
-	chainSynced: boolean;
+	chainSynced: boolean | null;
+	/**
+	 * False when the Host has no recent supervisor observation. A Host built
+	 * before the field is judged by its `lastCheckedAt` against the same cap.
+	 */
+	observationFresh: boolean;
 	/** How far behind the chain the node is, in seconds. Null when unknown. */
 	driftSeconds: number | null;
 };
@@ -408,7 +442,9 @@ export async function fetchHostNodeHealth(
 		restartRequested: getOwnValue(body, 'restartRequested') === true,
 		usable: getOwnValue(body, 'usable') === true,
 		responsive: getOwnValue(body, 'responsive') === true,
-		chainSynced: getOwnValue(body, 'chainSynced') === true,
+		chainSynced:
+			typeof getOwnValue(body, 'chainSynced') === 'boolean' ? (getOwnValue(body, 'chainSynced') as boolean) : null,
+		observationFresh: readObservationFresh(body),
 		driftSeconds:
 			typeof getOwnValue(body, 'driftSeconds') === 'number' ? (getOwnValue(body, 'driftSeconds') as number) : null,
 	};
@@ -438,6 +474,16 @@ export async function stopHostNode(
 	await request(baseUrl, `/v1/nodes/${nodeId}/stop`, adminToken, transport, { method: 'POST' });
 }
 
+/** Privileged override: the payment API calls this only after its ledger admission check. */
+export async function dispatchInitOnHost(
+	baseUrl: string,
+	adminToken: string,
+	nodeId: string,
+	transport: HostTransportOptions,
+): Promise<void> {
+	await request(baseUrl, `/v1/nodes/${nodeId}/init`, adminToken, transport, { method: 'POST' });
+}
+
 export async function removeHostNode(
 	baseUrl: string,
 	adminToken: string,
@@ -446,6 +492,34 @@ export async function removeHostNode(
 ): Promise<void> {
 	const query = options.force ? '?force=true' : '';
 	await request(baseUrl, `/v1/nodes/${nodeId}${query}`, adminToken, options, { method: 'DELETE' });
+}
+
+/** An old Host returns 404 for this route. Verify whether its node still exists before treating that as removal. */
+export async function removeUnclaimedHostNode(
+	baseUrl: string,
+	adminToken: string,
+	nodeId: string,
+	transport: HostTransportOptions,
+): Promise<void> {
+	try {
+		await request(baseUrl, `/v1/nodes/${nodeId}/remove-unclaimed`, adminToken, transport, { method: 'DELETE' });
+	} catch (error) {
+		if (!(error instanceof HydraHostRequestError) || error.status !== 404) throw error;
+		try {
+			await request(baseUrl, `/v1/nodes/${nodeId}`, adminToken, transport);
+		} catch (readError) {
+			// A wrong proxy prefix can make both routes return 404. Require the
+			// Host's node-specific answer before treating the node as gone.
+			if (
+				readError instanceof HydraHostRequestError &&
+				readError.status === 404 &&
+				readError.message.endsWith(': no such node')
+			)
+				return;
+			throw readError;
+		}
+		throw error;
+	}
 }
 
 /**
@@ -488,6 +562,41 @@ export type HostInviteRecord = {
 	startError: string | null;
 };
 
+// Match the Host's wire ceilings without constraining wallet or signature formats.
+const HOST_INVITE_LIMITS = {
+	identifier: 64,
+	walletAddress: 256,
+	verificationKey: 68,
+	advertise: 259,
+	exchangeUrl: 2048,
+	signature: 4096,
+};
+const MAX_DATE_TIMESTAMP_MS = 8_640_000_000_000_000;
+const hostTimestampSchema = z.number().finite().nonnegative().max(MAX_DATE_TIMESTAMP_MS);
+const hostInviteNonceSchema = z.object({ nonce: z.string().min(1).max(HOST_INVITE_LIMITS.identifier) });
+const hostInviteRecordSchema = hostInviteNonceSchema.extend({
+	hostNodeId: z.string().min(1).max(HOST_INVITE_LIMITS.identifier),
+	expiresAt: hostTimestampSchema,
+	redeemedAt: hostTimestampSchema.nullable(),
+	redeemer: z
+		.object({
+			walletAddress: z.string().min(1).max(HOST_INVITE_LIMITS.walletAddress),
+			hydraVerificationKey: z.string().min(1).max(HOST_INVITE_LIMITS.verificationKey),
+			cardanoVerificationKey: z.string().min(1).max(HOST_INVITE_LIMITS.verificationKey),
+			advertise: z.string().min(1).max(HOST_INVITE_LIMITS.advertise),
+			exchangeUrl: z.string().min(1).max(HOST_INVITE_LIMITS.exchangeUrl),
+		})
+		.nullable(),
+	redeemerSignature: z
+		.object({
+			signature: z.string().min(1).max(HOST_INVITE_LIMITS.signature),
+			key: z.string().min(1).max(HOST_INVITE_LIMITS.signature),
+		})
+		.nullable(),
+	startError: z.string().nullable(),
+});
+const hostInviteResponseSchema = z.object({ invites: z.array(z.unknown()), now: hostTimestampSchema });
+
 /**
  * Tell a Host to honour an invite we just minted.
  *
@@ -512,17 +621,33 @@ export async function fetchHostRedemptions(
 	adminToken: string,
 	redeemedSince: number,
 	transport: HostTransportOptions,
-): Promise<{ invites: HostInviteRecord[]; now: number }> {
+): Promise<{ invites: HostInviteRecord[]; unreadableNonces: string[]; now: number }> {
 	const body = await request(baseUrl, `/v1/invites?redeemedSince=${redeemedSince}`, adminToken, transport);
-	if (!isPlainObject(body)) {
+	// Reject the whole batch before adoption or watermark updates can use it.
+	const parsed = hostInviteResponseSchema.safeParse(body);
+	if (!parsed.success) {
 		throw new HydraProtocolError('hydra host returned a malformed invite list');
 	}
-	const invites = getOwnValue(body, 'invites');
-	const now = getOwnValue(body, 'now');
-	return {
-		invites: Array.isArray(invites) ? (invites as HostInviteRecord[]) : [],
-		now: typeof now === 'number' ? now : Date.now(),
-	};
+	// Skip a malformed record rather than the batch. It can never be adopted, and
+	// failing the batch would also block every other adoption, revoke and expiry
+	// sweep on this Host. The Host lists only redeemed records and refuses to
+	// forget one unless told to discard it, so revoke and the sweep must still
+	// count a skipped record's nonce as held.
+	const invites: HostInviteRecord[] = [];
+	const unreadableNonces: string[] = [];
+	for (const record of parsed.data.invites) {
+		const invite = hostInviteRecordSchema.safeParse(record);
+		if (invite.success) {
+			invites.push(invite.data);
+			continue;
+		}
+		const nonce = hostInviteNonceSchema.safeParse(record);
+		if (nonce.success) unreadableNonces.push(nonce.data.nonce);
+		logger.warn(
+			`hydra host listed a malformed invite record${nonce.success ? ` ${nonceLogRef(nonce.data.nonce)}` : ''}; skipping it`,
+		);
+	}
+	return { invites, unreadableNonces, now: parsed.data.now };
 }
 
 /**
@@ -531,25 +656,26 @@ export async function fetchHostRedemptions(
  * `keepReplay` is for a redemption this service adopted: the Host keeps the
  * redeemer's public material for seven days so an identical replay is still
  * answered, which is how a redeemer whose answer was lost learns it succeeded.
- * Anything else being forgotten, a cancelled redemption above all, must not set
- * it. An older Host ignores the flag and forgets everything.
+ * A cancelled redemption must set `discardRedemption`. Ordinary revocation
+ * leaves both flags unset, so the Host refuses to erase a raced redemption.
+ * An older Host ignores these flags and must be upgraded before this guard works.
  */
 export async function forgetHostInvite(
 	baseUrl: string,
 	adminToken: string,
 	nonce: string,
 	transport: HostTransportOptions,
-	options: { keepReplay?: boolean } = {},
+	options: { keepReplay?: boolean; discardRedemption?: boolean } = {},
 ): Promise<void> {
 	// The error message ends up in logs while the nonce may still be redeemable.
-	await request(
-		baseUrl,
-		`/v1/invites/${nonce}${options.keepReplay === true ? '?keepReplay=true' : ''}`,
-		adminToken,
-		transport,
-		{
-			method: 'DELETE',
-			logPath: `/v1/invites/${nonceLogRef(nonce)}`,
-		},
-	);
+	const query =
+		options.keepReplay === true
+			? '?keepReplay=true'
+			: options.discardRedemption === true
+				? '?discardRedemption=true'
+				: '';
+	await request(baseUrl, `/v1/invites/${nonce}${query}`, adminToken, transport, {
+		method: 'DELETE',
+		logPath: `/v1/invites/${nonceLogRef(nonce)}`,
+	});
 }

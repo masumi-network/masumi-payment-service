@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, jest } from '@jest/globals';
+import { Prisma } from '@/generated/prisma/client';
 
 type AnyMock = jest.Mock<(...args: any[]) => any>;
 
@@ -9,6 +10,8 @@ const mockDecommitUpdate = jest.fn() as AnyMock;
 const mockDecommitCreate = jest.fn() as AnyMock;
 const mockDecommitFindFirst = jest.fn() as AnyMock;
 const mockHeadFindUnique = jest.fn() as AnyMock;
+const mockCreateHeadError = jest.fn() as AnyMock;
+const mockVerifyPersistedHydraHeadOnChain = jest.fn() as AnyMock;
 const mockSignTx = jest.fn() as AnyMock;
 const mockHeadUpdate = jest.fn() as AnyMock;
 const mockDecommitCall = jest.fn() as AnyMock;
@@ -17,6 +20,8 @@ const mockFetchPendingDecommitRefs = jest.fn() as AnyMock;
 /** The node's raw `GET /head`, which decides whether a stale withdrawal may expire. */
 const mockNodeGet = jest.fn() as AnyMock;
 const mockFetchAddressUTxOs = jest.fn() as AnyMock;
+/** What the head lists at the address once the node has taken the withdrawal request. */
+const mockUTxOsAfterRequest = jest.fn() as AnyMock;
 /** Tracks which inputs the in-head transaction builder was given. */
 const mockTxIn = jest.fn() as AnyMock;
 /**
@@ -34,6 +39,9 @@ const mockTxQueryRaw = jest.fn() as AnyMock;
 const mockPaymentCount = jest.fn() as AnyMock;
 const mockPurchaseCount = jest.fn() as AnyMock;
 const mockTransactionCount = jest.fn() as AnyMock;
+/** The wallet claim, inside the slot transaction, and the release after it. */
+const mockWalletClaim = jest.fn() as AnyMock;
+const mockWalletRelease = jest.fn() as AnyMock;
 
 const mockIsPausedLocked = jest.fn(async () => false) as AnyMock;
 
@@ -47,6 +55,8 @@ jest.unstable_mockModule('@/services/hydra-host/pause', () => ({
 jest.unstable_mockModule('@masumi/payment-core/db', () => ({
 	prisma: {
 		hydraHead: { findUnique: mockHeadFindUnique, update: mockHeadUpdate },
+		hydraHeadError: { create: mockCreateHeadError },
+		hotWallet: { updateMany: mockWalletRelease },
 		hydraDecommit: {
 			findFirst: mockDecommitFindFirst,
 			create: mockDecommitCreate,
@@ -60,6 +70,7 @@ jest.unstable_mockModule('@masumi/payment-core/db', () => ({
 				paymentRequest: { count: mockPaymentCount },
 				purchaseRequest: { count: mockPurchaseCount },
 				transaction: { count: mockTransactionCount },
+				hotWallet: { updateMany: mockWalletClaim },
 				hydraDecommit: {
 					findFirst: mockDecommitFindFirst,
 					create: mockDecommitCreate,
@@ -84,7 +95,7 @@ jest.unstable_mockModule('@/utils/security/encryption', () => ({
 const mockRecordHeadError = jest.fn() as AnyMock;
 
 jest.unstable_mockModule('@/routes/api/hydra/head', () => ({
-	verifyPersistedHydraHeadOnChain: async () => ({ headIdentifier: 'ab'.repeat(28) }),
+	verifyPersistedHydraHeadOnChain: mockVerifyPersistedHydraHeadOnChain,
 	recordHeadError: mockRecordHeadError,
 	// A withdrawal needs a node that is answering and caught up, the same as a
 	// deposit does. Ready here; the refusal itself is covered where the guard lives.
@@ -105,7 +116,8 @@ jest.unstable_mockModule('@/services/hydra-connection-manager/hydra-connection-m
 			},
 		}),
 		getProvider: () => ({
-			fetchAddressUTxOs: mockFetchAddressUTxOs,
+			fetchAddressUTxOs: (...args: unknown[]) =>
+				mockDecommitCall.mock.calls.length > 0 ? mockUTxOsAfterRequest(...args) : mockFetchAddressUTxOs(...args),
 			fetchProtocolParameters: mockFetchProtocolParameters,
 			fetchUTxOs: mockFetchUTxOs,
 		}),
@@ -153,6 +165,9 @@ jest.unstable_mockModule('@meshsdk/core', () => ({
 	Transaction: class {},
 }));
 
+const { recordHeadError } = await import('@/services/hydra-head-error/record');
+mockRecordHeadError.mockImplementation(recordHeadError);
+
 const { HydraTransportAmbiguousError } = await import('@/lib/hydra/hydra/errors');
 const { executeHydraDecommit } = await import('./execute');
 const { PENDING_EXPIRED_REASON } = await import('./stale');
@@ -175,6 +190,8 @@ const HEAD = {
 
 beforeEach(() => {
 	jest.clearAllMocks();
+	mockCreateHeadError.mockResolvedValue({});
+	mockVerifyPersistedHydraHeadOnChain.mockResolvedValue({ headIdentifier: 'ab'.repeat(28) });
 	mockHeadFindUnique.mockResolvedValue(HEAD);
 	mockDecommitFindFirst.mockResolvedValue(null);
 	mockDecommitCreate.mockResolvedValue({ id: 'decommit-1' });
@@ -209,9 +226,31 @@ beforeEach(() => {
 	mockPaymentCount.mockResolvedValue(0);
 	mockPurchaseCount.mockResolvedValue(0);
 	mockTransactionCount.mockResolvedValue(0);
+	mockWalletClaim.mockResolvedValue({ count: 1 });
+	mockWalletRelease.mockResolvedValue({ count: 1 });
+	mockUTxOsAfterRequest.mockResolvedValue([]);
 });
 
 describe('executeHydraDecommit request outcomes', () => {
+	// The row's reason is shown in the withdrawal list. A database error's own
+	// message carries the invocation, an absolute server path and a code excerpt.
+	it('records no database detail as the reason a withdrawal failed', async () => {
+		mockFetchAddressUTxOs.mockRejectedValue(
+			new Prisma.PrismaClientKnownRequestError(
+				'Invalid `tx.hydraDecommit.update()` invocation in /Users/dev/masumi/src/execute.ts:204:42 out of range for type bigint',
+				{ code: 'P2020', clientVersion: '7.8.0' },
+			),
+		);
+
+		await expect(executeHydraDecommit({ headId: 'head-1' })).rejects.toBeDefined();
+
+		expect(mockDecommitUpdateMany).toHaveBeenCalledWith(
+			expect.objectContaining({
+				data: { status: 'Failed', failureReason: 'the database rejected the write (P2020)' },
+			}),
+		);
+	});
+
 	// Only an answer from the node proves it never took the request.
 	it('marks the withdrawal Failed when the node answers with a rejection', async () => {
 		mockDecommitCall.mockRejectedValue(new Error('DecommitInvalid: nope'));
@@ -297,11 +336,13 @@ describe('executeHydraDecommit request outcomes', () => {
 	// deposit side already does for the mirror case ("still being folded").
 	it('refuses a withdrawal while the head still has a pending decommit', async () => {
 		mockFetchPendingDecommitRefs.mockResolvedValue(['abc123'.repeat(10) + 'de#0']);
+		const onAccepted = jest.fn();
 
-		await expect(executeHydraDecommit({ headId: 'head-1' })).rejects.toMatchObject({
+		await expect(executeHydraDecommit({ headId: 'head-1', onAccepted })).rejects.toMatchObject({
 			statusCode: 409,
 			message: expect.stringContaining('still being settled on L1'),
 		});
+		expect(onAccepted).not.toHaveBeenCalled();
 
 		expect(mockDecommitUpdateMany).toHaveBeenCalledWith(
 			expect.objectContaining({ data: expect.objectContaining({ status: 'Failed' }) }),
@@ -641,8 +682,11 @@ describe('executeHydraDecommit collateral drain', () => {
 			data: { collateralDrainedAt: expect.any(Date) },
 		});
 		const lockOrder = mockTxQueryRaw.mock.invocationCallOrder[0] ?? Infinity;
+		const hostLockOrder = mockIsPausedLocked.mock.invocationCallOrder[0] ?? -Infinity;
 		const markOrder = mockHeadUpdate.mock.invocationCallOrder[0] ?? Infinity;
 		const createOrder = mockDecommitCreate.mock.invocationCallOrder[0] ?? -Infinity;
+		// Top-up takes Head then Host. The drain must take the same lock order.
+		expect(lockOrder).toBeLessThan(hostLockOrder);
 		expect(lockOrder).toBeLessThan(markOrder);
 		expect(markOrder).toBeLessThan(createOrder);
 		expect(String(mockTxQueryRaw.mock.calls[0]?.[0]?.join?.('') ?? '')).toContain('FOR UPDATE');
@@ -730,5 +774,306 @@ describe('executeHydraDecommit with a stale pending withdrawal', () => {
 
 		expect(mockNodeGet).not.toHaveBeenCalled();
 		expect(failedWrites()).toHaveLength(0);
+	});
+});
+
+/**
+ * MAS-649. A pending payment has reserved the inputs of its in-head body, and it
+ * holds the hot wallet for them: every L2 reservation claims the wallet in the
+ * transaction that records it. A withdrawal that skips the claim reads and spends
+ * funds a payment was promised, and a payment reserved while it runs can pick the
+ * same outputs. Consolidation takes the same lock for the same reason.
+ */
+describe('executeHydraDecommit and the wallet lock', () => {
+	const WALLET_CLAIM = {
+		id: 'wallet-1',
+		deletedAt: null,
+		lockedAt: null,
+		pendingTransactionId: null,
+		lockPurpose: null,
+	};
+	const claimedAt = () => (mockWalletClaim.mock.calls[0]![0] as { data: { lockedAt: Date } }).data.lockedAt;
+
+	beforeEach(() => {
+		mockDecommitCall.mockResolvedValue(undefined);
+	});
+
+	it('claims the wallet before it reads the funds in the head', async () => {
+		await executeHydraDecommit({ headId: 'head-1' });
+
+		expect(mockWalletClaim).toHaveBeenCalledWith({ where: WALLET_CLAIM, data: { lockedAt: expect.any(Date) } });
+		expect(mockWalletClaim.mock.invocationCallOrder[0]).toBeLessThan(
+			mockFetchAddressUTxOs.mock.invocationCallOrder[0]!,
+		);
+	});
+
+	it('refuses while a pending payment holds the wallet, reading and sending nothing', async () => {
+		mockWalletClaim.mockResolvedValue({ count: 0 });
+
+		await expect(executeHydraDecommit({ headId: 'head-1' })).rejects.toMatchObject({
+			statusCode: 409,
+			message: expect.stringContaining('busy'),
+		});
+
+		expect(mockDecommitCreate).not.toHaveBeenCalled();
+		expect(mockFetchAddressUTxOs).not.toHaveBeenCalled();
+		expect(mockNewTx).not.toHaveBeenCalled();
+		expect(mockDecommitCall).not.toHaveBeenCalled();
+		// Nothing was claimed, so there is nothing to release.
+		expect(mockWalletRelease).not.toHaveBeenCalled();
+	});
+
+	// A payment pending on the wallet is routine, and an error that routinely means
+	// nothing is what teaches an operator to ignore the ones that matter.
+	it('does not record a head error for that refusal', async () => {
+		mockWalletClaim.mockResolvedValue({ count: 0 });
+
+		await expect(executeHydraDecommit({ headId: 'head-1' })).rejects.toMatchObject({ statusCode: 409 });
+
+		expect(mockRecordHeadError).not.toHaveBeenCalled();
+	});
+
+	it('does not mark the collateral drained for a refused drain', async () => {
+		mockWalletClaim.mockResolvedValue({ count: 0 });
+
+		await expect(executeHydraDecommit({ headId: 'head-1', drain: true })).rejects.toMatchObject({ statusCode: 409 });
+
+		expect(mockHeadUpdate).not.toHaveBeenCalledWith(
+			expect.objectContaining({ data: expect.objectContaining({ collateralDrainedAt: expect.anything() }) }),
+		);
+		expect(mockDecommitCreate).not.toHaveBeenCalled();
+	});
+
+	it('leaves the wallet alone when another withdrawal already holds the slot', async () => {
+		mockDecommitFindFirst.mockResolvedValue({ ...STALE_PENDING, updatedAt: new Date() });
+
+		await expect(executeHydraDecommit({ headId: 'head-1' })).rejects.toMatchObject({
+			message: expect.stringContaining('already in progress'),
+		});
+
+		expect(mockWalletClaim).not.toHaveBeenCalled();
+	});
+
+	it('releases its own claim once the node has taken the request', async () => {
+		await executeHydraDecommit({ headId: 'head-1' });
+
+		expect(mockWalletRelease).toHaveBeenCalledTimes(1);
+		expect(mockWalletRelease).toHaveBeenCalledWith({
+			where: { id: 'wallet-1', lockedAt: claimedAt(), pendingTransactionId: null },
+			data: { lockedAt: null },
+		});
+	});
+
+	it('releases the wallet when the node rejects the request', async () => {
+		mockDecommitCall.mockRejectedValue(new Error('DecommitInvalid: nope'));
+
+		await expect(executeHydraDecommit({ headId: 'head-1' })).rejects.toThrow('rejected the withdrawal');
+
+		expect(mockWalletRelease).toHaveBeenCalledTimes(1);
+	});
+
+	it('releases the wallet when the withdrawal fails before anything is sent', async () => {
+		mockSignTx.mockResolvedValue('ff'.repeat(15_001));
+
+		await expect(executeHydraDecommit({ headId: 'head-1' })).rejects.toMatchObject({ statusCode: 422 });
+
+		expect(mockDecommitCall).not.toHaveBeenCalled();
+		expect(mockWalletRelease).toHaveBeenCalledTimes(1);
+	});
+
+	// The request may be proposed to the head right now, so the wallet stays held
+	// and the stale-lock reaper frees it, as consolidation does for a self-send.
+	it('keeps the wallet when the outcome of the request is ambiguous', async () => {
+		mockDecommitCall.mockRejectedValue(new HydraTransportAmbiguousError('POST outcome is ambiguous'));
+
+		await expect(executeHydraDecommit({ headId: 'head-1' })).rejects.toThrow('stays pending');
+
+		expect(mockWalletRelease).not.toHaveBeenCalled();
+	});
+
+	it('releases the wallet when the head refuses the in-head split', async () => {
+		mockNewTx.mockRejectedValue(new Error('TxInvalid: input already spent'));
+
+		await expect(executeHydraDecommit({ headId: 'head-1', lovelace: 10_000_000n })).rejects.toThrow('TxInvalid');
+
+		expect(mockWalletRelease).toHaveBeenCalledTimes(1);
+	});
+
+	it('keeps the wallet when sending the in-head split ends ambiguous', async () => {
+		mockNewTx.mockRejectedValue(new HydraTransportAmbiguousError('NewTx outcome is ambiguous'));
+
+		await expect(executeHydraDecommit({ headId: 'head-1', lovelace: 10_000_000n })).rejects.toBeInstanceOf(
+			HydraTransportAmbiguousError,
+		);
+
+		expect(mockWalletRelease).not.toHaveBeenCalled();
+	});
+
+	// The split was sent and the head may still apply it later, so its inputs stay
+	// spoken for until the reaper frees the wallet.
+	it('keeps the wallet when the in-head split was sent and did not confirm in time', async () => {
+		jest.useFakeTimers();
+		try {
+			mockNewTx.mockResolvedValue(undefined);
+			mockIsTxConfirmed.mockReturnValue(false);
+
+			const outcome = expect(executeHydraDecommit({ headId: 'head-1', lovelace: 10_000_000n })).rejects.toMatchObject({
+				statusCode: 504,
+			});
+			await jest.advanceTimersByTimeAsync(61_000);
+			await outcome;
+
+			expect(mockNewTx).toHaveBeenCalledTimes(1);
+			expect(mockWalletRelease).not.toHaveBeenCalled();
+		} finally {
+			jest.useRealTimers();
+			mockIsTxConfirmed.mockReturnValue(true);
+		}
+	});
+
+	// Until the next snapshot the leaving inputs still read as spendable. A payment
+	// that reserved one would be refused by the head and held until an operator
+	// releases it, so the wallet stays with the reaper instead.
+	it('keeps the wallet while the head still lists the inputs the node took', async () => {
+		jest.useFakeTimers();
+		try {
+			mockUTxOsAfterRequest.mockResolvedValue([
+				{
+					input: { txHash: 'a'.repeat(64), outputIndex: 0 },
+					output: { address: 'addr_test1_local', amount: [{ unit: 'lovelace', quantity: '20000000' }] },
+				},
+			]);
+
+			const outcome = executeHydraDecommit({ headId: 'head-1' });
+			await jest.advanceTimersByTimeAsync(11_000);
+			await expect(outcome).resolves.toMatchObject({ decommitId: 'decommit-1' });
+
+			expect(mockWalletRelease).not.toHaveBeenCalled();
+		} finally {
+			jest.useRealTimers();
+		}
+	});
+
+	it('keeps that hold when a later write fails', async () => {
+		jest.useFakeTimers();
+		try {
+			mockUTxOsAfterRequest.mockResolvedValue([
+				{
+					input: { txHash: 'a'.repeat(64), outputIndex: 0 },
+					output: { address: 'addr_test1_local', amount: [{ unit: 'lovelace', quantity: '20000000' }] },
+				},
+			]);
+			mockHeadUpdate.mockRejectedValue(new Error('database hiccup'));
+
+			const outcome = expect(executeHydraDecommit({ headId: 'head-1' })).rejects.toThrow('database hiccup');
+			await jest.advanceTimersByTimeAsync(11_000);
+			await outcome;
+
+			expect(mockWalletRelease).not.toHaveBeenCalled();
+		} finally {
+			jest.useRealTimers();
+		}
+	});
+
+	it('releases the wallet once the head has dropped the inputs the node took', async () => {
+		mockUTxOsAfterRequest
+			.mockResolvedValueOnce([
+				{
+					input: { txHash: 'a'.repeat(64), outputIndex: 0 },
+					output: { address: 'addr_test1_local', amount: [{ unit: 'lovelace', quantity: '20000000' }] },
+				},
+			])
+			.mockResolvedValue([]);
+
+		await executeHydraDecommit({ headId: 'head-1' });
+
+		expect(mockUTxOsAfterRequest).toHaveBeenCalledTimes(2);
+		expect(mockWalletRelease).toHaveBeenCalledTimes(1);
+	});
+
+	it('does not let a failed release replace the outcome of the withdrawal', async () => {
+		mockWalletRelease.mockRejectedValue(new Error('database is gone'));
+
+		await expect(executeHydraDecommit({ headId: 'head-1' })).resolves.toMatchObject({ decommitId: 'decommit-1' });
+	});
+});
+
+describe('executeHydraDecommit verification errors', () => {
+	const verificationFailures = [
+		{
+			label: 'a database failure',
+			error: new Prisma.PrismaClientKnownRequestError(
+				'Invalid `prisma.hydraHead.findUnique()` invocation in /srv/masumi/src/routes/api/hydra/head/index.ts:327:36: connection timeout',
+				{ code: 'P2024', clientVersion: '7.8.0' },
+			),
+			reason: 'the database rejected the write (P2024)',
+		},
+		{
+			label: 'an ordinary verification failure',
+			error: new Error('the observed head has different participants'),
+			reason: 'the observed head has different participants',
+		},
+	];
+
+	it.each(verificationFailures)('reports and records a safe reason for $label', async ({ error, reason }) => {
+		mockVerifyPersistedHydraHeadOnChain.mockRejectedValueOnce(error);
+		const message = `Refusing to sign for an unverified Hydra head: ${reason}`;
+
+		await expect(executeHydraDecommit({ headId: 'head-1' })).rejects.toMatchObject({ status: 502, message });
+
+		expect(mockCreateHeadError).toHaveBeenCalledWith({
+			data: {
+				hydraHeadId: 'head-1',
+				errorType: 'CommandFailed',
+				errorMessage: message,
+				headStatus: 'Open',
+				clientInput: 'Decommit',
+				errorAt: expect.any(Date),
+			},
+		});
+	});
+});
+
+describe('executeHydraDecommit acceptance', () => {
+	it('W1 accepts once the withdrawal is recorded Pending, before it is requested from the node', async () => {
+		const onAccepted = jest.fn();
+
+		await executeHydraDecommit({ headId: 'head-1', onAccepted });
+
+		expect(onAccepted).toHaveBeenCalledTimes(1);
+		const pendingWrite = mockDecommitUpdate.mock.calls.findIndex(
+			([update]) => (update as { data?: { status?: string } }).data?.status === 'Pending',
+		);
+		expect(pendingWrite).toBeGreaterThanOrEqual(0);
+		expect(onAccepted.mock.invocationCallOrder[0]).toBeGreaterThan(
+			mockDecommitUpdate.mock.invocationCallOrder[pendingWrite],
+		);
+		expect(onAccepted.mock.invocationCallOrder[0]).toBeLessThan(mockDecommitCall.mock.invocationCallOrder[0]);
+	});
+
+	it('W2 does not accept more lovelace than is eligible', async () => {
+		const onAccepted = jest.fn();
+
+		await expect(
+			executeHydraDecommit({ headId: 'head-1', lovelace: 1_000_000_000n, onAccepted }),
+		).rejects.toMatchObject({
+			statusCode: 400,
+			message: expect.stringContaining('lovelace is eligible to withdraw, which is less than the 1000000000 requested'),
+		});
+		expect(onAccepted).not.toHaveBeenCalled();
+		expect(mockDecommitCall).not.toHaveBeenCalled();
+	});
+
+	// The node's answer comes after the answer to the operator, and lands on the row.
+	it('W3 has already accepted when the node rejects the request, which then fails the row', async () => {
+		const onAccepted = jest.fn();
+		mockDecommitCall.mockRejectedValueOnce(new Error('DecommitInvalid: nope'));
+
+		await expect(executeHydraDecommit({ headId: 'head-1', onAccepted })).rejects.toThrow('rejected the withdrawal');
+
+		expect(onAccepted).toHaveBeenCalledTimes(1);
+		expect(mockDecommitUpdateMany).toHaveBeenCalledWith(
+			expect.objectContaining({ data: expect.objectContaining({ status: 'Failed' }) }),
+		);
 	});
 });

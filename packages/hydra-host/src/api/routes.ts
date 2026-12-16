@@ -21,7 +21,9 @@ export type RouteKind =
 	| 'stopNode'
 	| 'restartNode'
 	| 'removeNode'
+	| 'removeUnclaimedNode'
 	| 'nodeHealth'
+	| 'initNode'
 	| 'capabilities'
 	| 'peerAllowlist'
 	| 'peerAllowlistApplied'
@@ -124,8 +126,13 @@ export function matchRoute(method: string, pathname: string): RouteMatch | null 
 
 	if (segments.length === 4) {
 		const action = segments[3];
+		if (method === 'DELETE' && action === 'remove-unclaimed') {
+			return { kind: 'removeUnclaimedNode', tier: 'admin', nodeId };
+		}
 		if (method === 'POST') {
 			switch (action) {
+				case 'init':
+					return { kind: 'initNode', tier: 'admin', nodeId };
 				case 'escrow-ack':
 					return { kind: 'escrowAck', tier: 'admin', nodeId };
 				case 'start':

@@ -1,3 +1,4 @@
+import createHttpError from 'http-errors';
 import { BlockFrostAPI, BlockfrostServerError } from '@blockfrost/blockfrost-js';
 import { metadataSchema } from '@/routes/api/registry/wallet';
 import { metadataToString } from '@/utils/converter/metadata-string-convert';
@@ -18,7 +19,10 @@ export async function lookupAgentNameFromOnChainMetadata(
 	try {
 		assetMetadata = await provider.assetsById(agentIdentifier);
 	} catch (error) {
-		if (error instanceof BlockfrostServerError && error.status_code === 404) {
+		if (
+			(error instanceof BlockfrostServerError && error.status_code === 404) ||
+			(createHttpError.isHttpError(error) && error.status === 404)
+		) {
 			return null;
 		}
 		throw error;

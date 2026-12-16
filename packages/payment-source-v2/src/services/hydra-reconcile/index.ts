@@ -53,9 +53,14 @@ import {
 import type { HydraHeadChainObserver } from '@/lib/hydra/hydra/head-init-validation';
 import type { VerifiedHydraFanoutReference } from '@/lib/hydra/hydra/snapshot-verification';
 import { getBlockfrostInstance } from '@/utils/blockfrost';
+import { KEY_RELEASE_MIN_CONFIRMATIONS } from '@/services/hydra-node-funding/key-release-depth';
 import { reportExpiredL2Reservations } from './l2-reservation-recovery';
+import { isLiveUnfencedSession } from './live-session-fence';
 import { markFinalHeadReconciliationComplete, prepareFinalHandoff } from './final-handoff';
 import { releaseFinalHeadL2Reservations } from './final-l2-reservation-release';
+import { reapplyUnspentInputsReleaseOnConfirmation } from './operator-l2-reservation-reapply';
+import { recordReplayedCloseSnapshot } from './replayed-close';
+import { REPLAY_APPLY_RETRY_REASON } from './replay-stall-reason';
 import {
 	findIdentifiersWithNothingToApply,
 	isLivePassDue,
@@ -66,6 +71,7 @@ import {
 	retainLiveEscrowMemoHeads,
 } from './live-escrow-memo';
 import type { HydraNode } from '@/lib/hydra/hydra/node';
+import { noteLiveEvidenceGaps, retainEvidenceGapHeads } from './evidence-gap-watchdog';
 
 const MAX_REPLAY_TRANSACTIONS_PER_HEAD_PER_RUN = 250;
 
@@ -80,18 +86,20 @@ export async function reconcileHydraHeadEscrowStates(): Promise<void> {
 	const heads = await prisma.hydraHead.findMany({
 		where: { isEnabled: true, initTxHash: { not: null } },
 		include: {
+			LocalParticipant: { select: { cardanoVkey: true } },
+			RemoteParticipants: { select: { cardanoVkey: true } },
 			HydraRelation: {
 				include: {
 					LocalHotWallet: {
 						include: { PaymentSource: { include: { PaymentSourceConfig: true } } },
 					},
-					RemoteWallet: true,
 				},
 			},
 		},
 	});
 	// A completed head never runs a live pass again, so its memo is dropped too.
 	retainLiveEscrowMemoHeads(heads.filter((head) => head.reconciliationCompletedAt == null).map((head) => head.id));
+	retainEvidenceGapHeads(new Set(heads.map((head) => head.id)));
 	if (heads.length === 0) {
 		return;
 	}
@@ -99,6 +107,10 @@ export async function reconcileHydraHeadEscrowStates(): Promise<void> {
 	const connectionManager = getHydraConnectionManager();
 	for (const head of heads) {
 		try {
+			if (head.LocalParticipant == null || head.RemoteParticipants.length !== 1) {
+				logger.warn('[HydraReconcile] Cannot verify head participant token identities', { hydraHeadId: head.id });
+				continue;
+			}
 			await reconcileHead(
 				head.id,
 				head.finalizedAt,
@@ -106,8 +118,8 @@ export async function reconcileHydraHeadEscrowStates(): Promise<void> {
 				head.latestSnapshotNumber,
 				head.hydraRelationId,
 				head.headIdentifier,
-				head.HydraRelation.LocalHotWallet.walletVkey,
-				head.HydraRelation.RemoteWallet.walletVkey,
+				head.LocalParticipant.cardanoVkey,
+				head.RemoteParticipants[0].cardanoVkey,
 				head.HydraRelation.LocalHotWallet.PaymentSource,
 				connectionManager,
 				head.reconciliationStalledTxId,
@@ -115,6 +127,32 @@ export async function reconcileHydraHeadEscrowStates(): Promise<void> {
 		} catch (error) {
 			logger.warn('[HydraReconcile] Failed to reconcile head', { hydraHeadId: head.id, error });
 		}
+	}
+}
+
+/**
+ * Restores a released row whose body confirmed, only on the live unfenced
+ * session. Any error counts as "not restored", so the caller still marks the
+ * replay stalled in this pass.
+ */
+async function restoreConfirmedRelease(
+	connectionManager: ReturnType<typeof getHydraConnectionManager>,
+	hydraHeadId: string,
+	node: HydraNode,
+	txId: string,
+): Promise<boolean> {
+	try {
+		return (
+			(await isLiveUnfencedSession(connectionManager, hydraHeadId, node)) &&
+			(await reapplyUnspentInputsReleaseOnConfirmation({ hydraHeadId, txId, node }))
+		);
+	} catch (error) {
+		logger.warn('[HydraReconcile] could not check a released row whose body confirmed; replay holds', {
+			hydraHeadId,
+			intendedTxHash: txId,
+			error: error instanceof Error ? error.message : String(error),
+		});
+		return false;
 	}
 }
 
@@ -196,15 +234,25 @@ async function reconcileHead(
 			await markReconciliationStalled(hydraHeadId, confirmedTransaction.txId, 'evidence-parse-failed');
 			return;
 		}
-		const outcome = await connectionManager.handleTxConfirmed(
+		let outcome = await connectionManager.handleTxConfirmed(
 			hydraHeadId,
 			confirmedTransaction.txId,
 			confirmedTransaction,
 		);
+		// A body automatic recovery released on unspent inputs confirmed after
+		// all. The escrow was spent once, by this body, so restore the row and
+		// apply it now instead of stalling the head for an admin.
+		if (
+			outcome === 'retry' &&
+			node != null &&
+			(await restoreConfirmedRelease(connectionManager, hydraHeadId, node, confirmedTransaction.txId))
+		) {
+			outcome = await connectionManager.handleTxConfirmed(hydraHeadId, confirmedTransaction.txId, confirmedTransaction);
+		}
 		if (outcome === 'retry') {
 			// Later confirmations may depend on this transaction's persisted UTxO
 			// lineage. Keep the entire causal suffix queued and retry it in order.
-			await markReconciliationStalled(hydraHeadId, confirmedTransaction.txId, 'replay-apply-retry');
+			await markReconciliationStalled(hydraHeadId, confirmedTransaction.txId, REPLAY_APPLY_RETRY_REASON);
 			return;
 		}
 		if (!(await persistReconciledCursor(hydraHeadId, confirmedTransaction, node))) return;
@@ -221,11 +269,15 @@ async function reconcileHead(
 		await clearReconciliationStall(hydraHeadId);
 	}
 	// The live UTxO tip can infer absence only after one authenticated, untruncated
-	// history pass reached its matching Greetings marker. Expired reservations are
-	// released only on verified-snapshot input proof and reported otherwise:
+	// history pass reached its matching Greetings marker. Expired locks are
+	// released only on verified-snapshot input proof, expired actions only on the
+	// node's live snapshot, and both are reported otherwise:
 	// history absence cannot prove that a locally accepted transaction is absent
 	// while it remains outside a signed snapshot.
 	if (!(node?.hasVerifiedPinnedSessions && node.confirmedTransactionHistoryReady)) return;
+	// The handoff below expects the row's snapshot number, so the snapshot of the
+	// last close or contest in the history is recorded first.
+	if (await recordReplayedCloseSnapshot(hydraHeadId, latestSnapshotNumber, node)) return;
 	await reportExpiredL2Reservations({ hydraHeadId, network: source.network, node });
 
 	// The live snapshot is a safety net behind the TxConfirmed handler, so it is
@@ -281,6 +333,7 @@ async function reconcileHead(
 
 	const identifierCounts = new Map<string, number>();
 	let hasRetryableLiveObservation = false;
+	const outputsMissingEvidence: string[] = [];
 	for (const observation of observations) {
 		identifierCounts.set(
 			observation.decoded.blockchainIdentifier,
@@ -327,6 +380,9 @@ async function reconcileHead(
 			}
 			continue;
 		}
+		if (!node.getConfirmedTransaction(observation.utxo.input.txHash)) {
+			outputsMissingEvidence.push(`${observation.utxo.input.txHash}#${observation.utxo.input.outputIndex}`);
+		}
 		const outcome = await reconcileEscrowUtxo(
 			hydraHeadId,
 			source,
@@ -339,6 +395,9 @@ async function reconcileHead(
 	}
 	// A pass with retryable outputs stays due, so it reruns on the next tick.
 	recordLivePass(hydraHeadId, !hasRetryableLiveObservation);
+	// Not for a finalized head: its live pass reads no outputs. A closed head keeps
+	// the watchdog, because a replay still re-reads the frames a stalled stream withheld.
+	if (!isFinalized) noteLiveEvidenceGaps(hydraHeadId, outputsMissingEvidence, node);
 
 	// A finalized head can be disconnected only after the history socket's
 	// Greetings marker proves replay completion and every queued tx was resolved.
@@ -389,7 +448,9 @@ async function reconcileHead(
 					headId: headIdentifier,
 					participantVkeys: [localParticipantVkey, remoteParticipantVkey],
 					references,
-					requiredConfirmations: CONFIG.BLOCK_CONFIRMATIONS_THRESHOLD,
+					// Handoff drops the only live node session that could observe a shallow
+					// fanout rollback. Keep the same finality floor as key deletion.
+					requiredConfirmations: Math.max(CONFIG.BLOCK_CONFIRMATIONS_THRESHOLD, KEY_RELEASE_MIN_CONFIRMATIONS),
 				});
 			fanoutChecks.set(key, check);
 			return check;

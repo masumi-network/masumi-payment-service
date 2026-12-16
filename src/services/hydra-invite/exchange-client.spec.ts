@@ -1,7 +1,12 @@
 import { describe, expect, it, jest } from '@jest/globals';
+import { once } from 'node:events';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import {
 	attemptFailure,
 	attemptRedemption,
+	inspectExchangeNetwork,
+	createBoundedExchangeResolver,
 	isPrivateOrSpecialAddress,
 	resolveExchangeTarget,
 	type ExchangeClientDeps,
@@ -27,6 +32,131 @@ const redemption: RedemptionBody = {
 };
 
 const PUBLIC_DNS = async () => [{ address: '93.184.216.34', family: 4 }];
+
+it('stops before sending when DNS never answers', async () => {
+	const send = jest.fn<NonNullable<ExchangeClientDeps['send']>>();
+	const outcome = await attemptRedemption(
+		'https://issuer.example/exchange',
+		redemption,
+		{ allowInsecureHttp: false, allowPrivateNetwork: false },
+		{ resolve: async () => await new Promise(() => undefined), resolveDeadlineMs: 20, send },
+	);
+	expect(outcome).toMatchObject({ kind: 'not-sent', error: { status: 502 } });
+	expect(send).not.toHaveBeenCalled();
+});
+
+it('caps unresolved DNS jobs after callers time out', async () => {
+	let release!: (addresses: Array<{ address: string; family: number }>) => void;
+	const lookup = jest.fn(
+		async (_hostname: string) =>
+			await new Promise<Array<{ address: string; family: number }>>((resolve) => {
+				release = resolve;
+			}),
+	);
+	const resolver = createBoundedExchangeResolver(lookup, 1);
+	const transport = { allowInsecureHttp: false, allowPrivateNetwork: false };
+	await expect(resolveExchangeTarget('https://first.example/exchange', transport, resolver, 20)).rejects.toThrow(
+		/timed out/,
+	);
+	await expect(resolveExchangeTarget('https://second.example/exchange', transport, resolver, 20)).rejects.toThrow(
+		/busy/,
+	);
+	expect(lookup).toHaveBeenCalledTimes(1);
+	release([{ address: '93.184.216.34', family: 4 }]);
+	await new Promise<void>((resolve) => setImmediate(resolve));
+	await expect(resolveExchangeTarget('https://second.example/exchange', transport, resolver, 20)).rejects.toThrow(
+		/timed out/,
+	);
+	expect(lookup).toHaveBeenCalledTimes(2);
+});
+
+it('closes a response that keeps sending error-body bytes forever', async () => {
+	const TEST_DEADLINE_MS = 1_000;
+	let reportClosed: () => void = () => undefined;
+	const closed = new Promise<void>((resolve) => {
+		reportClosed = resolve;
+	});
+	const server = createServer((request, response) => {
+		request.resume();
+		response.writeHead(400);
+		response.flushHeaders();
+		const stream = setInterval(() => response.write('x'), 10);
+		response.once('close', () => {
+			clearInterval(stream);
+			reportClosed();
+		});
+	});
+	let deadline: ReturnType<typeof setTimeout> | undefined;
+	try {
+		server.listen(0, '127.0.0.1');
+		await once(server, 'listening');
+		const { port } = server.address() as AddressInfo;
+		await Promise.race([
+			(async () => {
+				const result = await attemptRedemption(
+					`http://127.0.0.1:${port}/exchange`,
+					redemption,
+					{ allowInsecureHttp: true, allowPrivateNetwork: true },
+					{ requestDeadlineMs: 100 },
+				);
+				expect(result).toMatchObject({ kind: 'unknown' });
+				await closed;
+			})(),
+			new Promise<never>((_resolve, reject) => {
+				deadline = setTimeout(() => reject(new Error('error Exchange response stayed open')), TEST_DEADLINE_MS);
+			}),
+		]);
+	} finally {
+		clearTimeout(deadline);
+		server.closeAllConnections();
+		await new Promise<void>((resolve) => server.close(() => resolve()));
+	}
+});
+
+it('accepts successful headers and closes an unfinished response body', async () => {
+	const CONNECTION_CLOSE_DEADLINE_MS = 1_000;
+	const BODY_CHUNK_INTERVAL_MS = 10;
+	let reportClosed: () => void = () => undefined;
+	const connectionClosed = new Promise<void>((resolve) => {
+		reportClosed = resolve;
+	});
+	const server = createServer((request, response) => {
+		request.resume();
+		response.writeHead(200, { 'Content-Type': 'application/json' });
+		response.flushHeaders();
+		// An active peer can keep an inactivity timeout from ever firing.
+		const stream = setInterval(() => response.write(' '), BODY_CHUNK_INTERVAL_MS);
+		response.once('close', () => {
+			clearInterval(stream);
+			reportClosed();
+		});
+	});
+	let deadline: ReturnType<typeof setTimeout> | undefined;
+	try {
+		server.listen(0, '127.0.0.1');
+		await once(server, 'listening');
+		const { port } = server.address() as AddressInfo;
+		await expect(
+			attemptRedemption(`http://127.0.0.1:${port}/exchange`, redemption, {
+				allowInsecureHttp: true,
+				allowPrivateNetwork: true,
+			}),
+		).resolves.toEqual({ kind: 'accepted' });
+		await Promise.race([
+			connectionClosed,
+			new Promise<never>((_resolve, reject) => {
+				deadline = setTimeout(
+					() => reject(new Error('successful Exchange response kept its connection open')),
+					CONNECTION_CLOSE_DEADLINE_MS,
+				);
+			}),
+		]);
+	} finally {
+		clearTimeout(deadline);
+		server.closeAllConnections();
+		await new Promise<void>((resolve) => server.close(() => resolve()));
+	}
+});
 
 function successfulDeps(resolve = PUBLIC_DNS) {
 	const send = jest.fn<NonNullable<ExchangeClientDeps['send']>>().mockResolvedValue({ status: 200, detail: '' });
@@ -101,6 +231,22 @@ describe('Hydra invite exchange transport security', () => {
 		).rejects.toThrow(/private or special-use/);
 	});
 
+	it('reports private-network consent when any DNS answer is private', async () => {
+		const resolve = async () => [
+			{ address: '93.184.216.34', family: 4 },
+			{ address: '10.0.0.5', family: 4 },
+		];
+		const result = await resolveExchangeTarget(
+			'https://issuer.example/exchange',
+			{ allowInsecureHttp: false, allowPrivateNetwork: true },
+			resolve,
+		);
+		expect(result).toMatchObject({ usesPrivateNetwork: true });
+		await expect(inspectExchangeNetwork('https://issuer.example/exchange', resolve)).resolves.toEqual({
+			usesPrivateNetwork: true,
+		});
+	});
+
 	it('allows a private secured network only after its separate opt-in', async () => {
 		const { deps, send } = successfulDeps(async () => [{ address: '10.0.0.5', family: 4 }]);
 		await expect(
@@ -129,7 +275,7 @@ describe('Hydra invite exchange transport security', () => {
 describe('redemption retry on a busy Host', () => {
 	const transport = { allowInsecureHttp: false, allowPrivateNetwork: false };
 	const sleep = jest.fn(async (_ms: number) => undefined);
-	const busy = { status: 503, detail: '{"error":"exchange is busy"}' };
+	const busy = { status: 503, detail: '{"error":"exchange is busy","code":"host-unavailable"}' };
 
 	it('retries a 503 and succeeds once the Host has room', async () => {
 		const send = jest
@@ -151,6 +297,29 @@ describe('redemption retry on a busy Host', () => {
 		expect(send).toHaveBeenCalledTimes(4);
 		const waitedMs = sleep.mock.calls.reduce((total, [ms]) => total + ms, 0);
 		expect(waitedMs).toBeGreaterThan(5_000);
+	});
+
+	it('bounds the whole retry sequence', async () => {
+		const send = jest.fn<NonNullable<ExchangeClientDeps['send']>>().mockResolvedValue(busy);
+		const startedAt = performance.now();
+		const outcome = await attemptRedemption('https://issuer.example/exchange', redemption, transport, {
+			resolve: PUBLIC_DNS,
+			send,
+			attemptDeadlineMs: 30,
+		});
+		expect(outcome.kind).toBe('unknown');
+		expect(send.mock.calls.length).toBeLessThan(4);
+		expect(performance.now() - startedAt).toBeLessThan(1_000);
+	});
+
+	it('marks an expired attempt before its first send as not sent', async () => {
+		const send = jest.fn<NonNullable<ExchangeClientDeps['send']>>();
+		const outcome = await attemptRedemption('https://93.184.216.34/exchange', redemption, transport, {
+			send,
+			attemptDeadlineMs: 0,
+		});
+		expect(outcome).toMatchObject({ kind: 'not-sent', error: { status: 502 } });
+		expect(send).not.toHaveBeenCalled();
 	});
 
 	it.each([409, 429])('does not retry a %s', async (status) => {
@@ -215,9 +384,10 @@ describe('attemptRedemption outcomes', () => {
 	});
 
 	it.each([
-		['the Host', '{"error":"exchange is busy"}', true],
+		['the Host', '{"error":"exchange is busy","code":"host-unavailable"}', true],
 		['a gateway page', '<html>503 Service Unavailable</html>', false],
 		['a JSON body with no error', '{"message":"unavailable"}', false],
+		['a gateway JSON error with no Host code', '{"error":"upstream timeout"}', false],
 	])('tells a refusal from %s apart', async (_label, detail, fromHost) => {
 		const send = jest.fn<NonNullable<ExchangeClientDeps['send']>>().mockResolvedValue({ status: 502, detail });
 
@@ -233,7 +403,7 @@ describe('attemptRedemption outcomes', () => {
 	it('reports a 503 that outlasts the retries as answered', async () => {
 		const send = jest
 			.fn<NonNullable<ExchangeClientDeps['send']>>()
-			.mockResolvedValue({ status: 503, detail: '{"error":"exchange is busy"}' });
+			.mockResolvedValue({ status: 503, detail: '{"error":"exchange is busy","code":"host-unavailable"}' });
 
 		await expect(attempt(send)).resolves.toMatchObject({ kind: 'answered', status: 503 });
 		expect(send).toHaveBeenCalledTimes(4);
@@ -242,7 +412,7 @@ describe('attemptRedemption outcomes', () => {
 	// Regression: a gateway 503 may follow a stored redemption, so a discardable
 	// answer to the resend must not stand for the first send.
 	it.each([
-		['the Host refuses as busy', { status: 503, detail: '{"error":"exchange is busy"}' }],
+		['the Host refuses as busy', { status: 503, detail: '{"error":"exchange is busy","code":"host-unavailable"}' }],
 		['the Host masks the nonce', { status: 404, detail: '{"error":"no such invite"}' }],
 		['the Host is over budget', { status: 429, detail: '{"error":"too many requests"}' }],
 	])('reports a gateway 503 then %s as unknown', async (_label, later) => {

@@ -73,6 +73,7 @@ const redeemer = {
 };
 const record = {
 	nonce: 'nonce',
+	hostNodeId: 'node',
 	redeemedAt: Date.now(),
 	redeemer,
 	redeemerSignature: { signature: 'signature', key: 'signer-key' },
@@ -333,18 +334,21 @@ jest.unstable_mockModule('@masumi/payment-core/logger', () => ({
 }));
 jest.unstable_mockModule('@/utils/security/encryption', () => ({ decrypt: (value: string) => value }));
 jest.unstable_mockModule('@/services/hydra-host/client', () => ({
-	fetchHostRedemptions: async () => ({ now: Date.now(), invites: [record] }),
+	fetchHostNodeHealth: jest.fn(),
+	fetchHostRedemptions: async () => ({ now: Date.now(), invites: [record], unreadableNonces: [] }),
 	forgetHostInvite: forget,
 	removeHostNode: remove,
 	registerInviteOnHost: jest.fn(),
 	setHostNodePeers: jest.fn(),
 	startHostNode: jest.fn(),
+	stopHostNode: jest.fn(),
 	fetchHostNodePeers: jest.fn(),
 	checkHostPeerTarget: jest.fn(),
 	HydraHostRequestError: class extends Error {},
 }));
 jest.unstable_mockModule('@/routes/api/hydra/head/create-head', () => ({
 	createBoundHydraHead: fakeCreateBoundHydraHead,
+	findHeadReplacementBlocker: async () => null,
 }));
 jest.unstable_mockModule('@meshsdk/core', () => ({ resolvePaymentKeyHash: (address: string) => `pkh(${address})` }));
 jest.unstable_mockModule('./node-keys', () => ({ deriveNodeCardanoVkey: (key: string) => `vkh(${key})` }));

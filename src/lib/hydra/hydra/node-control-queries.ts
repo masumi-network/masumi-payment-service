@@ -8,8 +8,15 @@ import { Protocol, UTxO, castProtocol } from '@meshsdk/core';
 import { logger } from '@masumi/payment-core/logger';
 import { mapHydraUTxOToUTxO, mapUTxOToHydraUTxO } from './codec';
 import { HydraProtocolError } from './errors';
-import { extractDecommitInFlight, extractHeadOutputTxId, extractPendingDecommitRefs } from './head-output-tx';
-import { HydraHttpResponseError, protocolErrorToString } from './node-frames';
+import {
+	type ClosedHeadFacts,
+	extractClosedHeadFacts,
+	extractDecommitInFlight,
+	extractHeadOutputTxId,
+	extractPendingDecommitRefs,
+} from './head-output-tx';
+import { protocolErrorToString } from './node-frames';
+import { HydraHttpResponseError } from './node-http-response';
 import { type HydraRawCostModels } from './node-api';
 import { EXPECTED_MAX_TX_SIZE, reportParamsDrift } from './params-drift';
 import {
@@ -268,6 +275,31 @@ export async function fetchHydraHeadOutputTxId(
 }
 
 /**
+ * The contestation deadline of a closed head, in one read of the head state.
+ * See `extractClosedHeadFacts`.
+ *
+ * Undefined rather than throwing on any failure, a response over the byte limit
+ * included (`/head` carries the whole snapshot, so a large head can outgrow it):
+ * this fills in what a missed close left unrecorded, and a head that cannot be
+ * read is not a head with no deadline. The caller writes nothing, and a later
+ * read can still fill the row in.
+ */
+export async function fetchHydraClosedHeadFacts(
+	transport: HydraQueryTransport,
+	headIdentifier: string,
+): Promise<ClosedHeadFacts | undefined> {
+	try {
+		return extractClosedHeadFacts(await transport.get('/head'), headIdentifier);
+	} catch (error) {
+		logger.warn('[HydraNode] Could not read the deadline of a closed head', {
+			headIdentifier,
+			error: protocolErrorToString(error),
+		});
+		return undefined;
+	}
+}
+
+/**
  * Output references the head's confirmed snapshot is still waiting to
  * decommit onto L1. See `extractPendingDecommitRefs`.
  *
@@ -277,25 +309,20 @@ export async function fetchHydraHeadOutputTxId(
  * never snapshot-confirmed. Refusing costs a retry: the decommit request goes
  * over this same HTTP API.
  *
- * A response over the byte limit is `[]` instead. It stays over on every
- * retry, and `/head` carries the whole snapshot more than once, so refusing on
- * it would block every withdrawal and consolidation from a large head. Same
- * reason `extractPendingDecommitRefs` clears on a shape it does not recognise.
- * Invalid JSON throws the same error class and clears too; a working node does
- * not send it. So does the persistence-rotation latch `HydraNode.get` throws
- * before any request, which is harmless: it also rejects every `post` and
- * `newTx`, so nothing reaches the head.
+ * A response over the byte limit or invalid JSON is also unknown. It can keep
+ * a large head from withdrawing until the response can be read, but admitting
+ * a new split without checking would let it become TxValid and then stall
+ * without a confirmed snapshot.
  */
 export async function fetchHydraPendingDecommitRefs(transport: HydraQueryTransport): Promise<string[] | undefined> {
 	try {
 		return extractPendingDecommitRefs(await transport.get('/head'));
 	} catch (error) {
-		const isUnusableAnswer = error instanceof HydraProtocolError;
 		logger.warn('[HydraNode] Could not read the head state for a pending decommit', {
 			error: protocolErrorToString(error),
-			treatedAs: isUnusableAnswer ? 'nothing pending' : 'unknown',
+			treatedAs: 'unknown',
 		});
-		return isUnusableAnswer ? [] : undefined;
+		return undefined;
 	}
 }
 

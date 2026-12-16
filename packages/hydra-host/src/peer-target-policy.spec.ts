@@ -1,5 +1,12 @@
 import { describe, expect, it } from '@jest/globals';
-import { isPublicPeerIp, peerTargetRejection } from './peer-target-policy.js';
+import {
+	assertStoredPeerEgressCompatibility,
+	isPublicPeerIp,
+	peerEgressPortRejection,
+	peerTargetRejection,
+} from './peer-target-policy.js';
+
+const PORTS = { peerStart: 5100, apiStart: 4100, monitoringStart: 6100, capacity: 4 };
 
 const resolvesTo =
 	(...addresses: string[]) =>
@@ -35,6 +42,45 @@ describe('isPublicPeerIp', () => {
 });
 
 describe('peerTargetRejection', () => {
+	it('rejects local outbound exceptions before DNS, including a private-peer opt-in', async () => {
+		const resolve = async () => {
+			throw new Error('DNS must not run');
+		};
+		for (const port of [53, 4100, 4103, 2478, 2481]) {
+			expect(peerEgressPortRejection(`peer.example.com:${port}`, PORTS)).toMatch(/local outbound firewall exception/);
+			expect(
+				await peerTargetRejection(`peer.example.com:${port}`, {
+					allowPrivate: true,
+					resolve,
+					egressPortLayout: PORTS,
+				}),
+			).toMatch(/local outbound firewall exception/);
+		}
+		expect(peerEgressPortRejection('peer.example.com:5001', PORTS)).toBeNull();
+	});
+
+	it('refuses stored heads using a local exception before the supervisor boots', () => {
+		const records = [
+			{ nodeId: 'old-head', apiPort: 4100, peerPort: 5100, peers: [{ advertise: 'peer.example.com:4101' }] },
+		];
+		expect(() => assertStoredPeerEgressCompatibility(records, PORTS)).toThrow(/stored node old-head.*4101/);
+		expect(() =>
+			assertStoredPeerEgressCompatibility(
+				[{ nodeId: 'safe-head', apiPort: 4100, peerPort: 5100, peers: [{ advertise: 'peer.example.com:5001' }] }],
+				PORTS,
+			),
+		).not.toThrow();
+	});
+
+	it('refuses a stored node whose original local ports are outside the egress exceptions', () => {
+		const record = { nodeId: 'old-layout', apiPort: 4100, peerPort: 5100, peers: [] };
+		expect(() => assertStoredPeerEgressCompatibility([{ ...record, apiPort: 4001 }], PORTS)).toThrow(
+			/stored node old-layout uses API port 4001 outside outbound exception/,
+		);
+		expect(() => assertStoredPeerEgressCompatibility([{ ...record, peerPort: 5001 }], PORTS)).toThrow(
+			/stored node old-layout uses etcd client port 2379 outside outbound exception/,
+		);
+	});
 	it('rejects loopback and metadata literals', async () => {
 		for (const [advertise, address] of [
 			['127.0.0.1:8443', '127.0.0.1'],
@@ -47,12 +93,25 @@ describe('peerTargetRejection', () => {
 		}
 	});
 
-	it('rejects a name when any resolved address is private', async () => {
+	it.each([
+		['203.0.114.7', '192.168.0.9'],
+		['203.0.114.7', 'fd00::1'],
+		['192.168.0.9', '2606:4700:4700::1111'],
+	])('rejects mixed public and private records: %s, %s', async (first, second) => {
 		const rejection = await peerTargetRejection('peer.example.com:5001', {
 			allowPrivate: false,
-			resolve: resolvesTo('203.0.114.7', '192.168.0.9'),
+			resolve: resolvesTo(first, second),
 		});
-		expect(rejection).toMatch(/192\.168\.0\.9/);
+		expect(rejection).toMatch(/non-public address/);
+	});
+
+	it('rejects an AAAA-only public name that the IPv4 peer firewall cannot open', async () => {
+		expect(
+			await peerTargetRejection('ipv6-only.example.com:5001', {
+				allowPrivate: false,
+				resolve: resolvesTo('2606:4700:4700::1111', '2001:4860:4860::8888'),
+			}),
+		).toMatch(/does not resolve to an IPv4 address/);
 	});
 
 	it('rejects a name that does not resolve', async () => {
@@ -67,21 +126,27 @@ describe('peerTargetRejection', () => {
 		);
 	});
 
-	it('accepts a name that resolves only to public addresses', async () => {
-		expect(
-			await peerTargetRejection('peer.example.com:5001', {
-				allowPrivate: false,
-				resolve: resolvesTo('203.0.114.7', '2606:4700:4700::1111'),
-			}),
-		).toBeNull();
-	});
+	it.each([['203.0.114.7'], ['203.0.114.7', '2606:4700:4700::1111'], ['2606:4700:4700::1111', '203.0.114.7']])(
+		'accepts public records with an IPv4 address: %j',
+		async (...addresses) => {
+			expect(
+				await peerTargetRejection('peer.example.com:5001', {
+					allowPrivate: false,
+					resolve: resolvesTo(...addresses),
+				}),
+			).toBeNull();
+		},
+	);
 
-	it('allows private peers only when the operator opts in, without resolving', async () => {
-		const resolve = async () => {
-			throw new Error('must not resolve');
-		};
-		expect(await peerTargetRejection('10.0.0.5:5001', { allowPrivate: true, resolve })).toBeNull();
-	});
+	it.each(['10.0.0.5:5001', 'private-peer.example.com:5001'])(
+		'preserves the private-peer opt-in DNS bypass for %s',
+		async (advertise) => {
+			const resolve = async () => {
+				throw new Error('must not resolve');
+			};
+			expect(await peerTargetRejection(advertise, { allowPrivate: true, resolve })).toBeNull();
+		},
+	);
 
 	it('still rejects a malformed address when private peers are allowed', async () => {
 		expect(await peerTargetRejection('10.0.0.5', { allowPrivate: true, resolve: resolvesTo('10.0.0.5') })).toMatch(

@@ -26,6 +26,7 @@ const remove =
 	>();
 const forget = jest.fn<() => Promise<void>>();
 const release = jest.fn<() => Promise<{ retained: number }>>();
+const findMany = jest.fn<(...args: any[]) => Promise<any[]>>();
 
 jest.unstable_mockModule('@masumi/payment-core/db', () => ({
 	prisma: {
@@ -43,6 +44,7 @@ jest.unstable_mockModule('@masumi/payment-core/db', () => ({
 			}),
 		},
 		hydraHeadInvite: {
+			findMany,
 			findUnique: async () => invite,
 			findUniqueOrThrow: async () => invite,
 			updateMany: async (args: { data: { status: string } }) => {
@@ -59,14 +61,18 @@ jest.unstable_mockModule('@/utils/security/encryption', () => ({
 	...actualEncryption,
 	decrypt: (value: string) => value,
 }));
+const READABLE = {
+	invites: [{ nonce: 'nonce', redeemedAt: 1, redeemer: {}, redeemerSignature: {} }],
+	unreadableNonces: [],
+};
+// The Host lists only redeemed records, so one this service cannot parse is still held there.
+const UNREADABLE = { invites: [], unreadableNonces: ['nonce'] };
+let heldByHost: { invites: object[]; unreadableNonces: string[] } = READABLE;
 // Other Hydra modules the route loads import more of the client than this test drives.
 const actualClient = await import('@/services/hydra-host/client');
 jest.unstable_mockModule('@/services/hydra-host/client', () => ({
 	...actualClient,
-	fetchHostRedemptions: async () => ({
-		now: Date.now(),
-		invites: [{ nonce: 'nonce', redeemedAt: 1, redeemer: {}, redeemerSignature: {} }],
-	}),
+	fetchHostRedemptions: async () => ({ now: Date.now(), ...heldByHost }),
 	forgetHostInvite: forget,
 	removeHostNode: remove,
 }));
@@ -81,7 +87,7 @@ jest.unstable_mockModule('@/services/hydra-invite/orchestrator', () => ({
 }));
 jest.unstable_mockModule('@/services/hydra-node-funding/service', () => ({ fundHydraNodeNow: jest.fn() }));
 
-const { deleteInviteDelete } = await import('./index');
+const { deleteInviteDelete, queryInviteGet } = await import('./index');
 
 const revoke = (body: Record<string, unknown>) =>
 	testEndpoint({
@@ -95,13 +101,39 @@ const revoke = (body: Record<string, unknown>) =>
 beforeEach(() => {
 	jest.clearAllMocks();
 	invite.status = 'Issued';
+	heldByHost = READABLE;
 	updateMany.mockResolvedValue({ count: 1 });
 	remove.mockResolvedValue(undefined);
 	forget.mockResolvedValue(undefined);
 	release.mockResolvedValue({ retained: 0 });
+	findMany.mockResolvedValue([]);
 });
 
-it('refuses a redeemed invite unless the operator asks to discard the redemption', async () => {
+it('resumes the invite list from an inclusive cursor in stable newest-first order', async () => {
+	const { responseMock } = await testEndpoint({
+		endpoint: queryInviteGet,
+		requestProps: {
+			method: 'GET',
+			headers: { token: 'admin-key' },
+			query: { limit: '2', cursorId: 'older-invite', network: 'Preprod' },
+		},
+		responseOptions: { eventEmitter: EventEmitter },
+	});
+
+	expect(responseMock.statusCode).toBe(200);
+	expect(findMany).toHaveBeenCalledWith({
+		where: { network: 'Preprod' },
+		orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+		take: 2,
+		cursor: { id: 'older-invite' },
+	});
+});
+
+it.each([
+	['a redeemed invite', READABLE],
+	['an invite whose redeemed record is unreadable', UNREADABLE],
+])('refuses %s unless the operator asks to discard the redemption', async (_scenario, held) => {
+	heldByHost = held;
 	const { responseMock } = await revoke({});
 	expect(responseMock.statusCode).toBe(409);
 	expect(updateMany).not.toHaveBeenCalled();
@@ -109,7 +141,11 @@ it('refuses a redeemed invite unless the operator asks to discard the redemption
 	expect(forget).not.toHaveBeenCalled();
 });
 
-it('cancels an unadopted redemption: revoked, node force-removed, then forgotten and released', async () => {
+it.each([
+	['an unadopted redemption', READABLE],
+	['an unreadable redemption', UNREADABLE],
+])('cancels %s: revoked, node force-removed, then forgotten and released', async (_scenario, held) => {
+	heldByHost = held;
 	const { responseMock } = await revoke({ discardRedemption: true });
 	expect(responseMock.statusCode).toBe(200);
 	expect(responseMock._getJSONData().data).toEqual({ id: 'invite', status: 'Revoked' });

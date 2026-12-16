@@ -13,8 +13,10 @@ import {
 	WalletType,
 } from '@/generated/prisma/client';
 import { type DecodedV1ContractDatum } from '@/utils/converter/string-datum-convert';
+import type { L2MintCheck } from '@/lib/hydra/hydra/l2-mint-tally';
 import { datumMatchesRequest } from '@/utils/logic/l2-datum-validation';
-import { convertNewPaymentActionAndError, convertNewPurchasingActionAndError } from '@/utils/logic/state-transitions';
+import { convertSyncedPaymentAction } from '@/utils/logic/result-on-chain';
+import { convertNewPurchasingActionAndError } from '@/utils/logic/state-transitions';
 import {
 	canonicalizeHydraAmounts,
 	hydraAmountListsEqual,
@@ -33,10 +35,12 @@ import {
 	parsePersistedHydraValue,
 	persistedHydraValue,
 	resolveInitialLockState,
+	requestedHydraTokensAreBacked,
 	type HydraDatumApplyOutcome,
 	type HydraOutputReference,
 } from './hydra-datum-guards';
-import { ensureObservedTransaction, releaseBlockedWallet } from './hydra-datum-observation';
+import { ensureObservedTransaction, settleSupersededHydraReservation } from './hydra-datum-observation';
+import { didTimeoutReplacePlainPaymentWait, isUnobservedLockTimeout } from '@/utils/logic/unobserved-lock-timeout';
 
 // Re-exported so the split stays invisible to importers: this module was the
 // whole datum surface before it was broken up.
@@ -65,6 +69,7 @@ export async function applyDatumStateToLocalRequests(params: {
 	outputReference: HydraOutputReference;
 	transactionEvidence: HydraTransactionEvidence | null;
 	confirmationTimeMs: number | null;
+	l2MintCheck?: L2MintCheck;
 	targetSide?: 'payment' | 'purchase';
 	skipPendingCurrentTransaction?: boolean;
 }): Promise<HydraDatumApplyOutcome> {
@@ -79,6 +84,7 @@ export async function applyDatumStateToLocalRequests(params: {
 		outputReference,
 		transactionEvidence,
 		confirmationTimeMs,
+		l2MintCheck,
 		targetSide,
 		skipPendingCurrentTransaction = false,
 	} = params;
@@ -148,8 +154,7 @@ export async function applyDatumStateToLocalRequests(params: {
 					SmartContractWallet: true,
 				},
 			});
-			// A row the payByTime job invalidated before any lock was seen is judged
-			// like an unlocked row when this observation provably locked in time.
+			// Keep the signed timing guard and recover only a wholly unobserved timeout.
 			const timeoutRecoveryEvidence = {
 				observedState: newOnChainState,
 				payByTime: decoded.payByTime,
@@ -158,10 +163,14 @@ export async function applyDatumStateToLocalRequests(params: {
 			};
 			const purchaseRecoversTimeout =
 				purchaseRequest != null &&
+				isUnobservedLockTimeout(purchaseRequest, newOnChainState) &&
 				isRecoverableTimeoutInvalidation({ request: purchaseRequest, ...timeoutRecoveryEvidence });
 			const paymentRecoversTimeout =
 				paymentRequest != null &&
+				isUnobservedLockTimeout(paymentRequest, newOnChainState) &&
 				isRecoverableTimeoutInvalidation({ request: paymentRequest, ...timeoutRecoveryEvidence });
+			const paymentClearsTimeoutAction =
+				paymentRecoversTimeout && (await didTimeoutReplacePlainPaymentWait(tx, paymentRequest.id));
 			const purchaseEffectiveForceLayer =
 				purchaseRequest == null
 					? null
@@ -297,6 +306,8 @@ export async function applyDatumStateToLocalRequests(params: {
 							}));
 			const purchaseIsTrusted =
 				shouldApplyPurchase &&
+				purchaseRequest != null &&
+				requestedHydraTokensAreBacked(purchaseRequest.PaidFunds, l2MintCheck) &&
 				purchaseParticipantsAreValid &&
 				purchaseDatumIsValid &&
 				purchaseLineageIsValid &&
@@ -333,6 +344,7 @@ export async function applyDatumStateToLocalRequests(params: {
 						newOnChainState,
 						decoded,
 						expectedFunds: purchaseRequest.PaidFunds,
+						l2MintCheck,
 						outputAmounts,
 						transactionEvidence,
 						confirmationTimeMs,
@@ -364,6 +376,7 @@ export async function applyDatumStateToLocalRequests(params: {
 						newOnChainState,
 						decoded,
 						expectedFunds: paymentRequest.RequestedFunds,
+						l2MintCheck,
 						outputAmounts,
 						transactionEvidence,
 						confirmationTimeMs,
@@ -434,6 +447,8 @@ export async function applyDatumStateToLocalRequests(params: {
 							}));
 			const paymentIsTrusted =
 				shouldApplyPayment &&
+				paymentRequest != null &&
+				requestedHydraTokensAreBacked(paymentRequest.RequestedFunds, l2MintCheck) &&
 				paymentParticipantsAreValid &&
 				paymentDatumIsValid &&
 				paymentLineageIsValid &&
@@ -570,7 +585,9 @@ export async function applyDatumStateToLocalRequests(params: {
 						newState: effectiveState,
 					});
 					const newAction = convertNewPurchasingActionAndError(
-						purchaseRequest.NextAction.requestedAction,
+						purchaseRecoversTimeout
+							? PurchasingAction.FundsLockingInitiated
+							: purchaseRequest.NextAction.requestedAction,
 						effectiveState,
 					);
 					await tx.purchaseRequest.update({
@@ -607,7 +624,12 @@ export async function applyDatumStateToLocalRequests(params: {
 							CurrentTransaction: { connect: { id: observedTransactionId } },
 						},
 					});
-					await releaseBlockedWallet(tx, purchaseRequest.CurrentTransaction);
+					await settleSupersededHydraReservation(tx, {
+						hydraHeadId,
+						observedTxId: txId,
+						observedTransactionId,
+						currentTransaction: purchaseRequest.CurrentTransaction,
+					});
 				}
 				acceptedSides.push('purchase');
 			}
@@ -641,7 +663,14 @@ export async function applyDatumStateToLocalRequests(params: {
 						previousState: paymentRecoversTimeout ? null : paymentRequest.onChainState,
 						newState: effectiveState,
 					});
-					const newAction = convertNewPaymentActionAndError(paymentRequest.NextAction.requestedAction, effectiveState);
+					const newAction = convertSyncedPaymentAction(
+						paymentClearsTimeoutAction
+							? PaymentAction.WaitingForExternalAction
+							: paymentRequest.NextAction.requestedAction,
+						paymentRequest.NextAction.resultHash,
+						effectiveState,
+						decoded.resultHash,
+					);
 					await tx.paymentRequest.update({
 						where: { id: paymentRequest.id },
 						data: {
@@ -664,6 +693,7 @@ export async function applyDatumStateToLocalRequests(params: {
 									requestedAction: newAction.action,
 									errorNote: newAction.errorNote,
 									errorType: newAction.errorType,
+									resultHash: newAction.resultHash,
 								},
 							},
 							BuyerWallet: {
@@ -691,7 +721,12 @@ export async function applyDatumStateToLocalRequests(params: {
 							CurrentTransaction: { connect: { id: observedTransactionId } },
 						},
 					});
-					await releaseBlockedWallet(tx, paymentRequest.CurrentTransaction);
+					await settleSupersededHydraReservation(tx, {
+						hydraHeadId,
+						observedTxId: txId,
+						observedTransactionId,
+						currentTransaction: paymentRequest.CurrentTransaction,
+					});
 				}
 				acceptedSides.push('payment');
 			}

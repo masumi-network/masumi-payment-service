@@ -10,7 +10,7 @@ import { HydraHeadStatus } from '@/generated/prisma/client';
 import type { FinalizedFanoutBindingInput } from './node-finalized-fanout';
 import type { L2MintCheck } from './l2-mint-tally';
 import type { HydraAccumulatorComputer } from './snapshot-accumulator-worker-client';
-import { type VerifiedHydraFanoutReference } from './snapshot-verification';
+import { type HydraSnapshotVerificationFrame, type VerifiedHydraFanoutReference } from './snapshot-verification';
 import { HydraConfirmedTransaction, HydraTransaction } from './types';
 
 /**
@@ -107,8 +107,12 @@ export interface HydraNodeClientConfig {
 	 * `snapshot.confirmed` metadata. Hydra signatures commit only TxOut values.
 	 */
 	trustLocalNodeSnapshotMetadata?: boolean;
+	/** Evidence-only observers verify history without queuing or retaining payment reconciliation CBOR. Defaults to true. */
+	retainConfirmedTransactions?: boolean;
 	/** Bearer token when the node sits behind a Hydra Host; omitted on loopback. */
 	authToken?: string;
+	/** Enforce the operator's Hydra Host destination policy on every connection. */
+	guardHostDestination?: boolean;
 	/** Bounds websocket-open and pinned Greetings authentication. */
 	connectTimeoutMs?: number;
 	/** Bounds every Hydra HTTP request. */
@@ -121,6 +125,11 @@ export interface HydraNodeClientConfig {
 	maxRetainedTransactionCborBytes?: number;
 	/** Computes history snapshot accumulators; defaults to the event loop. */
 	computeSnapshotAccumulator?: HydraAccumulatorComputer;
+	/**
+	 * Persist each verified signed snapshot before replay accepts it. Replay also
+	 * calls it, without waiting, for a signed snapshot it rejects.
+	 */
+	persistVerifiedSnapshot?: (frame: HydraSnapshotVerificationFrame) => Promise<void>;
 }
 
 export interface ResolvedHydraNodeLimits {

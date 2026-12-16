@@ -12,15 +12,137 @@
  * newest one this node verified. A gap that outlives `CONTEST_GRACE_MS`, or that
  * is still open when fanout becomes possible, is alerted once per gap.
  */
-import { HydraErrorType, HydraHeadStatus } from '@/generated/prisma/client';
+import { HydraErrorType, HydraHeadStatus, Prisma } from '@/generated/prisma/client';
 import { prisma } from '@masumi/payment-core/db';
 import { logger } from '@masumi/payment-core/logger';
 import { getHydraConnectionManager } from '@/services/hydra-connection-manager/hydra-connection-manager.service';
-import { recordHeadError } from '@/services/hydra-head-error/record';
 import { webhookEventsService } from '@/services/webhooks/events.service';
+import { observeHydraHeadIsOpenOnChain, type HydraHeadChainState } from '@/lib/hydra/hydra/head-init-validation';
+import { getBlockfrostInstance } from '@/utils/blockfrost';
+import { mapWithConcurrency } from '@/utils/map-with-concurrency';
+import { readOnlyContestNode, releaseUnusedContestObservers } from './read-only-observer';
 
 /** A contest is posted and seen on chain within a few blocks. Two minutes without one is not a slow chain. */
 export const CONTEST_GRACE_MS = 2 * 60_000;
+const MAX_WATCH_UNAVAILABLE_MS = 5 * 60_000;
+const MIN_WATCH_UNAVAILABLE_MS = 60_000;
+const WATCH_UNAVAILABLE_PERIOD_DIVISOR = 10n;
+const CONTEST_WATCH_CONCURRENCY = 8;
+
+type ChainObservation = { state: HydraHeadChainState; latestTxHash: string };
+type WatchIssue = 'NODE_UNOBSERVABLE' | 'L1_OBSERVER_UNAVAILABLE';
+
+/** Head error text per outage. A Close is only a webhook: a planned close is not an error. */
+const WATCH_ISSUE_MESSAGES: Record<WatchIssue, (since: string) => string> = {
+	NODE_UNOBSERVABLE: (since) =>
+		`This service has not observed the node for this head since ${since}. hydra-node contests a close on an older snapshot only while it runs and follows the chain. Restore the existing node before any contestation deadline passes.`,
+	L1_OBSERVER_UNAVAILABLE: (since) =>
+		`The separate L1 lookup for this head has failed since ${since}, so this service cannot see a close by itself. The node can still contest while it runs. Restore the payment source's chain access.`,
+};
+
+type StoredWatchAlert = {
+	id: string;
+	status: HydraHeadStatus;
+	contestationPeriod: bigint;
+	contestWatchClosedAlertedAt: Date | null;
+	contestWatchIssueSignature: string | null;
+	contestWatchIssueSince: Date | null;
+	contestWatchIssueAlertedAt: Date | null;
+};
+
+/** Alert within ten percent of the configured contest period, never later than five minutes. */
+export function watchUnavailableAfterMs(contestationPeriod: bigint): number {
+	const periodShareMs = (contestationPeriod * 1000n) / WATCH_UNAVAILABLE_PERIOD_DIVISOR;
+	return Number(
+		periodShareMs < BigInt(MIN_WATCH_UNAVAILABLE_MS)
+			? BigInt(MIN_WATCH_UNAVAILABLE_MS)
+			: periodShareMs > BigInt(MAX_WATCH_UNAVAILABLE_MS)
+				? BigInt(MAX_WATCH_UNAVAILABLE_MS)
+				: periodShareMs,
+	);
+}
+
+/** Keep the L1 Close and observer outage alerts independent of a signed-snapshot gap. */
+async function applyIndependentContestWatchAlerts(
+	head: StoredWatchAlert,
+	chain: ChainObservation | null,
+	issue: WatchIssue | null,
+	now: Date,
+): Promise<void> {
+	if (chain?.state === 'closed' && head.contestWatchClosedAlertedAt === null) {
+		await prisma.$transaction(async (tx) => {
+			const claimed = await tx.hydraHead.updateMany({
+				where: { id: head.id, contestWatchClosedAlertedAt: null },
+				data: { contestWatchClosedAlertedAt: now },
+			});
+			if (claimed.count !== 1) return;
+			await webhookEventsService.queueHydraHeadContestWatchAlertInTransaction(tx, {
+				hydraHeadId: head.id,
+				headStatus: head.status,
+				reason: 'HEAD_CLOSED',
+				chainState: chain.state,
+				chainTxHash: chain.latestTxHash,
+				unavailableSince: null,
+				checkedAt: now.toISOString(),
+			});
+		});
+	} else if (chain?.state === 'open' && head.contestWatchClosedAlertedAt !== null) {
+		// A rollback to Open permits one alert for the next actual Close.
+		await prisma.hydraHead.updateMany({
+			where: { id: head.id, contestWatchClosedAlertedAt: head.contestWatchClosedAlertedAt },
+			data: { contestWatchClosedAlertedAt: null },
+		});
+	}
+
+	if (issue === null) {
+		if (head.contestWatchIssueSignature !== null) {
+			await prisma.hydraHead.updateMany({
+				where: { id: head.id, contestWatchIssueSignature: head.contestWatchIssueSignature },
+				data: { contestWatchIssueSignature: null, contestWatchIssueSince: null, contestWatchIssueAlertedAt: null },
+			});
+		}
+		return;
+	}
+	if (head.contestWatchIssueSignature !== issue || head.contestWatchIssueSince === null) {
+		await prisma.hydraHead.updateMany({
+			where: { id: head.id, contestWatchIssueSignature: head.contestWatchIssueSignature },
+			data: { contestWatchIssueSignature: issue, contestWatchIssueSince: now, contestWatchIssueAlertedAt: null },
+		});
+		return;
+	}
+	if (
+		head.contestWatchIssueAlertedAt !== null ||
+		now.getTime() - head.contestWatchIssueSince.getTime() < watchUnavailableAfterMs(head.contestationPeriod)
+	) {
+		return;
+	}
+	await prisma.$transaction(async (tx) => {
+		const claimed = await tx.hydraHead.updateMany({
+			where: { id: head.id, contestWatchIssueSignature: issue, contestWatchIssueAlertedAt: null },
+			data: { contestWatchIssueAlertedAt: now },
+		});
+		if (claimed.count !== 1) return;
+		await tx.hydraHeadError.create({
+			data: {
+				hydraHeadId: head.id,
+				errorType: HydraErrorType.ContestWatchAlert,
+				errorMessage: WATCH_ISSUE_MESSAGES[issue](head.contestWatchIssueSince!.toISOString()),
+				headStatus: head.status,
+				clientInput: 'ContestWatch',
+				errorAt: now,
+			},
+		});
+		await webhookEventsService.queueHydraHeadContestWatchAlertInTransaction(tx, {
+			hydraHeadId: head.id,
+			headStatus: head.status,
+			reason: issue,
+			chainState: chain?.state ?? null,
+			chainTxHash: chain?.latestTxHash ?? null,
+			unavailableSince: head.contestWatchIssueSince!.toISOString(),
+			checkedAt: now.toISOString(),
+		});
+	});
+}
 
 export type StoredContestGap = {
 	contestGapSignature: string | null;
@@ -66,29 +188,55 @@ export function decideContestGap(
 	return isGraceOver || isFanoutPossible ? { action: 'alert' } : { action: 'unchanged' };
 }
 
-async function announceContestGap(
+type ContestWatchDatabase = Pick<typeof prisma, 'hydraHead' | '$transaction'>;
+
+/**
+ * Claim the alert, record the error and queue the webhook in one transaction.
+ * A failed write rolls the claim back, so the next tick alerts again instead of
+ * losing the alert for good.
+ */
+async function claimAndAnnounceContestGap(
+	database: ContestWatchDatabase,
+	claim: (tx: Prisma.TransactionClient) => Promise<{ count: number }>,
 	hydraHeadId: string,
 	observed: ContestObservation,
 	gapSince: Date,
 	now: Date,
-): Promise<void> {
+): Promise<boolean> {
 	const message = `The head is closed on snapshot ${observed.closedSnapshotNumber} and no contest put snapshot ${observed.verifiedSnapshotNumber} on chain. A fanout pays out the older snapshot.`;
-	logger.warn('[HydraContestWatch] no contest landed for a newer snapshot', {
-		hydraHeadId,
-		headStatus: observed.status,
-		closedSnapshotNumber: observed.closedSnapshotNumber.toString(),
-		verifiedSnapshotNumber: observed.verifiedSnapshotNumber.toString(),
-		gapSince: gapSince.toISOString(),
+	const isAnnounced = await database.$transaction(async (tx) => {
+		const claimed = await claim(tx);
+		if (claimed.count !== 1) return false;
+		await tx.hydraHeadError.create({
+			data: {
+				hydraHeadId,
+				errorType: HydraErrorType.ContestMissing,
+				errorMessage: message,
+				headStatus: observed.status,
+				clientInput: 'ContestWatch',
+				errorAt: now,
+			},
+		});
+		await webhookEventsService.queueHydraHeadContestMissingInTransaction(tx, {
+			hydraHeadId,
+			headStatus: observed.status,
+			closedSnapshotNumber: Number(observed.closedSnapshotNumber),
+			verifiedSnapshotNumber: Number(observed.verifiedSnapshotNumber),
+			gapSince: gapSince.toISOString(),
+			checkedAt: now.toISOString(),
+		});
+		return true;
 	});
-	await recordHeadError(hydraHeadId, observed.status, HydraErrorType.ContestMissing, message, 'ContestWatch');
-	await webhookEventsService.triggerHydraHeadContestMissing({
-		hydraHeadId,
-		headStatus: observed.status,
-		closedSnapshotNumber: Number(observed.closedSnapshotNumber),
-		verifiedSnapshotNumber: Number(observed.verifiedSnapshotNumber),
-		gapSince: gapSince.toISOString(),
-		checkedAt: now.toISOString(),
-	});
+	if (isAnnounced) {
+		logger.warn('[HydraContestWatch] no contest landed for a newer snapshot', {
+			hydraHeadId,
+			headStatus: observed.status,
+			closedSnapshotNumber: observed.closedSnapshotNumber.toString(),
+			verifiedSnapshotNumber: observed.verifiedSnapshotNumber.toString(),
+			gapSince: gapSince.toISOString(),
+		});
+	}
+	return isAnnounced;
 }
 
 /**
@@ -100,7 +248,7 @@ export async function applyContestGapObservation(
 	head: { id: string } & StoredContestGap,
 	observed: ContestObservation,
 	now: Date,
-	database: Pick<typeof prisma, 'hydraHead'> = prisma,
+	database: ContestWatchDatabase = prisma,
 ): Promise<ContestGapDecision['action']> {
 	const decision = decideContestGap(head, observed, now);
 	const readState = { id: head.id, contestGapSignature: head.contestGapSignature };
@@ -112,24 +260,40 @@ export async function applyContestGapObservation(
 			});
 			break;
 		case 'record': {
-			const recorded = await database.hydraHead.updateMany({
-				where: readState,
-				data: {
-					contestGapSignature: decision.signature,
-					contestGapSince: now,
-					contestGapAlertedAt: decision.isAlerting ? now : null,
-				},
-			});
-			if (decision.isAlerting && recorded.count === 1) await announceContestGap(head.id, observed, now, now);
+			const data = {
+				contestGapSignature: decision.signature,
+				contestGapSince: now,
+				contestGapAlertedAt: decision.isAlerting ? now : null,
+			};
+			if (!decision.isAlerting) {
+				await database.hydraHead.updateMany({ where: readState, data });
+				break;
+			}
+			await claimAndAnnounceContestGap(
+				database,
+				(tx) => tx.hydraHead.updateMany({ where: readState, data }),
+				head.id,
+				observed,
+				now,
+				now,
+			);
 			break;
 		}
 		case 'alert': {
-			const claimed = await database.hydraHead.updateMany({
-				where: { ...readState, contestGapAlertedAt: null },
-				data: { contestGapAlertedAt: now },
-			});
-			if (claimed.count !== 1 || head.contestGapSince === null) return 'unchanged';
-			await announceContestGap(head.id, observed, head.contestGapSince, now);
+			if (head.contestGapSince === null) return 'unchanged';
+			const isAnnounced = await claimAndAnnounceContestGap(
+				database,
+				(tx) =>
+					tx.hydraHead.updateMany({
+						where: { ...readState, contestGapAlertedAt: null },
+						data: { contestGapAlertedAt: now },
+					}),
+				head.id,
+				observed,
+				head.contestGapSince,
+				now,
+			);
+			if (!isAnnounced) return 'unchanged';
 			break;
 		}
 		case 'unchanged':
@@ -138,37 +302,160 @@ export async function applyContestGapObservation(
 	return decision.action;
 }
 
-/** Scheduler entry: compare chain and node on every closed head this instance holds a session for. */
-export async function runHydraContestWatch(): Promise<void> {
-	const heads = await prisma.hydraHead.findMany({
-		where: {
-			status: { in: [HydraHeadStatus.Closed, HydraHeadStatus.FanoutPossible] },
-			isEnabled: true,
-			LocalParticipant: { isNot: null },
+const watchedHeadSelect = {
+	id: true,
+	headIdentifier: true,
+	status: true,
+	isEnabled: true,
+	contestGapSignature: true,
+	contestGapSince: true,
+	contestGapAlertedAt: true,
+	contestationPeriod: true,
+	contestWatchClosedAlertedAt: true,
+	contestWatchIssueSignature: true,
+	contestWatchIssueSince: true,
+	contestWatchIssueAlertedAt: true,
+	HydraRelation: {
+		select: {
+			network: true,
+			LocalHotWallet: {
+				select: { PaymentSource: { select: { PaymentSourceConfig: { select: { rpcProviderApiKey: true } } } } },
+			},
 		},
-		select: { id: true, status: true, contestGapSignature: true, contestGapSince: true, contestGapAlertedAt: true },
-	});
-	const connectionManager = getHydraConnectionManager();
-	for (const head of heads) {
-		// Only the instance that owns the head's session reads it; the others skip.
-		const node = connectionManager.getNode(head.id);
-		if (!node) continue;
-		// Unknown is not "no gap": a node still replaying, or a session not yet
-		// verified, must not clear a gap it cannot see.
-		const closedSnapshotNumber = node.closedSnapshotNumber;
-		const verifiedSnapshotNumber = node.verifiedSnapshotNumber;
-		if (closedSnapshotNumber === undefined || verifiedSnapshotNumber === undefined) continue;
+	},
+} satisfies Prisma.HydraHeadSelect;
+type WatchedHead = Prisma.HydraHeadGetPayload<{ select: typeof watchedHeadSelect }>;
+
+/** What the node showed. `compared` means the snapshot gap check ran on its numbers. */
+type NodeEvidence = 'open' | 'fanningOut' | 'compared' | null;
+
+/**
+ * Compare the node's close with its verified snapshot. This uses the node only:
+ * an L1 read that lags or fails must never hide or delay a gap.
+ */
+async function compareHeadWithNode(
+	head: WatchedHead,
+	connectionManager: ReturnType<typeof getHydraConnectionManager>,
+	needsReadOnlyObserver: Set<string>,
+): Promise<NodeEvidence> {
+	let node = head.isEnabled ? connectionManager.getNode(head.id) : null;
+	if (!node) {
+		needsReadOnlyObserver.add(head.id);
+		node = await readOnlyContestNode(head.id);
+	}
+	// Durable status may still say Open after a lifecycle write failed.
+	// Use the pinned node's observed close status, never that stale row.
+	// A closed socket keeps its last status but loses its authenticated sessions.
+	if (node.hasVerifiedPinnedSessions && node.status === HydraHeadStatus.Open) return 'open';
+	if (node.hasVerifiedPinnedSessions && node.status === HydraHeadStatus.FanningOut) return 'fanningOut';
+	if (node.status !== HydraHeadStatus.Closed && node.status !== HydraHeadStatus.FanoutPossible) return null;
+	const closedSnapshotNumber = node.closedSnapshotNumber;
+	let verifiedSnapshotNumber = node.verifiedSnapshotNumber;
+	if (head.headIdentifier) {
 		try {
-			await applyContestGapObservation(
-				head,
-				{ status: head.status, closedSnapshotNumber, verifiedSnapshotNumber },
-				new Date(),
-			);
+			const stored = await prisma.hydraStoredSnapshot.findFirst({
+				where: { hydraHeadId: head.id, headIdentifier: head.headIdentifier },
+				orderBy: [{ snapshotNumber: 'desc' }, { snapshotVersion: 'desc' }],
+				select: { snapshotNumber: true },
+			});
+			if (stored && (verifiedSnapshotNumber === undefined || stored.snapshotNumber > verifiedSnapshotNumber)) {
+				verifiedSnapshotNumber = stored.snapshotNumber;
+			}
 		} catch (error) {
-			logger.warn('[HydraContestWatch] could not compare the head with the chain', {
+			logger.warn('[HydraContestWatch] could not read stored signed snapshot', {
 				hydraHeadId: head.id,
 				error: error instanceof Error ? error.message : 'Unknown error',
 			});
 		}
 	}
+	if (closedSnapshotNumber === undefined || verifiedSnapshotNumber === undefined) return null;
+	try {
+		await applyContestGapObservation(
+			head,
+			{ status: node.status, closedSnapshotNumber, verifiedSnapshotNumber },
+			new Date(),
+		);
+	} catch (error) {
+		// The node answered. A failed write is retried next tick, and must not read as a lost node.
+		logger.error('[HydraContestWatch] could not record the snapshot gap', {
+			hydraHeadId: head.id,
+			error: error instanceof Error ? error.message : 'Unknown error',
+		});
+	}
+	return 'compared';
+}
+
+async function observeHeadOnChain(head: WatchedHead): Promise<ChainObservation | null> {
+	try {
+		const apiKey = head.HydraRelation.LocalHotWallet.PaymentSource.PaymentSourceConfig?.rpcProviderApiKey;
+		if (!head.headIdentifier || !apiKey) throw new Error('Independent L1 observer is not configured');
+		return await observeHydraHeadIsOpenOnChain({
+			observer: getBlockfrostInstance(head.HydraRelation.network, apiKey),
+			headId: head.headIdentifier,
+		});
+	} catch (error) {
+		logger.warn('[HydraContestWatch] independent L1 observation failed', {
+			hydraHeadId: head.id,
+			error: error instanceof Error ? error.message : 'Unknown error',
+		});
+		return null;
+	}
+}
+
+/** Compare authenticated node history even while the payment session is quarantined. */
+export async function runHydraContestWatch(): Promise<void> {
+	const heads = await prisma.hydraHead.findMany({
+		where: {
+			status: { in: [HydraHeadStatus.Open, HydraHeadStatus.Closed, HydraHeadStatus.FanoutPossible] },
+			retiredAt: null,
+			LocalParticipant: { isNot: null },
+		},
+		select: watchedHeadSelect,
+	});
+	const connectionManager = getHydraConnectionManager();
+	const needsReadOnlyObserver = new Set<string>();
+	const nodeEvidence = new Map<string, NodeEvidence>();
+	// The gap check runs first and for every head at once: an unavailable node or
+	// a slow L1 read must not delay gap alerts for another head. The L1 pass waits for this one.
+	await Promise.allSettled(
+		heads.map(async (head) => {
+			try {
+				nodeEvidence.set(head.id, await compareHeadWithNode(head, connectionManager, needsReadOnlyObserver));
+			} catch (error) {
+				logger.warn('[HydraContestWatch] could not read the node', {
+					hydraHeadId: head.id,
+					error: error instanceof Error ? error.message : 'Unknown error',
+				});
+			}
+		}),
+	);
+	// Bound provider calls while continuing past each unavailable observer.
+	await mapWithConcurrency(
+		heads,
+		CONTEST_WATCH_CONCURRENCY,
+		async (head) => {
+			const now = new Date();
+			const chain = await observeHeadOnChain(head);
+			if (chain?.state === 'gone') return;
+			const evidence = nodeEvidence.get(head.id) ?? null;
+			const isNodeObservable =
+				// A node and an L1 lookup that disagree on Close still need an operator.
+				(evidence === 'compared' && chain?.state !== 'open') ||
+				evidence === 'fanningOut' ||
+				(evidence === 'open' && chain?.state !== 'closed');
+			const issue: WatchIssue | null = !isNodeObservable
+				? 'NODE_UNOBSERVABLE'
+				: chain === null
+					? 'L1_OBSERVER_UNAVAILABLE'
+					: null;
+			await applyIndependentContestWatchAlerts(head, chain, issue, now);
+		},
+		(error, head) => {
+			logger.error('[HydraContestWatch] could not record independent contest alert', {
+				hydraHeadId: head.id,
+				error: error instanceof Error ? error.message : 'Unknown error',
+			});
+		},
+	);
+	await releaseUnusedContestObservers(needsReadOnlyObserver);
 }

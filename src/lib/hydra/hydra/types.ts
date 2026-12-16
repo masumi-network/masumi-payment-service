@@ -1,5 +1,6 @@
 import { HydraHeadStatus } from '@/generated/prisma/client';
 import type { HydraAccumulatorComputer } from './snapshot-accumulator-worker-client';
+import type { HydraSnapshotVerificationFrame } from './snapshot-verification';
 
 export enum MessageTag {
 	Greetings = 'Greetings',
@@ -126,6 +127,12 @@ export interface PostTxFailure {
 	postChainTxTag: string;
 	/** The node's own reason, in words an operator can act on. */
 	reason: string;
+	/**
+	 * What a fanout step tried to distribute (`utxoToDistribute` on
+	 * `PartialFanoutTx` and `FinalPartialFanoutTx` in hydra-node 2.4.1), as each
+	 * output's reference and canonical content. Absent when the frame has none.
+	 */
+	utxoToDistribute?: Array<{ reference: string; content: string }>;
 }
 
 export interface PostTxFailedData extends PostTxFailure {
@@ -153,9 +160,9 @@ export interface DecommitDistributedValue {
 
 export interface DecommitSettledData {
 	/**
-	 * Absent on finalization: DecommitFinalized does not carry one. The row is
-	 * then found by head and open status instead, which is sound because a
-	 * participant may only have one withdrawal in flight at a time.
+	 * DecommitFinalized omits this field. The ordered stream recovers it from
+	 * its preceding DecommitApproved; an uncorrelated finalization is ignored.
+	 * Distributed output references belong to L1 and cannot identify it.
 	 */
 	decommitTxId?: string;
 	outcome: HydraDecommitOutcome;
@@ -166,9 +173,8 @@ export interface DecommitSettledData {
 	/**
 	 * When the head produced the event, as it reported it.
 	 *
-	 * Needed because a head replays its whole history on every reconnection: an
-	 * outcome that names no withdrawal can only be attributed to one that already
-	 * existed when the head produced it.
+	 * Preserve the head's event time when an outcome is replayed after a restart,
+	 * rather than replacing it with the time this process received the replay.
 	 */
 	observedAt?: Date;
 }
@@ -178,6 +184,8 @@ export interface StatusChangeData {
 	headId?: string;
 	snapshotNumber?: number;
 	contestationDeadline?: string;
+	/** Only a current live L1 close or contest may lower a persisted Closed snapshot. */
+	chainEvent?: 'HeadIsClosed' | 'HeadIsContested';
 }
 
 export enum HydraTransactionType {
@@ -263,7 +271,13 @@ export type HydraNodeConfig = {
 	 * header only — `node-url.ts` rejects credentials embedded in the URL.
 	 */
 	authToken?: string;
+	guardHostDestination?: boolean;
 	/** Computes history snapshot accumulators; defaults to the event loop. */
 	computeSnapshotAccumulator?: HydraAccumulatorComputer;
+	/**
+	 * Persist each verified signed snapshot before replay accepts it. Replay also
+	 * calls it, without waiting, for a signed snapshot it rejects.
+	 */
+	persistVerifiedSnapshot?: (frame: HydraSnapshotVerificationFrame) => Promise<void>;
 	walletId: string;
 };

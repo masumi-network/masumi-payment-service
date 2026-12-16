@@ -1,3 +1,6 @@
+import { koiosConfig } from '../src/utils/koios/client';
+import { koiosApi } from '../src/utils/koios/api';
+import { blockfrostOptions } from '../src/utils/blockfrost/endpoint';
 import { HotWalletType, Network, PaymentSourceType, PrismaClient, RPCProvider } from '../src/generated/prisma/client';
 import dotenv from 'dotenv';
 import { resolvePaymentKeyHash } from '@meshsdk/core-cst';
@@ -67,12 +70,14 @@ function readExtraMnemonics(baseEnvName: string): string[] {
 }
 
 async function queryLatestTxHash(blockfrostApiKey: string, smartContractAddress: string, networkLabel: string) {
-	const blockfrostApi = new BlockFrostAPI({
-		projectId: blockfrostApiKey,
-	});
+	const chain = networkLabel.startsWith('mainnet') ? 'mainnet' : 'preprod';
+	const koios = koiosConfig(blockfrostApiKey, chain);
+	const api = koios ? null : new BlockFrostAPI(blockfrostOptions(blockfrostApiKey, chain));
 
 	try {
-		const latestTx = await blockfrostApi.addressesTransactions(smartContractAddress, { count: 1, order: 'desc' });
+		const latestTx = koios
+			? await koiosApi(koios).addressesTransactions(smartContractAddress, { count: 1, order: 'desc' })
+			: await api!.addressesTransactions(smartContractAddress, { count: 1, order: 'desc' });
 		if (latestTx.length > 0) {
 			console.log(
 				`Smart contract address exists on ${networkLabel}, syncing after tx: ${latestTx[0]?.tx_hash ?? 'no tx hash'}`,

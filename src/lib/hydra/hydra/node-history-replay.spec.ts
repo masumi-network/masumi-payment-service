@@ -2,6 +2,8 @@ import { beforeEach, describe, expect, it, jest } from '@jest/globals';
 import type { Connection } from './connection';
 import type { ConfirmedTransactionLedger } from './node-confirmed-ledger';
 import type { HydraHistoryReplay as HydraHistoryReplayType } from './node-history-replay';
+import { HydraProtocolError } from './errors';
+import { MAX_HYDRA_WS_FRAME_BYTES } from './schemas';
 
 const mockWarn = jest.fn();
 jest.unstable_mockModule('@masumi/payment-core/logger', () => ({
@@ -22,9 +24,12 @@ const { HydraHistoryReplay } = await import('./node-history-replay');
 
 const PINNED_HEAD_ID = 'a'.repeat(56);
 const OTHER_HEAD_ID = 'b'.repeat(56);
+const PRE_PIN_FRAME_LIMIT = 4_096;
+const NETWORK_CONNECTED_FRAME = JSON.stringify({ tag: 'NetworkConnected' });
 
 function createReplay() {
 	const verifyGreetingsPartyIdentity = jest.fn();
+	const onIdleWithoutFinalization = jest.fn();
 	const host = {
 		expectedHeadId: undefined as string | undefined,
 		trustLocalNodeSnapshotMetadata: true,
@@ -35,6 +40,8 @@ function createReplay() {
 		verifyGreetingsPartyIdentity,
 		setNetworkConnected: (_connected: boolean): void => undefined,
 		recordFinalizedFanout: () => undefined,
+		onIdleWithoutFinalization,
+		onPassClosed: jest.fn(),
 		rememberReplayedDeposit: () => undefined,
 		rememberReplayedDecommit: () => undefined,
 		emitTxConfirmed: () => undefined,
@@ -47,7 +54,7 @@ function createReplay() {
 	const ledger = { trim: () => undefined, hasUnreconciled: false } as unknown as ConfirmedTransactionLedger;
 
 	let replay: HydraHistoryReplayType;
-	const invalidate = jest.fn(() => {
+	const invalidate = jest.fn<Connection['invalidate']>(() => {
 		// What `HydraNode` wires up: the invalidated socket emits `close`
 		// synchronously, and its handler starts a fresh pass.
 		replay.resetPass();
@@ -55,10 +62,54 @@ function createReplay() {
 	const connection = { invalidate } as unknown as Connection;
 
 	replay = new HydraHistoryReplay(connection, ledger, host);
-	return { replay, host, invalidate, verifyGreetingsPartyIdentity };
+	return { replay, host, invalidate, verifyGreetingsPartyIdentity, onIdleWithoutFinalization };
 }
 
 describe('HydraHistoryReplay buffered flush', () => {
+	it('exhausts the pre-pin frame count below the byte bound and starts the next pass empty', () => {
+		const { replay, host, invalidate } = createReplay();
+		// Keep the failed pass visible until the transport closes it.
+		invalidate.mockImplementationOnce(() => undefined);
+		for (let index = 0; index < PRE_PIN_FRAME_LIMIT; index += 1) replay.processMessage(NETWORK_CONNECTED_FRAME);
+		expect(invalidate).not.toHaveBeenCalled();
+		expect(Buffer.byteLength(NETWORK_CONNECTED_FRAME) * (PRE_PIN_FRAME_LIMIT + 1)).toBeLessThan(8 * 1024 * 1024);
+
+		replay.processMessage(NETWORK_CONNECTED_FRAME);
+		expect(invalidate).toHaveBeenCalledWith(expect.any(HydraProtocolError));
+		expect(replay.isFailed).toBe(true);
+		expect(replay.isComplete).toBe(false);
+		expect(replay.error?.message).toMatch(/bounded buffer/);
+		replay.processMessage(NETWORK_CONNECTED_FRAME);
+		expect(invalidate).toHaveBeenCalledTimes(1);
+
+		const connected = jest.fn();
+		host.setNetworkConnected = connected;
+		host.expectedHeadId = PINNED_HEAD_ID;
+		replay.processBufferedUnpinnedFrames();
+		expect(connected).not.toHaveBeenCalled();
+
+		// Socket close resets the count, not just the failure flag.
+		replay.resetPass();
+		host.expectedHeadId = undefined;
+		for (let index = 0; index < PRE_PIN_FRAME_LIMIT; index += 1) replay.processMessage(NETWORK_CONNECTED_FRAME);
+		expect(invalidate).toHaveBeenCalledTimes(1);
+		replay.resetPass();
+		replay.processMessage(NETWORK_CONNECTED_FRAME);
+		host.expectedHeadId = PINNED_HEAD_ID;
+		replay.processBufferedUnpinnedFrames();
+		expect(connected).toHaveBeenCalledTimes(1);
+	});
+
+	it('still exhausts the pre-pin byte bound with only three maximum-size frames', () => {
+		const { replay, invalidate } = createReplay();
+		const maximumFrame = 'x'.repeat(MAX_HYDRA_WS_FRAME_BYTES);
+		replay.processMessage(maximumFrame);
+		replay.processMessage(maximumFrame);
+		expect(invalidate).not.toHaveBeenCalled();
+		replay.processMessage(maximumFrame);
+		expect(invalidate).toHaveBeenCalledWith(expect.any(HydraProtocolError));
+	});
+
 	it('stops at the first rejected frame instead of reading the rest as a fresh pass', () => {
 		const { replay, host, invalidate, verifyGreetingsPartyIdentity } = createReplay();
 
@@ -174,7 +225,72 @@ describe('HydraHistoryReplay closed snapshot number', () => {
 			}),
 		);
 		expect(replay.closedSnapshotNumber).toBe(5);
+		// The contest was rolled back. The next live chain observation names the
+		// older Close again; the last observed state, not the largest number, wins.
+		replay.processMessage(
+			JSON.stringify({
+				tag: 'HeadIsClosed',
+				headId: PINNED_HEAD_ID,
+				snapshotNumber: 3,
+				contestationDeadline: deadline,
+			}),
+		);
+		expect(replay.closedSnapshotNumber).toBe(3);
 		replay.resetPass();
 		expect(replay.closedSnapshotNumber).toBeUndefined();
+	});
+});
+
+/**
+ * hydra-node is Idle again once a head is finalized, so the history of a
+ * finalized head closes with a Greetings that names no head. After a restart,
+ * that history is the only proof the service can finish the fanout handoff on.
+ */
+describe('HydraHistoryReplay after a finalized head', () => {
+	const FINALIZED_FRAME = JSON.stringify({ tag: 'HeadIsFinalized', headId: PINNED_HEAD_ID, finalizedUTxO: {} });
+	const HEADLESS_IDLE_GREETINGS = JSON.stringify({ tag: 'Greetings', headStatus: 'Idle' });
+
+	it('completes a pinned pass that closes Idle after finalizing the pinned head', () => {
+		const { replay, host, invalidate, onIdleWithoutFinalization } = createReplay();
+		host.expectedHeadId = PINNED_HEAD_ID;
+
+		replay.processMessage(FINALIZED_FRAME);
+		// Not proof yet: the pass has not accepted its Greetings.
+		expect(replay.finalizedHeadId).toBeUndefined();
+		replay.processMessage(HEADLESS_IDLE_GREETINGS);
+
+		expect(invalidate).not.toHaveBeenCalled();
+		expect(onIdleWithoutFinalization).not.toHaveBeenCalled();
+		expect(host.onPassClosed).toHaveBeenCalledTimes(1);
+		expect(replay.isComplete).toBe(true);
+		expect(replay.sessionHeadId).toBe(PINNED_HEAD_ID);
+		expect(replay.finalizedHeadId).toBe(PINNED_HEAD_ID);
+	});
+
+	it('fails a pinned pass that closes Idle without finalizing, and reports it', () => {
+		const { replay, host, invalidate, onIdleWithoutFinalization } = createReplay();
+		host.expectedHeadId = PINNED_HEAD_ID;
+
+		replay.processMessage(JSON.stringify({ tag: 'HeadIsInitializing', headId: PINNED_HEAD_ID, parties: [] }));
+		replay.processMessage(HEADLESS_IDLE_GREETINGS);
+
+		expect(invalidate).toHaveBeenCalledTimes(1);
+		expect(onIdleWithoutFinalization).toHaveBeenCalledTimes(1);
+		expect(host.onPassClosed).not.toHaveBeenCalled();
+		expect(replay.isComplete).toBe(false);
+		expect(replay.sessionHeadId).toBeUndefined();
+	});
+
+	it('does not carry a finalization into the next pass', () => {
+		const { replay, host, invalidate, onIdleWithoutFinalization } = createReplay();
+		host.expectedHeadId = PINNED_HEAD_ID;
+
+		replay.processMessage(FINALIZED_FRAME);
+		replay.resetPass();
+		replay.processMessage(HEADLESS_IDLE_GREETINGS);
+
+		expect(invalidate).toHaveBeenCalledTimes(1);
+		expect(onIdleWithoutFinalization).toHaveBeenCalledTimes(1);
+		expect(replay.isComplete).toBe(false);
 	});
 });

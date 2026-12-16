@@ -78,12 +78,14 @@ beforeEach(() => {
 
 /**
  * The reservation exists so an accepted-but-unreported lock can never be retried
- * from different inputs. Releasing it is safe only once the head has refused the
- * body and the body can no longer be included by anyone.
+ * from different inputs. A verified input nudge or an operator decision can
+ * release it. A head rejection alone cannot prove that the body was not accepted.
  */
 describe('releaseRejectedL2Reservation', () => {
 	it('rolls the transaction back, frees the wallet and returns the request', async () => {
-		await expect(releaseRejectedL2Reservation(reservation, prisma as never, 'head-rejection')).resolves.toBe(true);
+		await expect(releaseRejectedL2Reservation(reservation, prisma as never, 'spent-by-release-nudge')).resolves.toBe(
+			true,
+		);
 
 		expect(mockTransactionUpdate).toHaveBeenCalledWith(
 			expect.objectContaining({ data: expect.objectContaining({ status: TransactionStatus.RolledBack }) }),
@@ -101,15 +103,18 @@ describe('releaseRejectedL2Reservation', () => {
 	it('does nothing once the transaction has a hash', async () => {
 		mockFindUnique.mockResolvedValue(pendingRejected({ txHash: 'a'.repeat(64) }));
 
-		await expect(releaseRejectedL2Reservation(reservation, prisma as never, 'head-rejection')).resolves.toBe(false);
+		await expect(releaseRejectedL2Reservation(reservation, prisma as never, 'spent-by-release-nudge')).resolves.toBe(
+			false,
+		);
 		expect(mockTransactionUpdate).not.toHaveBeenCalled();
 		expect(mockHotWalletUpdateMany).not.toHaveBeenCalled();
 	});
 
-	it('does nothing when the head never refused the body', async () => {
-		mockFindUnique.mockResolvedValue(pendingRejected({ l2RejectedByHeadAt: null }));
-
-		await expect(releaseRejectedL2Reservation(reservation, prisma as never, 'head-rejection')).resolves.toBe(false);
+	it('does not release on a head rejection alone', async () => {
+		await expect(releaseRejectedL2Reservation(reservation, prisma as never, 'head-rejection' as never)).resolves.toBe(
+			false,
+		);
+		expect(mockFindUnique).not.toHaveBeenCalled();
 		expect(mockTransactionUpdate).not.toHaveBeenCalled();
 	});
 
@@ -170,7 +175,9 @@ describe('releaseRejectedL2Reservation', () => {
 	it('does nothing when the reservation is no longer pending', async () => {
 		mockFindUnique.mockResolvedValue(pendingRejected({ status: TransactionStatus.Confirmed }));
 
-		await expect(releaseRejectedL2Reservation(reservation, prisma as never, 'head-rejection')).resolves.toBe(false);
+		await expect(releaseRejectedL2Reservation(reservation, prisma as never, 'spent-by-release-nudge')).resolves.toBe(
+			false,
+		);
 		expect(mockTransactionUpdate).not.toHaveBeenCalled();
 	});
 
@@ -178,7 +185,7 @@ describe('releaseRejectedL2Reservation', () => {
 		await releaseRejectedL2Reservation(
 			{ ...reservation, l2ReservationPreviousSmartContractWalletId: 'wallet-before' },
 			prisma as never,
-			'head-rejection',
+			'spent-by-release-nudge',
 		);
 
 		expect(mockPurchaseUpdate).toHaveBeenCalledWith(
@@ -259,6 +266,42 @@ describe('releaseRejectedL2Reservation for a non-locking action', () => {
 				TransactionHistory: { disconnect: { id: 'previous-tx' }, connect: { id: 'tx-1' } },
 			},
 		});
+	});
+
+	// An automatic unspent-inputs release gets its own stamp: it is neither an
+	// admin decision nor the nudge proof the re-apply refuses to undo.
+	it('stamps an unspent-inputs release of an action with its own stamp', async () => {
+		mockFindUnique.mockResolvedValue(
+			pendingRejected({
+				l2RejectedByHeadAt: null,
+				PurchaseRequestCurrent: [
+					{
+						id: 'purchase-2',
+						nextActionId: 'action-3',
+						NextAction: { requestedAction: PurchasingAction.WithdrawRefundInitiated },
+					},
+				],
+			}),
+		);
+
+		await expect(releaseRejectedL2Reservation(actionReservation, prisma as never, 'unspent-inputs')).resolves.toBe(
+			true,
+		);
+		const data = mockTransactionUpdate.mock.calls[0]?.[0]?.data as Record<string, unknown>;
+		expect(data.status).toBe(TransactionStatus.RolledBack);
+		expect(data.l2ReleasedByUnspentInputsAt).toEqual(expect.any(Date));
+		expect(data).not.toHaveProperty('l2ReleasedByOperatorAt');
+		expect(data).not.toHaveProperty('l2ReleasedByInputProofAt');
+		expect(mockHotWalletUpdateMany).toHaveBeenCalledTimes(1);
+		expect(mockPurchaseUpdate).toHaveBeenCalledTimes(1);
+	});
+
+	// An initial lock released on the weaker proof could be locked a second time.
+	it('never frees an initial lock on an unspent-inputs release', async () => {
+		await expect(releaseRejectedL2Reservation(reservation, prisma as never, 'unspent-inputs')).resolves.toBe(false);
+		expect(mockTransactionUpdate).not.toHaveBeenCalled();
+		expect(mockHotWalletUpdateMany).not.toHaveBeenCalled();
+		expect(mockPurchaseUpdate).not.toHaveBeenCalled();
 	});
 
 	// An action this helper does not know how to undo is left for an operator.

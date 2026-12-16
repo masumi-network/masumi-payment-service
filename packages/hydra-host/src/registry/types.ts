@@ -97,6 +97,8 @@ export type NodeRecord = {
 
 	/** Empty until the cross-org handshake completes; a node cannot start without peers. */
 	peers: PeerRecord[];
+	/** Directory under peers/ selected with this peer set; absent in older records. */
+	peerKeysGeneration?: string;
 
 	contestationPeriodSeconds: number;
 	depositPeriodSeconds: number;
@@ -126,6 +128,11 @@ export type NodeRecord = {
 	escrowAckedAt: string | null;
 	/** Guards provision retries against double-allocating a node. */
 	idempotencyKey: string;
+	/**
+	 * Persisted before the privileged Init reaches hydra-node. An Idle node or
+	 * failed HTTP response cannot prove that its first InitTx will not confirm.
+	 */
+	initDispatchAttemptedAt?: string;
 
 	createdAt: string;
 	updatedAt: string;

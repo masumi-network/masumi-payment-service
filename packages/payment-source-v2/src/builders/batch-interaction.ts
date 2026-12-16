@@ -285,7 +285,7 @@ export async function generateMasumiSmartContractBatchInteractionTransactionAuto
 	// Re-use the mesh-format protocol params just populated by
 	// `syncMeshCostModelsFromChainV2` above; the inner builder also reads the
 	// same cache. Previously this branch unconditionally hit
-	// `fetchProtocolParameters()` AGAIN — a second Blockfrost roundtrip when
+	// `fetchProtocolParameters()` AGAIN — a second provider roundtrip when
 	// the cache was already warm from the line just above. Cache miss falls
 	// back to the same live fetch, but the steady-state common case is a
 	// cheap memory read.

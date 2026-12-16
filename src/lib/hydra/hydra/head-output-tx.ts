@@ -120,6 +120,41 @@ export function extractHeadOutputTxId(headState: unknown, headIdentifier: string
 	return producers.size === 1 ? [...producers][0] : undefined;
 }
 
+/** The deadline of a close, as read from the node's head state. */
+export type ClosedHeadFacts = { contestationDeadline: string };
+
+/**
+ * The contestation deadline of a closed head, or undefined.
+ *
+ * A close this service was not there to see reaches it as Greetings, which carry
+ * no deadline. hydra-node 2.4.1 keeps it in `ClosedState` and, once the first
+ * partial fanout step lands, in `PartialFanoutState`, so unlike the close
+ * transaction it stays readable until the head is final. A contest replaces it.
+ *
+ * The head state gives no snapshot number for the close. Its `confirmedSnapshot`
+ * is the node's own latest one, which a contest does not replace. On a devnet,
+ * a node restored to snapshot 1 still reported 1 after a peer contested with 2.
+ * The closed snapshot comes from the replayed close and contest frames instead.
+ *
+ * Undefined for every "cannot tell" case: a missing fact has to stay missing so
+ * a later read can still fill it.
+ */
+export function extractClosedHeadFacts(headState: unknown, headIdentifier: string): ClosedHeadFacts | undefined {
+	if (!isPlainObject(headState)) return undefined;
+	if (!/^[0-9a-fA-F]{56}$/.test(headIdentifier)) return undefined;
+
+	// Nested under `contents` in the real reply; a flat state is accepted too.
+	const state = getOwnPlainObject(headState, 'contents') ?? headState;
+	// Refuse a state that names another head. A state that names none is accepted:
+	// the session is already pinned to this head.
+	const stateHeadId = getOwnValue(state, 'headId');
+	if (typeof stateHeadId === 'string' && stateHeadId.toLowerCase() !== headIdentifier.toLowerCase()) return undefined;
+
+	const contestationDeadline = getOwnValue(state, 'contestationDeadline');
+	if (typeof contestationDeadline !== 'string' || contestationDeadline.length === 0) return undefined;
+	return { contestationDeadline };
+}
+
 /**
  * Output references (`txid#ix`, lower-cased) the head's confirmed snapshot is
  * still waiting to decommit onto L1.
@@ -234,25 +269,37 @@ export function extractDecommitInFlight(headState: unknown): boolean | undefined
  * carries a different deposit (`ReqSnCommitNotSettled`). The version moves on
  * when the node observes the increment on chain.
  *
- * False for any state that cannot show it, so a caller only refuses on
- * positive evidence.
+ * Null for a state that cannot show whether the commit has settled.
  */
-export function extractCommitNotSettled(headState: unknown): boolean {
-	if (!isPlainObject(headState)) return false;
-	const state = getOwnPlainObject(headState, 'contents') ?? headState;
+export function extractCommitNotSettled(headState: unknown): boolean | null {
+	if (!isPlainObject(headState)) return null;
+	if (getOwnValue(headState, 'tag') !== 'Open') return null;
+	const contents = getOwnValue(headState, 'contents');
+	if (contents !== undefined && !isPlainObject(contents)) return null;
+	const state = isPlainObject(contents) ? contents : headState;
 	const coordinatedHeadState = getOwnPlainObject(state, 'coordinatedHeadState');
-	if (coordinatedHeadState === undefined) return false;
-	const confirmedSnapshot = getOwnPlainObject(coordinatedHeadState, 'confirmedSnapshot');
-	if (confirmedSnapshot === undefined) return false;
-	const snapshot = getOwnPlainObject(confirmedSnapshot, 'snapshot');
-	if (snapshot === undefined) return false;
-	const utxoToCommit = getOwnPlainObject(snapshot, 'utxoToCommit');
-	if (utxoToCommit === undefined) return false;
+	if (coordinatedHeadState === undefined) return null;
 	const version = getOwnValue(coordinatedHeadState, 'version');
+	if (typeof version !== 'number' || !Number.isSafeInteger(version) || version < 0) return null;
+	const confirmedSnapshot = getOwnPlainObject(coordinatedHeadState, 'confirmedSnapshot');
+	if (confirmedSnapshot === undefined) return null;
+	const confirmedTag = getOwnValue(confirmedSnapshot, 'tag');
+	if (confirmedTag === 'InitialSnapshot') return version === 0 ? false : null;
+	if (confirmedTag !== 'ConfirmedSnapshot') return null;
+	const snapshot = getOwnPlainObject(confirmedSnapshot, 'snapshot');
+	if (snapshot === undefined) return null;
 	const snapshotVersion = getOwnValue(snapshot, 'version');
-	if (typeof version !== 'number' || typeof snapshotVersion !== 'number') {
-		logger.warn('[HydraNode] Head state holds a commit but no numeric version pair; treating the commit as settled');
-		return false;
+	if (
+		typeof snapshotVersion !== 'number' ||
+		!Number.isSafeInteger(snapshotVersion) ||
+		snapshotVersion < 0 ||
+		version < snapshotVersion
+	) {
+		return null;
 	}
+	const commitValue = getOwnValue(snapshot, 'utxoToCommit');
+	if (commitValue === null) return false;
+	const utxoToCommit = getOwnPlainObject(snapshot, 'utxoToCommit');
+	if (utxoToCommit === undefined) return null;
 	return version === snapshotVersion;
 }

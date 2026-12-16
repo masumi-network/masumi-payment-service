@@ -132,6 +132,9 @@ const fundDistributionFailedPayloadSchema = createWebhookPayloadSchema(
 // X402_PAYMENT_FAILED.
 const x402PaymentEventData = z.object({
 	attemptId: z.string().describe('x402 payment attempt id'),
+	direction: z
+		.enum(['InboundSettle', 'OutboundPayment'])
+		.describe('InboundSettle: this node was paid. OutboundPayment: this node paid a seller'),
 	paymentPayloadHash: z.string().nullable().describe('Canonical hash of the settled payment payload'),
 	supportedPaymentSourceId: z.string().nullable().describe('Registered EVM payment source id'),
 	registryRequestId: z.string().nullable().describe('Registry request the payment was for'),
@@ -150,13 +153,13 @@ const x402PaymentEventData = z.object({
 const x402PaymentSettledPayloadSchema = createWebhookPayloadSchema(
 	z.literal('X402_PAYMENT_SETTLED'),
 	x402PaymentEventData,
-	'Emitted when an inbound x402 payment is settled on-chain',
+	'Emitted when an x402 payment is settled on-chain: an inbound settle, or an outbound payment whose authorization the seller used',
 );
 
 const x402PaymentFailedPayloadSchema = createWebhookPayloadSchema(
 	z.literal('X402_PAYMENT_FAILED'),
 	x402PaymentEventData,
-	'Emitted when an inbound x402 settlement fails',
+	'Emitted when an x402 settlement fails: an inbound settle, or an outbound payment whose authorization expired unused',
 );
 
 const x402WalletLowBalancePayloadSchema = createWebhookPayloadSchema(
@@ -233,6 +236,20 @@ const hydraHeadContestMissingPayloadSchema = createWebhookPayloadSchema(
 	'Emitted once per gap when a closed Hydra head holds an older snapshot on chain than one every party signed, and no contest closed the gap within the grace period. A fanout from that state pays out the older snapshot.',
 );
 
+const hydraHeadContestWatchAlertPayloadSchema = createWebhookPayloadSchema(
+	z.literal('HYDRA_HEAD_CONTEST_WATCH_ALERT'),
+	z.object({
+		hydraHeadId: z.string(),
+		headStatus: z.string(),
+		reason: z.enum(['HEAD_CLOSED', 'NODE_UNOBSERVABLE', 'L1_OBSERVER_UNAVAILABLE']),
+		chainState: z.enum(['open', 'closed', 'gone']).nullable(),
+		chainTxHash: z.string().nullable(),
+		unavailableSince: z.string().datetime().nullable(),
+		checkedAt: z.string().datetime(),
+	}),
+	'Independent L1 Close or contest-watch availability alert. Restore a disconnected node before the contestation deadline.',
+);
+
 // Union schema for all webhook payloads
 const _webhookPayloadSchema = z.discriminatedUnion('event_type', [
 	purchaseOnChainStatusChangedPayloadSchema,
@@ -250,6 +267,7 @@ const _webhookPayloadSchema = z.discriminatedUnion('event_type', [
 	hydraHeadSnapshotRoundStuckPayloadSchema,
 	hydraHeadPostTxFailedPayloadSchema,
 	hydraHeadContestMissingPayloadSchema,
+	hydraHeadContestWatchAlertPayloadSchema,
 ]);
 
 type WebhookPayload = z.infer<typeof _webhookPayloadSchema>;

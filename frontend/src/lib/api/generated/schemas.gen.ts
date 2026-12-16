@@ -727,6 +727,12 @@ export const PaymentSchema = {
                     type: 'string',
                     nullable: true,
                     description: 'SHA256 hash of the result to be submitted (hex string). Null if not applicable'
+                },
+                manualActionAcknowledgedAt: {
+                    type: 'string',
+                    nullable: true,
+                    format: 'date-time',
+                    description: 'When an operator acknowledged this action and hid it from Needs Action. Null if not acknowledged. Omitted by endpoints that do not load it'
                 }
             },
             required: [
@@ -1446,6 +1452,12 @@ export const PurchaseSchema = {
                     type: 'string',
                     nullable: true,
                     description: 'Additional details about the error, if any'
+                },
+                manualActionAcknowledgedAt: {
+                    type: 'string',
+                    nullable: true,
+                    format: 'date-time',
+                    description: 'When an operator acknowledged this action and hid it from Needs Action. Null if not acknowledged. Omitted by endpoints that do not load it'
                 }
             },
             required: [
@@ -4851,14 +4863,14 @@ export const PaymentSourceExtendedSchema = {
             properties: {
                 rpcProviderApiKey: {
                     type: 'string',
-                    description: 'The RPC provider API key (e.g., Blockfrost project ID). Operator secret: only returned to keys with admin access, omitted for Read/ReadAndPay keys.'
+                    description: 'The RPC project ID or network marker. Operator secret: only returned to keys with admin access, omitted for Read/ReadAndPay keys.'
                 },
                 rpcProvider: {
                     type: 'string',
                     enum: [
                         'Blockfrost'
                     ],
-                    description: 'The RPC provider type (e.g., Blockfrost)'
+                    description: 'Legacy RPC type. The server selects the provider per network.'
                 }
             },
             required: [
@@ -7582,7 +7594,7 @@ export const TxSyncQuarantineEntrySchema = {
             type: 'string',
             nullable: true,
             format: 'date-time',
-            description: 'Set once successfully applied or canonically confirmed rolled back. Rows are retained for audit'
+            description: 'Set once successfully applied or canonically confirmed rolled back. Resolved rows are deleted after TX_SYNC_QUARANTINE_RETENTION_DAYS (0 keeps them)'
         },
         needsOperator: {
             type: 'boolean',

@@ -25,6 +25,7 @@ import {
 import { getX402DatabaseNow, withFacilitatorSettleLock, withPaymentPayloadSettleClaim } from './settle-lock';
 import {
 	assertPayloadRequirementsMatchRegisteredSource,
+	signedAssetTransferMethodOf,
 	assertPaymentPayloadMatchesRegisteredResource,
 	getX402SupportedPaymentSourceOrThrow,
 	sourceToRequirements,
@@ -159,7 +160,8 @@ export async function verifyX402Payment({
 		throw createHttpError(404, 'x402 supported payment source not found');
 	}
 	assertPaymentPayloadMatchesRegisteredResource(source, paymentPayload);
-	const requirements = sourceToRequirements(source, paymentRequirements);
+	// The buyer picks EIP-3009 or Permit2 in the requirements it signed; everything else stays pinned.
+	const requirements = sourceToRequirements(source, paymentRequirements, signedAssetTransferMethodOf(paymentPayload));
 	if (!isAllowedCaip2Network(caip2NetworkLimit, requirements.network)) {
 		throw createHttpError(401, 'Unauthorized network');
 	}
@@ -251,7 +253,8 @@ export async function settleX402Payment({
 		throw createHttpError(404, 'x402 supported payment source not found');
 	}
 	assertPaymentPayloadMatchesRegisteredResource(source, paymentPayload);
-	const requirements = sourceToRequirements(source, paymentRequirements);
+	// The buyer picks EIP-3009 or Permit2 in the requirements it signed; everything else stays pinned.
+	const requirements = sourceToRequirements(source, paymentRequirements, signedAssetTransferMethodOf(paymentPayload));
 	if (!isAllowedCaip2Network(caip2NetworkLimit, requirements.network)) {
 		throw createHttpError(401, 'Unauthorized network');
 	}
@@ -663,6 +666,7 @@ export async function settleX402Payment({
 		// of the HTTP response schema; the route strips it before responding.
 		webhook: {
 			attemptId: attemptIdForSettle,
+			direction: X402PaymentDirection.InboundSettle,
 			paymentPayloadHash,
 			supportedPaymentSourceId,
 			registryRequestId: source.registryRequestId,

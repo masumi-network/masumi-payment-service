@@ -1,23 +1,29 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it, jest } from '@jest/globals';
 import type { Mock } from 'jest-mock';
-import { HydraHeadStatus, HydraInviteRole } from '@/generated/prisma/client';
+import { HydraHeadStatus, HydraInviteRole, Network } from '@/generated/prisma/client';
 import {
+	HydraCommandRefusedUnsyncedError,
 	HydraCommandRejectedError,
 	HydraPostTxRejectedError,
 	HydraProtocolError,
 	HydraTransportError,
 } from '@/lib/hydra';
+import { encrypt } from '@/utils/security/encryption';
+import { HydraHostRequestError } from '@/services/hydra-host/client';
 
 type AnyMock = Mock<(...args: any[]) => any>;
 
 const mockFindHead = jest.fn() as AnyMock;
+const mockUpdateHead = jest.fn() as AnyMock;
 const mockConnect = jest.fn() as AnyMock;
 const mockInit = jest.fn() as AnyMock;
 const mockNodeGet = jest.fn() as AnyMock;
+const mockLatestChainParameters = jest.fn() as AnyMock;
 const mockFlush = jest.fn() as AnyMock;
 const mockWarn = jest.fn() as AnyMock;
 const mockReadNodeState = jest.fn() as AnyMock;
 const mockRecordHeadError = jest.fn() as AnyMock;
+let admittedInitToken: string | null = null;
 
 jest.unstable_mockModule('@/services/hydra-host/pause', () => ({
 	assertHydraHeadHostNotPaused: jest.fn(async () => undefined),
@@ -32,7 +38,7 @@ jest.unstable_mockModule('@masumi/payment-core/auth', () => ({
 
 jest.unstable_mockModule('@masumi/payment-core/db', () => ({
 	prisma: {
-		hydraHead: { findUnique: mockFindHead, update: jest.fn(), updateMany: jest.fn() },
+		hydraHead: { findUnique: mockFindHead, update: jest.fn(), updateMany: mockUpdateHead },
 		hydraHeadError: { create: jest.fn() },
 	},
 }));
@@ -47,6 +53,10 @@ jest.unstable_mockModule('@masumi/payment-core/logger', () => ({
 
 jest.unstable_mockModule('@/services/hydra-host/node-state', () => ({
 	readParticipantNodeState: mockReadNodeState,
+}));
+
+jest.unstable_mockModule('@/utils/blockfrost', () => ({
+	getBlockfrostInstance: () => ({ epochsLatestParameters: mockLatestChainParameters }),
 }));
 
 jest.unstable_mockModule('@/services/hydra-head-error/record', () => ({
@@ -75,7 +85,19 @@ const idleHead = {
 	id: 'head-1',
 	status: HydraHeadStatus.Idle,
 	isEnabled: true,
-	LocalParticipant: { id: 'participant-1' },
+	LocalParticipant: {
+		id: 'participant-1',
+		hostNodeId: 'node-1',
+		HydraHost: {
+			baseUrl: 'https://hydra.example.com',
+			encryptedAdminToken: encrypt('admin-token'),
+			allowInsecureHttp: false,
+		},
+	},
+	HydraRelation: {
+		network: Network.Preprod,
+		LocalHotWallet: { PaymentSource: { PaymentSourceConfig: { rpcProviderApiKey: 'preprod-test-key' } } },
+	},
 	Invite: { role: HydraInviteRole.Redeemer },
 };
 
@@ -84,6 +106,21 @@ let observedStatus: (typeof HydraHeadStatus)[keyof typeof HydraHeadStatus] = Hyd
 
 beforeEach(() => {
 	jest.clearAllMocks();
+	admittedInitToken = null;
+	mockUpdateHead.mockImplementation(
+		async (args: { where?: { initDispatchToken?: string | null }; data?: { initDispatchToken?: string | null } }) => {
+			if (typeof args.data?.initDispatchToken === 'string') {
+				if (args.where?.initDispatchToken !== null || admittedInitToken !== null) return { count: 0 };
+				admittedInitToken = args.data.initDispatchToken;
+				return { count: 1 };
+			}
+			if (args.data?.initDispatchToken === null) {
+				if (args.where?.initDispatchToken !== admittedInitToken) return { count: 0 };
+				admittedInitToken = null;
+			}
+			return { count: 1 };
+		},
+	);
 	observedStatus = HydraHeadStatus.Idle;
 	// The handler reads the head twice: the full row up front, then just its
 	// status inside the timeout catch. Tell them apart by the projection.
@@ -96,7 +133,12 @@ beforeEach(() => {
 	});
 	mockConnect.mockResolvedValue(undefined);
 	mockInit.mockResolvedValue(undefined);
-	mockNodeGet.mockResolvedValue({ maxTxSize: 15_000 });
+	mockNodeGet.mockResolvedValue({ maxTxSize: 15_000, maxValueSize: 5000, utxoCostPerByte: 4310 });
+	mockLatestChainParameters.mockResolvedValue({
+		max_tx_size: 16_384,
+		max_val_size: '5000',
+		coins_per_utxo_size: '4310',
+	});
 	mockFlush.mockResolvedValue(undefined);
 	// Caught up by default, so a timeout with nothing else set is a real failure.
 	mockReadNodeState.mockResolvedValue({
@@ -147,6 +189,123 @@ describe('initHeadPost, on a node with unsafe L2 params', () => {
 			message: expect.stringContaining('L2 maxTxSize of 16384, above 15000'),
 		});
 		expect(mockNodeGet).toHaveBeenCalledWith('/protocol-parameters');
+		expect(mockInit).not.toHaveBeenCalled();
+	});
+
+	it('refuses an L2 value limit above the current L1 limit', async () => {
+		mockNodeGet.mockResolvedValue({ maxTxSize: 15_000, maxValueSize: 9000, utxoCostPerByte: 4310 });
+
+		const result = await initHeadPost.handler({ input: { headId: 'head-1' } }).catch((error: unknown) => error);
+		expect(mockInit).not.toHaveBeenCalled();
+		expect(result).toMatchObject({
+			statusCode: 409,
+			message: expect.stringContaining('maxValueSize'),
+		});
+	});
+
+	it('refuses an L2 minimum-ADA cost below the current L1 cost', async () => {
+		mockNodeGet.mockResolvedValue({ maxTxSize: 15_000, maxValueSize: 5000, utxoCostPerByte: 1000 });
+
+		const result = await initHeadPost.handler({ input: { headId: 'head-1' } }).catch((error: unknown) => error);
+		expect(mockInit).not.toHaveBeenCalled();
+		expect(result).toMatchObject({
+			statusCode: 409,
+			message: expect.stringContaining('utxoCostPerByte'),
+		});
+	});
+
+	it('refuses when the current L1 transaction limit leaves no fanout room', async () => {
+		mockLatestChainParameters.mockResolvedValue({ max_tx_size: 16_383, max_val_size: 5000, coins_per_utxo_size: 4310 });
+
+		const result = await initHeadPost.handler({ input: { headId: 'head-1' } }).catch((error: unknown) => error);
+		expect(mockInit).not.toHaveBeenCalled();
+		expect(result).toMatchObject({
+			statusCode: 409,
+			message: expect.stringContaining('fanout'),
+		});
+	});
+
+	it('accepts the documented fanout margin at the current L1 limit', async () => {
+		await initHeadPost.handler({ input: { headId: 'head-1' } }).catch(() => undefined);
+		expect(mockLatestChainParameters).toHaveBeenCalledTimes(1);
+		expect(mockInit).toHaveBeenCalledTimes(1);
+		expect(mockInit).toHaveBeenCalledWith(undefined, expect.any(Function));
+	});
+
+	it('refuses Init before dispatch if the registered Host no longer has an admin credential', async () => {
+		mockFindHead.mockResolvedValue({
+			...idleHead,
+			LocalParticipant: {
+				...idleHead.LocalParticipant,
+				HydraHost: { ...idleHead.LocalParticipant.HydraHost, encryptedAdminToken: null },
+			},
+		});
+		await expect(initHeadPost.handler({ input: { headId: 'head-1' } })).rejects.toMatchObject({ statusCode: 409 });
+		expect(mockInit).not.toHaveBeenCalled();
+		expect(mockRecordHeadError).not.toHaveBeenCalled();
+	});
+
+	it('reports a Host pre-dispatch refusal without treating Init as posted', async () => {
+		mockInit.mockRejectedValueOnce(new HydraHostRequestError('node cannot accept commands', 409));
+		await expect(initHeadPost.handler({ input: { headId: 'head-1' } })).rejects.toMatchObject({
+			statusCode: 503,
+			message: expect.stringContaining('Init was not sent'),
+		});
+		expect(mockReadNodeState).not.toHaveBeenCalled();
+		expect(mockRecordHeadError).not.toHaveBeenCalled();
+	});
+
+	it('fails closed when current L1 parameters cannot be read', async () => {
+		mockLatestChainParameters.mockRejectedValue(new Error('chain lookup failed'));
+
+		const result = await initHeadPost.handler({ input: { headId: 'head-1' } }).catch((error: unknown) => error);
+		expect(mockInit).not.toHaveBeenCalled();
+		expect(result).toMatchObject({
+			statusCode: 503,
+		});
+	});
+
+	it('refuses Init without an independent L1 observer key', async () => {
+		mockFindHead.mockResolvedValue({
+			...idleHead,
+			HydraRelation: {
+				...idleHead.HydraRelation,
+				LocalHotWallet: { PaymentSource: { PaymentSourceConfig: { rpcProviderApiKey: '' } } },
+			},
+		});
+
+		await expect(initHeadPost.handler({ input: { headId: 'head-1' } })).rejects.toMatchObject({ statusCode: 409 });
+		expect(mockLatestChainParameters).not.toHaveBeenCalled();
+		expect(mockInit).not.toHaveBeenCalled();
+	});
+
+	it('fails closed when a comparison value is malformed', async () => {
+		mockLatestChainParameters.mockResolvedValue({
+			max_tx_size: 16_384,
+			max_val_size: 'unknown',
+			coins_per_utxo_size: 4310,
+		});
+
+		await expect(initHeadPost.handler({ input: { headId: 'head-1' } })).rejects.toMatchObject({
+			statusCode: 503,
+		});
+		expect(mockInit).not.toHaveBeenCalled();
+	});
+
+	it('fails closed on a non-finite L2 maxTxSize', async () => {
+		mockNodeGet.mockResolvedValue({ maxTxSize: Number.NaN, maxValueSize: 5000, utxoCostPerByte: 4310 });
+
+		await expect(initHeadPost.handler({ input: { headId: 'head-1' } })).rejects.toMatchObject({
+			statusCode: 409,
+		});
+		expect(mockLatestChainParameters).not.toHaveBeenCalled();
+		expect(mockInit).not.toHaveBeenCalled();
+	});
+
+	it('refuses a string L2 maxTxSize even when it looks numeric', async () => {
+		mockNodeGet.mockResolvedValue({ maxTxSize: '15000', maxValueSize: 5000, utxoCostPerByte: 4310 });
+
+		await expect(initHeadPost.handler({ input: { headId: 'head-1' } })).rejects.toMatchObject({ statusCode: 409 });
 		expect(mockInit).not.toHaveBeenCalled();
 	});
 
@@ -283,6 +442,17 @@ describe('initHeadPost, when Init does not confirm in time', () => {
 			statusCode: 504,
 		});
 
+		expect(mockRecordHeadError).toHaveBeenCalledTimes(1);
+	});
+
+	it('answers a transport failure with the generic message, never the host it names', async () => {
+		mockInit.mockRejectedValue(new HydraTransportError('WebSocket error: connect ECONNREFUSED 10.0.0.5:4001'));
+
+		await expect(initHeadPost.handler({ input: { headId: 'head-1' } })).rejects.toMatchObject({
+			statusCode: 504,
+			expose: true,
+			message: 'Init did not confirm on-chain in time',
+		});
 		expect(mockRecordHeadError).toHaveBeenCalledTimes(1);
 	});
 
@@ -570,5 +740,81 @@ describe('initHeadPost, with two requests at once', () => {
 			for (const resolve of finish) resolve();
 			await Promise.all([first.catch(() => undefined), second.catch(() => undefined)]);
 		}
+	});
+});
+
+describe('initHeadPost, after a process restart', () => {
+	it('refuses a second dispatch when the prior attempt is persisted but process guards are empty', async () => {
+		const { initsInFlight, initsAwaitingNode, reserveInitDispatch } = await import('./init-guard');
+		const firstToken = await reserveInitDispatch('head-1');
+		expect(admittedInitToken).toBe(firstToken);
+		// A new process has no in-memory guard. The persisted row still blocks Init.
+		initsInFlight.clear();
+		initsAwaitingNode.clear();
+		mockUpdateHead.mockClear();
+		mockInit.mockImplementation(async (_timeout: unknown, dispatch: () => Promise<void>) => await dispatch());
+		await expect(initHeadPost.handler({ input: { headId: 'head-1' } })).rejects.toMatchObject({
+			statusCode: 409,
+			message: expect.stringContaining('already dispatched'),
+		});
+		expect(admittedInitToken).toBe(firstToken);
+		expect(mockUpdateHead).toHaveBeenCalledWith(
+			expect.objectContaining({ where: expect.objectContaining({ initDispatchToken: null }) }),
+		);
+		expect(mockRecordHeadError).not.toHaveBeenCalled();
+	});
+});
+
+describe('initHeadPost, when the node refuses Init because it is behind', () => {
+	it('says Init was not posted instead of telling the operator to wait for it', async () => {
+		mockInit.mockRejectedValue(
+			new HydraCommandRefusedUnsyncedError(
+				'Command Init was refused: the node is not synced with the chain (drift 90s)',
+			),
+		);
+		// The diagnosis would read this as "posted, still catching up".
+		mockReadNodeState.mockResolvedValue({
+			state: 'Running',
+			isReady: false,
+			reason: 'catching up',
+			chainSynced: false,
+			driftSeconds: 90,
+		});
+
+		await expect(initHeadPost.handler({ input: { headId: 'head-1' } })).rejects.toMatchObject({
+			statusCode: 503,
+			message: expect.stringMatching(/Init was not posted/),
+		});
+		expect(mockRecordHeadError).not.toHaveBeenCalled();
+	});
+
+	it('keeps the hold of an earlier Init that may still be parked', async () => {
+		const behind = { state: 'Running', isReady: false, reason: 'catching up', chainSynced: false, driftSeconds: 90 };
+		// An Init that timed out while the node was behind is held as possibly parked.
+		mockInit.mockRejectedValueOnce(new Error('Head did not reach Initializing within 300s'));
+		mockReadNodeState.mockResolvedValue(behind);
+		await expect(initHeadPost.handler({ input: { headId: 'head-1' } })).rejects.toMatchObject({ statusCode: 504 });
+
+		// The Host cannot read the drift, so the hold check lets a retry through,
+		// and the node refuses that retry.
+		mockReadNodeState.mockResolvedValue({ ...behind, driftSeconds: null });
+		mockInit.mockRejectedValueOnce(
+			new HydraCommandRefusedUnsyncedError('Command Init was refused: the node is not synced with the chain'),
+		);
+		await expect(initHeadPost.handler({ input: { headId: 'head-1' } })).rejects.toMatchObject({ statusCode: 503 });
+
+		// A stale observation still reports the last unsynced reading. The
+		// earlier Init remains held while the node cannot be checked again.
+		mockReadNodeState.mockResolvedValue({ ...behind, observationFresh: false });
+		await expect(initHeadPost.handler({ input: { headId: 'head-1' } })).rejects.toMatchObject({
+			statusCode: 409,
+			message: expect.stringMatching(/earlier Init is still waiting/),
+		});
+		expect(mockInit).toHaveBeenCalledTimes(2);
+
+		// Caught up: the hold clears, so no later test starts behind it.
+		mockReadNodeState.mockResolvedValue({ ...behind, chainSynced: true, driftSeconds: 0 });
+		await initHeadPost.handler({ input: { headId: 'head-1' } }).catch(() => undefined);
+		expect(mockInit).toHaveBeenCalledTimes(3);
 	});
 });

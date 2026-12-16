@@ -24,11 +24,75 @@ describe('loadHostConfig', () => {
 		expect(config.network).toBe('preprod');
 		expect(config.ports.capacity).toBe(32);
 		expect(config.listenPort).toBe(8443);
+		expect(config.controlSocketPath).toBeUndefined();
+		expect(loadHostConfig(env({ HYDRA_HOST_CONTROL_SOCKET: '/data/control.sock' })).controlSocketPath).toBe(
+			'/data/control.sock',
+		);
+		expect(loadHostConfig(env({ HYDRA_HOST_CONTROL_SOCKET: ' ' })).controlSocketPath).toBeUndefined();
+		expect(() => loadHostConfig(env({ HYDRA_HOST_CONTROL_SOCKET: 'control.sock' }))).toThrow(
+			/HYDRA_HOST_CONTROL_SOCKET must be an absolute path/,
+		);
 		expect(config.hydraScriptsTxIds).toEqual([]);
 		expect(config.allowPrivatePeers).toBe(false);
+		expect(config.requirePeerEgressFirewall).toBe(false);
 		expect(loadHostConfig(env({ HYDRA_HOST_ALLOW_PRIVATE_PEERS: 'true' })).allowPrivatePeers).toBe(true);
 		expect(config.allowAutoSideLoad).toBe(false);
 		expect(loadHostConfig(env({ HYDRA_HOST_AUTO_SIDELOAD: 'true' })).allowAutoSideLoad).toBe(true);
+	});
+
+	it('refuses private peers when the host-network egress gate is required', () => {
+		expect(loadHostConfig(env({ HYDRA_HOST_REQUIRE_PEER_EGRESS_FIREWALL: 'true' })).requirePeerEgressFirewall).toBe(
+			true,
+		);
+		expect(loadHostConfig(env({ NODE_ENV: 'production' })).requirePeerEgressFirewall).toBe(true);
+		expect(
+			loadHostConfig(env({ NODE_ENV: 'production', HYDRA_HOST_REQUIRE_PEER_EGRESS_FIREWALL: 'false' }))
+				.requirePeerEgressFirewall,
+		).toBe(false);
+		expect(() =>
+			loadHostConfig(env({ NODE_ENV: 'production', HYDRA_HOST_REQUIRE_PEER_EGRESS_FIREWALL: 'tru' })),
+		).toThrow(/HYDRA_HOST_REQUIRE_PEER_EGRESS_FIREWALL must be true or false/);
+		expect(() =>
+			loadHostConfig(
+				env({
+					HYDRA_HOST_REQUIRE_PEER_EGRESS_FIREWALL: 'true',
+					HYDRA_HOST_ALLOW_PRIVATE_PEERS: 'true',
+				}),
+			),
+		).toThrow(/incompatible/);
+	});
+
+	// On by default so a service that has not moved to node tokens keeps working;
+	// turned off once every service has.
+	it('accepts the Host-wide user token on node routes unless told otherwise', () => {
+		expect(loadHostConfig(env()).acceptHostWideUserToken).toBe(true);
+		expect(loadHostConfig(env({ HYDRA_HOST_ACCEPT_HOST_WIDE_USER_TOKEN: 'false' })).acceptHostWideUserToken).toBe(
+			false,
+		);
+		expect(loadHostConfig(env({ HYDRA_HOST_ACCEPT_HOST_WIDE_USER_TOKEN: 'true' })).acceptHostWideUserToken).toBe(true);
+	});
+
+	it('rejects a misspelled Host-wide token setting instead of leaving the token enabled', () => {
+		for (const value of ['False', '']) {
+			expect(() => loadHostConfig(env({ HYDRA_HOST_ACCEPT_HOST_WIDE_USER_TOKEN: value }))).toThrow(
+				/HYDRA_HOST_ACCEPT_HOST_WIDE_USER_TOKEN must be true or false/,
+			);
+		}
+	});
+
+	it('holds reused peer ports by default and rejects a misspelled firewall setting', () => {
+		expect(loadHostConfig(env()).requirePeerFirewallRefresh).toBe(true);
+		expect(loadHostConfig(env({ HYDRA_HOST_REQUIRE_PEER_FIREWALL_REFRESH: 'true' })).requirePeerFirewallRefresh).toBe(
+			true,
+		);
+		expect(loadHostConfig(env({ HYDRA_HOST_REQUIRE_PEER_FIREWALL_REFRESH: 'false' })).requirePeerFirewallRefresh).toBe(
+			false,
+		);
+		for (const value of ['True', '']) {
+			expect(() => loadHostConfig(env({ HYDRA_HOST_REQUIRE_PEER_FIREWALL_REFRESH: value }))).toThrow(
+				/HYDRA_HOST_REQUIRE_PEER_FIREWALL_REFRESH must be true or false/,
+			);
+		}
 	});
 
 	it('parses HYDRA_HOST_SCRIPTS_TX_IDS as a trimmed, lowercased list', () => {
@@ -130,6 +194,30 @@ describe('loadHostConfig', () => {
 		expect(loadHostConfig(env({ HYDRA_HOST_NETWORK: 'mainnet' })).ledgerProtocolParametersFile).toBe(
 			'/opt/hydra/params/mainnet.json',
 		);
+	});
+
+	it('uses production periods for a mainnet Host without period overrides', () => {
+		const config = loadHostConfig(env({ HYDRA_HOST_NETWORK: 'mainnet' }));
+		expect(config.defaultContestationPeriodSeconds).toBe(5 * 24 * 3600);
+		expect(config.defaultDepositPeriodSeconds).toBe(1200);
+	});
+
+	it('refuses an unsafe mainnet contestation default at boot', () => {
+		expect(() =>
+			loadHostConfig(env({ HYDRA_HOST_NETWORK: 'mainnet', HYDRA_HOST_CONTESTATION_PERIOD_SECONDS: '43199' })),
+		).toThrow(/at least 43200 seconds/);
+		expect(
+			loadHostConfig(env({ HYDRA_HOST_NETWORK: 'mainnet', HYDRA_HOST_CONTESTATION_PERIOD_SECONDS: '43200' }))
+				.defaultContestationPeriodSeconds,
+		).toBe(43_200);
+	});
+
+	it.each([
+		['HYDRA_HOST_DEPOSIT_PERIOD_SECONDS', /deposit period must be at least 300 seconds/],
+		['HYDRA_HOST_DEPOSIT_ACTIVATION_SECONDS', /deposit activation must be at least 300 seconds/],
+	])('refuses a mainnet %s below the deposit floor at boot', (key, message) => {
+		expect(() => loadHostConfig(env({ HYDRA_HOST_NETWORK: 'mainnet', [key]: '299' }))).toThrow(message);
+		expect(() => loadHostConfig(env({ HYDRA_HOST_NETWORK: 'preprod', [key]: '299' }))).not.toThrow();
 	});
 });
 

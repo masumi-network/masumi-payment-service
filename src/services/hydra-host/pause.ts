@@ -36,7 +36,9 @@ import {
 import { prisma } from '@masumi/payment-core/db';
 import { logger } from '@masumi/payment-core/logger';
 import { decrypt } from '@/utils/security/encryption';
+import { deriveHostNodeToken } from './node-token';
 import { fetchHostNodeHealth, HydraHostRequestError, startHostNode, stopHostNode } from './client';
+import { isHostNodeGone } from './node-gone';
 import { PREPARING_STALE_AFTER_MS as TOPUP_PREPARING_STALE_AFTER_MS } from '@/services/hydra-topup/stale';
 import {
 	PENDING_STALE_AFTER_MS as DECOMMIT_PENDING_STALE_AFTER_MS,
@@ -64,15 +66,21 @@ export type HydraHostPauseState = {
 	nodes: Array<{ nodeId: string; state: string | null; error: string | null }>;
 };
 
-const HTTP_NOT_FOUND = 404;
 /**
  * How long a pause lease lasts if its holder dies. Covers 60 sequential Host
  * requests at the client's 15 s timeout; a default Host has 32 node ports. A
  * longer action can overlap the next holder, but its release cannot end theirs.
  */
 const PAUSE_LEASE_MS = 15 * 60_000;
-/** The Host's answer for a node it does not have, as opposed to a wrong URL. */
-const NODE_GONE_DETAIL = 'no such node';
+/**
+ * How long an interactive Host action waits for a held lease: provisioning or
+ * starting a node, Resume, a forced pause, or a token rotation. Without it,
+ * two such actions on one Host refuse each other, and a stream of short ones
+ * keeps an operator's Resume out. A holder can keep the lease for several Host
+ * timeouts, so on a slow Host the waiter can still get the busy 409.
+ */
+export const HOST_LEASE_WAIT_MS = 10_000;
+const LEASE_RETRY_INTERVAL_MS = 250;
 const BUSY_MESSAGE = 'another pause action is running on this hydra host; retry shortly';
 /**
  * Pauses whose every stop this instance saw succeed, by Host and stop request,
@@ -193,17 +201,6 @@ function hasInFlightWork(inFlight: HydraHostPauseInFlight): boolean {
 	return inFlight.l2Transactions + inFlight.topups + inFlight.withdrawals + inFlight.closingHeads > 0;
 }
 
-/** The Host no longer has this node, for example one removed by hand after its head went Final. */
-function isNodeGone(error: unknown): boolean {
-	// The status alone is not enough: a base URL missing a proxy prefix also
-	// answers 404, and would then report every running node as stopped.
-	return (
-		error instanceof HydraHostRequestError &&
-		error.status === HTTP_NOT_FOUND &&
-		error.message.includes(NODE_GONE_DETAIL)
-	);
-}
-
 /**
  * Advance and Resume each act on the Host over the network and then write.
  * Only one runs per Host at a time, across every service instance:
@@ -211,18 +208,35 @@ function isNodeGone(error: unknown): boolean {
  * Host would read as running with every node stopped.
  *
  * A lease row rather than a database lock, so no connection is held across
- * the Host calls. Returns false without acting when another holder has it.
+ * the Host calls. Returns false without acting when another holder still has
+ * it after `waitMs`.
+ * The holder's deadline is passed to the action so a final database write can
+ * fence itself if the lease expired and another holder took over.
  */
-async function withHostPauseLease(hostId: string, action: () => Promise<void>): Promise<boolean> {
-	const now = new Date();
-	const until = new Date(now.getTime() + PAUSE_LEASE_MS);
-	const claimed = await prisma.hydraHost.updateMany({
-		where: { id: hostId, OR: [{ pauseLeaseUntil: null }, { pauseLeaseUntil: { lt: now } }] },
-		data: { pauseLeaseUntil: until },
-	});
-	if (claimed.count === 0) return false;
+export async function withHostPauseLease(
+	hostId: string,
+	action: (leaseUntil: Date) => Promise<void>,
+	waitMs = 0,
+): Promise<boolean> {
+	const deadline = Date.now() + waitMs;
+	let until: Date;
+	for (;;) {
+		const now = new Date();
+		until = new Date(now.getTime() + PAUSE_LEASE_MS);
+		const claimed = await prisma.hydraHost.updateMany({
+			where: { id: hostId, OR: [{ pauseLeaseUntil: null }, { pauseLeaseUntil: { lt: now } }] },
+			data: { pauseLeaseUntil: until },
+		});
+		if (claimed.count > 0) break;
+		if (Date.now() + LEASE_RETRY_INTERVAL_MS > deadline) return false;
+		// A deleted Host matches no row either, and would read as busy for the whole wait.
+		if ((await prisma.hydraHost.count({ where: { id: hostId } })) === 0) {
+			throw createHttpError(404, 'hydra host not found');
+		}
+		await new Promise((resolve) => setTimeout(resolve, LEASE_RETRY_INTERVAL_MS));
+	}
 	try {
-		await action();
+		await action(until);
 	} finally {
 		// Fenced on this holder's own value: after an overrun, another holder may
 		// have claimed the expired lease, and this release must not clear theirs.
@@ -245,7 +259,7 @@ function errorMessage(error: unknown): string {
 	return error instanceof Error ? error.message : String(error);
 }
 
-export async function getHydraHostPauseState(hostId: string): Promise<HydraHostPauseState> {
+export async function getHydraHostPauseState(hostId: string, pendingUserToken?: string): Promise<HydraHostPauseState> {
 	const host = await loadHost(hostId);
 	const inFlight = await countInFlight(hostId);
 	const base = {
@@ -267,17 +281,19 @@ export async function getHydraHostPauseState(hostId: string): Promise<HydraHostP
 
 	// The Host is the only witness of whether a node has actually stopped: the
 	// stop request returns at once, and the drain before it can take minutes.
-	const userToken = decrypt(host.encryptedUserToken);
+	// A Host may already have restarted with its new token during a rotation.
+	// Probe with that token before saving it in the payment service.
+	const hostSecret = pendingUserToken ?? decrypt(host.encryptedUserToken);
 	const nodes = await Promise.all(
 		host.pausedNodeIds.map(async (nodeId) => {
 			try {
-				const health = await fetchHostNodeHealth(host.baseUrl, userToken, nodeId, {
+				const health = await fetchHostNodeHealth(host.baseUrl, deriveHostNodeToken(hostSecret, nodeId), nodeId, {
 					allowInsecureHttp: host.allowInsecureHttp,
 				});
 				return { nodeId, state: health.state, error: null };
 			} catch (error) {
 				// A node the Host no longer has cannot be running.
-				if (isNodeGone(error)) return { nodeId, state: 'Stopped', error: 'not found on the host' };
+				if (isHostNodeGone(error)) return { nodeId, state: 'Stopped', error: 'not found on the host' };
 				return { nodeId, state: null, error: errorMessage(error) };
 			}
 		}),
@@ -364,62 +380,68 @@ export async function pauseHydraHost(hostId: string, options: { force: boolean }
  * when another pause action holds the lease and nothing was tried.
  */
 async function stopPausedNodes(hostId: string, options: { force: boolean }): Promise<boolean> {
-	return await withHostPauseLease(hostId, async () => {
-		const host = await loadHost(hostId);
-		if (host.pausedAt === null || host.encryptedAdminToken === null) return;
-		const stopRequestedAt = host.pauseStopRequestedAt;
+	// Only a forced pause is answered to an operator. The scheduler retries the rest.
+	const waitMs = options.force ? HOST_LEASE_WAIT_MS : 0;
+	return await withHostPauseLease(
+		hostId,
+		async () => {
+			const host = await loadHost(hostId);
+			if (host.pausedAt === null || host.encryptedAdminToken === null) return;
+			const stopRequestedAt = host.pauseStopRequestedAt;
 
-		if (stopRequestedAt === null && !options.force && hasInFlightWork(await countInFlight(hostId))) return;
+			if (stopRequestedAt === null && !options.force && hasInFlightWork(await countInFlight(hostId))) return;
 
-		// A head or an invite can still appear after the pause started, or while
-		// its stops keep failing: an adoption, a redemption or a provisioning
-		// already past its own pause check. Its node is stopped too, and recorded
-		// first so Resume starts it again.
-		const nodeIds = [...new Set([...host.pausedNodeIds, ...(await loadPauseNodeIds(prisma, hostId))])];
-		// Checked after the query, not before: an invite provisioned after the
-		// last full stop must still be stopped.
-		const hasNewNode = nodeIds.length !== host.pausedNodeIds.length;
-		if (stopRequestedAt !== null && !hasNewNode && fullyStoppedPauses.get(hostId) === stopRequestedAt.getTime()) {
-			return;
-		}
-		// Recorded before the first stop, not after the last: from here on every
-		// guard treats the nodes as down, and a stop that fails, forced or not,
-		// is sent again on the next cycle.
-		const requestedAt = stopRequestedAt ?? new Date();
-		if (stopRequestedAt === null || hasNewNode) {
-			const recorded = await prisma.hydraHost.updateMany({
-				where: { id: hostId, pausedAt: host.pausedAt, pauseStopRequestedAt: stopRequestedAt },
-				data: { pausedNodeIds: nodeIds, pauseStopRequestedAt: requestedAt },
-			});
-			// The pause ended under an overrun lease. Stopping now would stop the
-			// nodes of an active Host.
-			if (recorded.count === 0) return;
-		}
-
-		const adminToken = decrypt(host.encryptedAdminToken);
-		const failures: string[] = [];
-		for (const nodeId of nodeIds) {
-			try {
-				await stopHostNode(host.baseUrl, adminToken, nodeId, { allowInsecureHttp: host.allowInsecureHttp });
-			} catch (error) {
-				if (isNodeGone(error)) continue;
-				failures.push(`${nodeId}: ${errorMessage(error)}`);
-				// No answer at all, as while the Host redeploys: the next node would
-				// wait out the same timeout, and the lease would keep Resume out for
-				// a timeout per node.
-				if (error instanceof HydraHostRequestError && error.status === null) break;
+			// A head or an invite can still appear after the pause started, or while
+			// its stops keep failing: an adoption, a redemption or a provisioning
+			// already past its own pause check. Its node is stopped too, and recorded
+			// first so Resume starts it again.
+			const nodeIds = [...new Set([...host.pausedNodeIds, ...(await loadPauseNodeIds(prisma, hostId))])];
+			// Checked after the query, not before: an invite provisioned after the
+			// last full stop must still be stopped.
+			const hasNewNode = nodeIds.length !== host.pausedNodeIds.length;
+			if (stopRequestedAt !== null && !hasNewNode && fullyStoppedPauses.get(hostId) === stopRequestedAt.getTime()) {
+				return;
 			}
-		}
-		if (failures.length > 0) {
-			// Stop is idempotent on the Host, so the nodes that did stop are fine.
-			logger.warn('[HydraHostPause] could not stop every paused node; sending again next cycle', {
-				hostId,
-				failures,
-			});
-			return;
-		}
-		fullyStoppedPauses.set(hostId, requestedAt.getTime());
-	});
+			// Recorded before the first stop, not after the last: from here on every
+			// guard treats the nodes as down, and a stop that fails, forced or not,
+			// is sent again on the next cycle.
+			const requestedAt = stopRequestedAt ?? new Date();
+			if (stopRequestedAt === null || hasNewNode) {
+				const recorded = await prisma.hydraHost.updateMany({
+					where: { id: hostId, pausedAt: host.pausedAt, pauseStopRequestedAt: stopRequestedAt },
+					data: { pausedNodeIds: nodeIds, pauseStopRequestedAt: requestedAt },
+				});
+				// The pause ended under an overrun lease. Stopping now would stop the
+				// nodes of an active Host.
+				if (recorded.count === 0) return;
+			}
+
+			const adminToken = decrypt(host.encryptedAdminToken);
+			const failures: string[] = [];
+			for (const nodeId of nodeIds) {
+				try {
+					await stopHostNode(host.baseUrl, adminToken, nodeId, { allowInsecureHttp: host.allowInsecureHttp });
+				} catch (error) {
+					if (isHostNodeGone(error)) continue;
+					failures.push(`${nodeId}: ${errorMessage(error)}`);
+					// No answer at all, as while the Host redeploys: the next node would
+					// wait out the same timeout, and the lease would keep Resume out for
+					// a timeout per node.
+					if (error instanceof HydraHostRequestError && error.status === null) break;
+				}
+			}
+			if (failures.length > 0) {
+				// Stop is idempotent on the Host, so the nodes that did stop are fine.
+				logger.warn('[HydraHostPause] could not stop every paused node; sending again next cycle', {
+					hostId,
+					failures,
+				});
+				return;
+			}
+			fullyStoppedPauses.set(hostId, requestedAt.getTime());
+		},
+		waitMs,
+	);
 }
 
 export async function advanceHydraHostPause(hostId: string, options: { force: boolean }): Promise<HydraHostPauseState> {
@@ -429,7 +451,12 @@ export async function advanceHydraHostPause(hostId: string, options: { force: bo
 		// in-flight work after all.
 		throw createHttpError(409, BUSY_MESSAGE);
 	}
-	return await getHydraHostPauseState(hostId);
+	const state = await getHydraHostPauseState(hostId);
+	// A Resume can take the lease first and end the pause while a forced stop waits.
+	if (options.force && state.phase === 'Active') {
+		throw createHttpError(409, 'a Resume ended this pause before the forced pause finished; pause the Host again');
+	}
+	return state;
 }
 
 /**
@@ -439,36 +466,48 @@ export async function advanceHydraHostPause(hostId: string, options: { force: bo
  * keeps refusing new work instead of sending it to a node that is still down.
  */
 export async function resumeHydraHost(hostId: string): Promise<HydraHostPauseState> {
-	const acted = await withHostPauseLease(hostId, async () => {
-		const host = await loadHost(hostId);
-		if (host.pausedAt === null) return;
-		if (host.encryptedAdminToken === null) {
-			throw createHttpError(409, 'this hydra host is registered without an admin token, so it cannot be resumed');
-		}
-
-		const adminToken = decrypt(host.encryptedAdminToken);
-		const failures: string[] = [];
-		for (const nodeId of host.pausedNodeIds) {
-			try {
-				await startHostNode(host.baseUrl, adminToken, nodeId, { allowInsecureHttp: host.allowInsecureHttp });
-			} catch (error) {
-				// Skipped, not failed: a node the Host no longer has would otherwise
-				// keep the Host paused forever.
-				if (isNodeGone(error)) {
-					logger.warn('[HydraHostPause] paused node no longer exists on the host; skipped', { hostId, nodeId });
-					continue;
-				}
-				failures.push(`${nodeId}: ${errorMessage(error)}`);
+	const acted = await withHostPauseLease(
+		hostId,
+		async (leaseUntil) => {
+			const host = await loadHost(hostId);
+			if (host.pausedAt === null) return;
+			if (host.encryptedAdminToken === null) {
+				throw createHttpError(409, 'this hydra host is registered without an admin token, so it cannot be resumed');
 			}
-		}
-		if (failures.length > 0) {
-			throw createHttpError(502, `could not start every paused node; the host stays paused: ${failures.join('; ')}`);
-		}
-		await prisma.hydraHost.updateMany({
-			where: { id: hostId, pausedAt: host.pausedAt },
-			data: { pausedAt: null, pausedNodeIds: [], pauseStopRequestedAt: null },
-		});
-	});
+
+			const adminToken = decrypt(host.encryptedAdminToken);
+			const failures: string[] = [];
+			for (const nodeId of host.pausedNodeIds) {
+				try {
+					await startHostNode(host.baseUrl, adminToken, nodeId, { allowInsecureHttp: host.allowInsecureHttp });
+				} catch (error) {
+					// Skipped, not failed: a node the Host no longer has would otherwise
+					// keep the Host paused forever.
+					if (isHostNodeGone(error)) {
+						logger.warn('[HydraHostPause] paused node no longer exists on the host; skipped', { hostId, nodeId });
+						continue;
+					}
+					failures.push(`${nodeId}: ${errorMessage(error)}`);
+				}
+			}
+			if (failures.length > 0) {
+				throw createHttpError(502, `could not start every paused node; the host stays paused: ${failures.join('; ')}`);
+			}
+			// Fenced on the lease: node starts can outlast it, and a stop that took
+			// the expired lease meanwhile must not be followed by a cleared pause.
+			const resumed = await prisma.hydraHost.updateMany({
+				where: { id: hostId, pausedAt: host.pausedAt, pauseLeaseUntil: leaseUntil },
+				data: { pausedAt: null, pausedNodeIds: [], pauseStopRequestedAt: null, resumedAt: new Date() },
+			});
+			if (resumed.count === 0) {
+				throw createHttpError(
+					409,
+					'the pause lease expired or the pause changed while nodes started; check the Host and send Resume again',
+				);
+			}
+		},
+		HOST_LEASE_WAIT_MS,
+	);
 	if (!acted) {
 		throw createHttpError(409, BUSY_MESSAGE);
 	}

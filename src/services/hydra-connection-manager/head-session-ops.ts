@@ -16,6 +16,7 @@ import { prisma } from '@masumi/payment-core/db';
 import { isUniqueConstraintError } from '@masumi/payment-core/db-retry';
 import { withSerializableSlotRetry } from '@masumi/payment-core/serializable-semaphore';
 import WebSocket, { type RawData } from 'ws';
+import { createHydraHostLookup } from '@/services/hydra-host/destination';
 import { HydraHeadStatus, Prisma } from '@/generated/prisma/client';
 import { HydraHeadUpdateInput } from '@/generated/prisma/models';
 import { MAX_HYDRA_WS_FRAME_BYTES } from '@/lib/hydra/hydra/schemas';
@@ -27,7 +28,8 @@ import { HYDRA_HEAD_STATUS_RANK, type LockedHydraHeadLifecycle, type RegressiveS
 /**
  * Persist an authenticated live lifecycle rollback while holding the same
  * head-row lock used by final reconciliation. Hydra history replay never
- * emits StatusChange; a lower-ranked frame here therefore describes the
+ * emits StatusChange of its own; it only decides what a live headless Idle
+ * Greetings means. A lower-ranked frame here therefore describes the
  * local node's current L1 view rather than an old history item.
  */
 export async function persistRegressiveHeadStatus(
@@ -143,6 +145,7 @@ export async function persistRegressiveHeadStatus(
 					updateData.closeTxHash = null;
 					updateData.contestationDeadline = null;
 					updateData.isClosing = false;
+					updateData.closeAdmissionId = null;
 					updateData.closeRefusedAt = null;
 				} else {
 					updateData.isClosing = true;
@@ -243,6 +246,7 @@ export function probeHeadCurrentSlot(
 	wsUrl: string,
 	expectedHeadId: string | null,
 	authToken?: string,
+	guardHostDestination = false,
 ): Promise<number | null> {
 	return new Promise<number | null>((resolve) => {
 		let settled = false;
@@ -261,6 +265,7 @@ export function probeHeadCurrentSlot(
 		const socket = new WebSocket(`${wsUrl}?history=no`, {
 			maxPayload: MAX_HYDRA_WS_FRAME_BYTES,
 			perMessageDeflate: false,
+			...(guardHostDestination ? { lookup: createHydraHostLookup(wsUrl), agent: false } : {}),
 			...(Object.keys(authHeaders).length === 0 ? {} : { headers: authHeaders }),
 		});
 		const timeout = setTimeout(() => finish(null), 8000);

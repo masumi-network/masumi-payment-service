@@ -3,6 +3,7 @@ import { z } from '@masumi/payment-core/zod';
 import { HydraScriptLanguage, HydraTransactionType } from './types';
 import { HydraHeadStatus } from '@/generated/prisma/client';
 import { MAX_HYDRA_SNAPSHOT_OUTPUTS } from './snapshot-limits';
+import { EXPECTED_UTXO_COST_PER_BYTE } from './params-drift';
 
 export const MAX_HYDRA_WS_FRAME_BYTES = 4 * 1024 * 1024;
 // Mainnet's maxTxSize is normally 16 KiB. Allow protocol-parameter headroom,
@@ -130,6 +131,18 @@ export const commandFailedMessageSchema = z.looseObject({
 });
 
 /**
+ * The node refused client input because its chain follower is behind by more
+ * than `--unsynced-period`. Same echoed `clientInput` as `CommandFailed`, plus
+ * the drift in seconds. The node did not act on the input.
+ */
+export const rejectedInputBecauseUnsyncedMessageSchema = commandFailedMessageSchema.extend({
+	tag: z.literal('RejectedInputBecauseUnsynced'),
+	// Only shown to the operator. Unchecked, so an odd encoding cannot turn a
+	// clear refusal into a protocol error for the waiting command.
+	drift: z.unknown().optional(),
+});
+
+/**
  * The head signed a snapshot that removes a withdrawal's outputs.
  *
  * The moment that matters: from here the value is out of the head, and the only
@@ -139,6 +152,8 @@ export const commandFailedMessageSchema = z.looseObject({
 export const decommitApprovedMessageSchema = z.looseObject({
 	tag: z.literal('DecommitApproved'),
 	decommitTxId: canonicalHydraTransactionIdSchema,
+	/** Optional metadata: a malformed date keeps the existing receipt-time fallback. */
+	timestamp: z.unknown().optional(),
 	headId: canonicalHydraHeadIdSchema,
 	hydraHeadId: canonicalHydraHeadIdSchema.nullable().optional(),
 });
@@ -190,10 +205,9 @@ const hydraOutputValueSchema = z.record(
  * message does not carry one. Requiring it made every finalization fail to
  * parse, which left settled withdrawals reading as still paying out forever.
  *
- * What it does carry is `distributedUTxO` — what landed, keyed by the in-head
- * reference of the output that was removed. That reference names a transaction
- * that only ever existed inside the head, so it is a description of the value
- * rather than a chain-explorer link.
+ * What it does carry is `distributedUTxO`: payout outputs zipped with the L1
+ * decrement's inputs (Hydra 2.4.1 observeDecrementTx). Its keys identify neither
+ * the in-head decommit nor the L1 transaction that produced the payout.
  */
 export const decommitFinalizedMessageSchema = z.looseObject({
 	tag: z.literal('DecommitFinalized'),
@@ -202,9 +216,8 @@ export const decommitFinalizedMessageSchema = z.looseObject({
 		.record(z.string(), z.looseObject({ address: z.string(), value: hydraOutputValueSchema }))
 		.optional(),
 	/**
-	 * When the head produced this. Load-bearing, not decoration: the whole
-	 * history replays on every reconnection, so an old finalization must not be
-	 * attributed to a withdrawal that was requested after it.
+	 * When the head produced this. The correlator drops a finalization older
+	 * than its approval, and the first observation records this time, not receipt time.
 	 */
 	timestamp: z.string().optional(),
 	headId: canonicalHydraHeadIdSchema,
@@ -556,7 +569,8 @@ const executionUnitsSchema = z.looseObject({
 });
 
 export const hydraProtocolParametersSchema = z.looseObject({
-	utxoCostPerByte: boundedProtocolIntegerSchema,
+	// A node response must not set the cost used to spend the seller's wallet.
+	utxoCostPerByte: z.literal(EXPECTED_UTXO_COST_PER_BYTE),
 	collateralPercentage: boundedProtocolIntegerSchema,
 	maxBlockExecutionUnits: executionUnitsSchema,
 	maxBlockHeaderSize: boundedProtocolIntegerSchema,

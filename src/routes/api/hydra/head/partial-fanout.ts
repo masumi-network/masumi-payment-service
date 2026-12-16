@@ -22,10 +22,12 @@ import {
 	type HydraFanoutHeadState,
 	type HydraFanoutRemainingUtxo,
 } from '@/lib/hydra/hydra/fanout-head-state';
+import { HydraCommandRefusedUnsyncedError } from '@/lib/hydra/hydra/errors';
 import { MAX_HYDRA_SNAPSHOT_OUTPUTS } from '@/lib/hydra/hydra/snapshot-limits';
 import { getHydraConnectionManager } from '@/services/hydra-connection-manager/hydra-connection-manager.service';
 import { recordHeadError } from '@/services/hydra-head-error/record';
 
+import { fanoutsInFlight } from './fanout-in-flight';
 import { lifecycleInput, lifecycleOutput } from './lifecycle';
 
 const PARTIAL_FANOUT_STATUSES: ReadonlySet<HydraHeadStatus> = new Set([
@@ -60,7 +62,12 @@ export async function readFanoutHeadState(node: FanoutHeadStateSource): Promise<
 	try {
 		state = parseFanoutHeadState(await node.get('/head'));
 	} catch (error) {
-		if (error instanceof HydraFanoutHeadStateError) throw createHttpError(502, error.message);
+		if (error instanceof HydraFanoutHeadStateError) {
+			throw createHttpError(502, error.message, {
+				contestationDeadline: error.contestationDeadline,
+				expose: true,
+			});
+		}
 		throw error;
 	}
 	if (!state) throw createHttpError(409, 'The Hydra node does not hold this head as closed');
@@ -175,33 +182,52 @@ export const partialFanoutHeadPost = adminAuthenticatedEndpointFactory.build({
 		const node = cm.getNode(head.id);
 		if (!hydraHead || !node) throw createHttpError(502, 'No active connection to Hydra head');
 
-		const fanoutState = await readFanoutHeadState(node);
-		assertNodeAwaitsFanoutSelection(fanoutState, {
-			allowed: input.replaceInProgressSelection === true,
-			flag: 'replaceInProgressSelection',
-		});
-		const remaining = fanoutState.selectable;
-		const selection = selectFanoutOutputs(remaining, input.outputRefs);
-		const selectedCount = Object.keys(selection).length;
-
+		// Reserve before the asynchronous node read. Retirement shares this gate;
+		// otherwise it could commit while the selection is being prepared.
+		if (fanoutsInFlight.has(head.id)) {
+			throw createHttpError(409, 'Hydra head fanout is already in progress');
+		}
+		fanoutsInFlight.add(head.id);
 		try {
-			await hydraHead.partialFanout(selection);
-			await cm.flushHeadStatus(head.id);
-			const persistedHead = await prisma.hydraHead.findUnique({
-				where: { id: head.id },
-				select: { status: true },
+			const fanoutState = await readFanoutHeadState(node);
+			assertNodeAwaitsFanoutSelection(fanoutState, {
+				allowed: input.replaceInProgressSelection === true,
+				flag: 'replaceInProgressSelection',
 			});
-			if (!persistedHead) throw createHttpError(404, 'Hydra head not found');
+			const remaining = fanoutState.selectable;
+			const selection = selectFanoutOutputs(remaining, input.outputRefs);
+			const selectedCount = Object.keys(selection).length;
 
-			logger.info(`[HydraAPI] Head ${head.id} partial fanout step completed`, {
-				status: persistedHead.status,
-				selectedCount,
-				remainingCount: Object.keys(remaining).length - selectedCount,
-			});
-			return { headId: head.id, status: persistedHead.status, selectedCount };
-		} catch (error) {
-			await recordHeadError(head.id, head.status, HydraErrorType.CommandFailed, error, 'PartialFanout');
-			throw error;
+			try {
+				await hydraHead.partialFanout(selection);
+				await cm.flushHeadStatus(head.id);
+				const persistedHead = await prisma.hydraHead.findUnique({
+					where: { id: head.id },
+					select: { status: true },
+				});
+				if (!persistedHead) throw createHttpError(404, 'Hydra head not found');
+
+				logger.info(`[HydraAPI] Head ${head.id} partial fanout step completed`, {
+					status: persistedHead.status,
+					selectedCount,
+					remainingCount: Object.keys(remaining).length - selectedCount,
+				});
+				return { headId: head.id, status: persistedHead.status, selectedCount };
+			} catch (error) {
+				// Behind the chain, the node drops the step without posting anything.
+				// Self-resolving, so it gets an actionable answer and no head error.
+				if (error instanceof HydraCommandRefusedUnsyncedError) {
+					throw createHttpError(
+						503,
+						`${error.message}. The step was not posted; send it again once the node has caught up.`,
+						{ expose: true },
+					);
+				}
+				await recordHeadError(head.id, head.status, HydraErrorType.CommandFailed, error, 'PartialFanout');
+				throw error;
+			}
+		} finally {
+			fanoutsInFlight.delete(head.id);
 		}
 	},
 });

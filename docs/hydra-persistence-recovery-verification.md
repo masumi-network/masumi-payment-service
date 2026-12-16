@@ -13,11 +13,15 @@ Yes, proven live, with one qualification.
 
 **Q2. What does the masumi node DB store? Is DB + ENCRYPTION_KEY enough to recover everything?**
 
-The DB stores every key: encrypted wallet mnemonics, the hydra signing key, the node cardano key, remote party verification keys, and head identity fields. VERIFIED by decrypting and re-deriving addresses (`96-derive-db-wallets.mts`). It stores NO snapshot bodies, NO multisignatures, and NO in-head UTxO set (`latestSnapshotNumber` is a bare counter). So DB + ENCRYPTION_KEY recovers keys and wallets, and (given the chain) everything up to the last increment. It does not recover post-increment L2 state, and it does not record the chain anchor needed for `--start-chain-from`. The snapshot-storage feature below closes both gaps.
+The DB stores every key: encrypted wallet mnemonics, the hydra signing key, the node cardano key, remote party verification keys, and head identity fields. VERIFIED by decrypting and re-deriving addresses (`96-derive-db-wallets.mts`). At the time of this drill, it stored NO snapshot bodies, NO multisignatures, NO in-head UTxO set, and no `--start-chain-from` anchor. DB + ENCRYPTION_KEY recovered keys and wallets, and chain replay recovered state up to the last increment. It did not recover post-increment L2 state.
+
+Correction on 2026-10-27. VERIFIED in `prisma/models/hydra-head.prisma:127-128`: the current `HydraHead` model stores `initChainSlot` and `initChainHash` as the block point before Init. `src/lib/hydra/hydra/head-init-validation.ts:336-379` resolves the point on a best-effort basis. `src/services/hydra-init-backfill/index.ts:27-61` retries missing anchors for eligible live heads. A null anchor still needs operator investigation.
+
+Correction to the correction. An earlier version of the paragraph above also said that signed snapshot bodies, multisignatures, and the in-head UTxO set remain absent from the payment DB. That sentence was later removed from the paragraph. It was wrong for this release: it was written before the snapshot store merged. VERIFIED in `prisma/models/hydra-stored-snapshot.prisma`: `HydraStoredSnapshot` stores each verified signed snapshot with its multisignature and UTxO partitions. See `docs/hydra-snapshot-evidence.md` for what the rows attest.
 
 **Q3. Should we store snapshots in the payment DB after each L1 hash and head change?**
 
-Yes. The live results narrow WHY: chain replay recovers more than expected (the last increment's certificate, with signatures), so the stored snapshot matters for exactly three things: (1) the L2 tail after the last increment, which is the part a counterparty who benefits from the rollback will refuse to re-sign; (2) a future unilateral close path at the true latest state (needs an external close builder, because sideload is rejected upstream); (3) the replay anchor and fanout proof material. Design in the second half of this document.
+Yes. The live results narrow WHY: chain replay recovers more than expected (the last increment's certificate, with signatures), so the stored snapshot matters for the L2 tail after that increment, a future unilateral close path at the true latest state, and fanout proof material. The current DB stores the replay anchor separately. An external close builder is still needed because stock hydra-node rejected sideload in this drill. Design in the second half of this document.
 
 ## Method
 
@@ -65,20 +69,24 @@ Method: code reading of the upstream 2.4.1 tag, which `packages/hydra-host/Docke
     - So the operational rule of finding 12 stands for open heads, for this narrower reason, but its last clause is wrong: an open head with L2 funds should first confirm a transaction that clears the commit, and only then recover the deposit. An empty head can close first, then recover.
 18. INFERRED (code). The payment service's guard reads only its own node's confirmed snapshot and the round its own node signed. A peer can hold a confirmed snapshot that this node does not see only after this node lost a round it signed. Verdict per trigger:
     - Snapshot-round reset (`src/services/hydra-snapshot-round/reset.ts`) and hydra-host `unwedge` both side-load this node's own confirmed snapshot. If the peer already confirmed the lost round, the two nodes disagree on the last snapshot number, and `requireReqSn` (`HeadLogic.hs:399`) rejects every later request on one side. The head is forked before any recovery, and a close with a contest is the way out whether or not the deposit is recovered. A recovery adds no harm. Separately, the side-load clears the deposit-in-flight record (finding 17), so on a head whose confirmed snapshot holds a commit that can no longer land, a reset has the same effect on the reset node as a recovery. That is a hazard of the reset itself, which this guard does not cover. **Updated 2026-10-22:** the reset and `unwedge` now have their own guard. Each reads `GET /head` and refuses while the confirmed snapshot holds `utxoToCommit` and the head version still equals the snapshot version. The reset answers 409 (`reset.ts` `assertCommitSettled`). `unwedge` returns `Held` (`unwedge.ts` `holdsUnsettledCommit`): it leaves the round stranded and keeps the node `Running`, so its API stays open. After a reset, the reset node, when it leads, can request a snapshot with a different deposit, which every node rejects (`HeadLogic.hs:437-444`). Whether that happens depends on the state of the pending deposits and on which node leads. The node's HTTP API does not report a deposit's status (`GET /head` returns `headState` only, `HTTPServer.hs:341-342`, and `GET /commits` returns txids), so the guard cannot tell a safe case from one that stalls and refuses every case. A head whose `GET /head` answer the payment service cannot use, such as one over the byte limit, resets without the check. VERIFIED by unit tests only, each checked by reverting its source: the 409 and 502 reset cases, the two `unwedgeNode` guard cases, the `Held` record case and the shutdown check fail on the reverted code. The byte-limit case passes either way, by design. Corrections: ee9a6853 said every new case fails without the guard, but the byte-limit case passes either way. Five later versions (623ae901, 5e136947, 1a7d0fcb, 5bc0764ec and 9e97dd8d2) described when a reset stalls or is safe, and each got at least one case wrong, such as an older active deposit, an empty deposit, or a transaction snapshot that drops the commit first. From 623ae901 on they also said that ee9a6853 implied every unsettled deposit stalls a reset, which it did not. This version claims only that a reset can stall the head.
+    - Correction 2026-10-26 (VERIFIED by code and regression tests): The earlier sentence that an oversized `GET /head` response allows reset without a deposit check described an unsafe exception. The reset now returns 502 on an unreadable or malformed response. Host `unwedge` holds the round when the response is malformed. The old test proved only that the exception existed; it did not prove that side-loading was safe. INFERRED: A large head can lose this admin reset route and need another operator recovery path, such as close and contest.
     - Persistence restore: a replayed or older node lags the peer's confirmed snapshot and cannot side-load it, because a side-load needs an equal `utxoToCommit` (`SideLoadUTxOToCommitInvalid`, `HeadLogic.hs:1363`). Same fork, same verdict.
     - Close: a closed head confirms no snapshots, and fanout leaves out a commit that never landed (finding 16). A recovery is safe, so the payment service skips the guard for a head whose recorded status is Closed or later.
 
-## What the DB stores today (origin/dev schema)
+## What the DB stores: drill and current schema
 
 - Encrypted with ENCRYPTION_KEY: `WalletSecret.encryptedMnemonic` (fund wallets), `HydraSecretKey` (hydra SK + node cardano SK), HydraHost tokens.
-- Plain: `headIdentifier`, `contestationPeriod`, remote party vkeys (`HydraVerificationKey`), advertise fields, `latestSnapshotNumber` (bare counter), reconciliation cursors.
-- Absent: signed snapshot bodies, multisignatures, in-head UTxO sets, the event log, and any chain anchor for `--start-chain-from`.
+- Plain at the time of the drill: `headIdentifier`, `contestationPeriod`, remote party vkeys (`HydraVerificationKey`), advertise fields, `latestSnapshotNumber` (bare counter), reconciliation cursors.
+- VERIFIED current schema: `HydraHead.initChainSlot` and `HydraHead.initChainHash` can store the pre-Init replay anchor. Both fields are nullable. Anchor observation and backfill are best effort, so inspect each Head before a restore.
+- VERIFIED current schema: `HydraStoredSnapshot` stores each verified signed snapshot body, its multisignature, and its UTxO partitions.
+- Absent from the current payment DB: the node event log.
 
 ## Feature design: snapshot storage in the payment DB
 
 ### What to store
 
-One append-only table, one row per confirmed snapshot, plus one anchor row per head.
+One append-only table with one row per confirmed snapshot. The current schema
+already has nullable anchor columns on each `HydraHead` row.
 
 ```prisma
 model HydraStoredSnapshot {
@@ -96,16 +104,15 @@ model HydraStoredSnapshot {
   @@index([hydraHeadId, snapshotNumber(sort: Desc)])
 }
 
-// On HydraHead (new columns):
-//   initTxChainSlot  BigInt?  // slot of the block BEFORE the observed InitTx
-//   initTxChainHash  String?  // its block hash -> the --start-chain-from anchor
+// Implemented on HydraHead as initChainSlot and initChainHash:
+// nullable slot and hash of the block before the observed InitTx.
 ```
 
 Write triggers, in the existing L2 sync path (the service already receives and verifies every `SnapshotConfirmed`; `VerifiedHydraSnapshot` already carries canonical TxOut bytes):
 
 1. After every verified `SnapshotConfirmed`: upsert the row. This covers the user's "after each head change".
 2. After every observed L1 head transition (increment, decrement, close, contest): re-assert that the latest stored row is the one the transition references, and mark `kind`. This covers "after each L1 hash".
-3. On head creation: store the pre-init chain point (slot + hash of the tip just before posting InitTx) on the head row. Without this anchor, replay-based recovery cannot start.
+3. Existing code: when it verifies InitTx on chain, record the parent block point in `HydraHead.initChainSlot` and `initChainHash` when available. The scheduled backfill retries a missing point for eligible live Heads. Check that both fields are set before a replay-based restore.
 
 Retention: keep at least the latest CONFIRMED row, the latest INCREMENT_ACK row per version, and every row not yet superseded by an on-chain transition. Older rows can be pruned; append-only until a pruning job exists is fine at masumi volumes.
 
@@ -113,7 +120,7 @@ Retention: keep at least the latest CONFIRMED row, the latest INCREMENT_ACK row 
 
 R1. Peer intact (today's common case). Nothing needed from the store: the peer closes at the latest snapshot. VERIFIED live (head 1).
 
-R2. Both sides wiped, counterparty cooperative. Restart both nodes with `--wipe`-equivalent fresh dirs and `--start-chain-from` = stored anchor. Replay rebuilds the last increment certificate (VERIFIED, finding 5). Re-submit the rolled-back L2 tail: the stored `snapshotJson` rows tell you exactly which txs are missing (diff stored latest utxo vs reconstructed utxo). After re-signing, close and fan out normally (VERIFIED, findings 6 and 7).
+R2. Both sides wiped, counterparty cooperative. Restart both nodes with `--wipe`-equivalent fresh dirs and `--start-chain-from` = the verified anchor. Replay rebuilds the last increment certificate (VERIFIED, finding 5). The stored `HydraStoredSnapshot.signedSnapshotJson` rows can identify the rolled-back L2 tail (diff stored latest utxo vs reconstructed utxo). Re-submit those transactions. After re-signing, close and fan out normally (VERIFIED, findings 6 and 7).
 
 R3. Both sides wiped, counterparty gone or hostile. Stock node closes at the reconstructed last-increment state (INFERRED, finding 9), which already recovers ALL funds at their positions as of the last increment. To close at the true latest state instead, build the close tx externally from the stored snapshot: the row holds the snapshot body and both multisignatures; the accumulator commitment is recomputable from the stored canonical TxOut bytes (the service already has the KZG code); the head validator is a published reference script. This is the only path that needs new tx-building code, and it is needed only when the rolled-back tail materially favors the counterparty.
 

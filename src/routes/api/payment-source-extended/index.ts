@@ -94,13 +94,13 @@ async function resolveLatestIdentifierCheckpoint(
 			return null;
 		}
 
-		logger.error('Failed to fetch transaction history from Blockfrost', {
+		logger.error('Failed to fetch transaction history from the Cardano provider', {
 			smartContractAddress,
 			error: error instanceof Error ? error.message : String(error),
 		});
 		throw createHttpError(
 			503,
-			'Unable to verify smart contract status. Please check your Blockfrost API key and try again.',
+			'Unable to verify smart contract status. Check the Cardano provider settings for this network and try again.',
 		);
 	}
 }
