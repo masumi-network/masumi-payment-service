@@ -1,5 +1,6 @@
 import { ShieldCheck } from 'lucide-react';
 import { Button } from '@/components/ui/button';
+import { CopyButton } from '@/components/ui/copy-button';
 import { WalletLink } from '@/components/ui/wallet-link';
 import type { GetWalletGuardedResponses } from '@/lib/api/generated';
 import { periodUsePercent } from '@/components/wallets/guarded-hydra-utils';
@@ -93,9 +94,20 @@ export function GuardedWalletSummary({
             Could not read the wallet on chain: {chainError}
           </div>
         )}
-        <div className="border-t px-4 py-2 text-xs text-muted-foreground">
-          Exchain wallet{' '}
-          <span className="font-mono">{guarded.exchainWalletId ?? 'not registered'}</span>
+        <div className="flex flex-col gap-1 border-t px-4 py-2 text-xs text-muted-foreground">
+          <div>
+            Exchain wallet{' '}
+            <span className="font-mono">{guarded.exchainWalletId ?? 'not registered'}</span>
+          </div>
+          {guarded.hydraPartyVkey && (
+            <div className="flex items-center gap-1">
+              <span>Hydra party key</span>
+              <span className="font-mono" title={guarded.hydraPartyVkey}>
+                {guarded.hydraPartyVkey.slice(0, 10)}...{guarded.hydraPartyVkey.slice(-8)}
+              </span>
+              <CopyButton value={guarded.hydraPartyVkey} className="h-6 w-6" />
+            </div>
+          )}
         </div>
       </div>
 
