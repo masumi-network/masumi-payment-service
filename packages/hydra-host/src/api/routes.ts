@@ -21,12 +21,16 @@ export type RouteKind =
 	| 'stopNode'
 	| 'restartNode'
 	| 'removeNode'
+	| 'removeUnclaimedNode'
 	| 'nodeHealth'
+	| 'initNode'
 	| 'capabilities'
 	| 'peerAllowlist'
+	| 'peerAllowlistApplied'
 	| 'registerInvite'
 	| 'listInvites'
-	| 'forgetInvite';
+	| 'forgetInvite'
+	| 'checkPeer';
 
 export type RouteMatch = {
 	kind: RouteKind;
@@ -60,6 +64,16 @@ export function matchRoute(method: string, pathname: string): RouteMatch | null 
 	// a map of the Host's public surface.
 	if (segments.length === 2 && segments[1] === 'peer-allowlist' && method === 'GET') {
 		return { kind: 'peerAllowlist', tier: 'admin' };
+	}
+	// Admin: it frees released peer ports for reuse.
+	if (segments.length === 3 && segments[1] === 'peer-allowlist' && segments[2] === 'applied' && method === 'POST') {
+		return { kind: 'peerAllowlistApplied', tier: 'admin' };
+	}
+
+	// Read-only: asks whether a peer address would be accepted, without writing
+	// anything. Admin, because it resolves names the caller chooses.
+	if (segments.length === 3 && segments[1] === 'peers' && segments[2] === 'check' && method === 'POST') {
+		return { kind: 'checkPeer', tier: 'admin' };
 	}
 
 	// Exchange administration. The Exchange Plane itself is a separate listener
@@ -112,8 +126,13 @@ export function matchRoute(method: string, pathname: string): RouteMatch | null 
 
 	if (segments.length === 4) {
 		const action = segments[3];
+		if (method === 'DELETE' && action === 'remove-unclaimed') {
+			return { kind: 'removeUnclaimedNode', tier: 'admin', nodeId };
+		}
 		if (method === 'POST') {
 			switch (action) {
+				case 'init':
+					return { kind: 'initNode', tier: 'admin', nodeId };
 				case 'escrow-ack':
 					return { kind: 'escrowAck', tier: 'admin', nodeId };
 				case 'start':

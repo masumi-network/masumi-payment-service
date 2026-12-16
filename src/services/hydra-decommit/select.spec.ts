@@ -1,10 +1,12 @@
 import { describe, expect, it } from '@jest/globals';
 import type { UTxO } from '@meshsdk/core';
+import type { L2MintCheck } from '@/lib/hydra/hydra/l2-mint-tally';
 import {
 	coverAssetForCarve,
 	coverLovelace,
 	IN_HEAD_COLLATERAL_RESERVE_LOVELACE,
 	isAlreadyCarved,
+	planLovelaceWithdrawal,
 	requiredChangeLovelace,
 	selectDecommittableUtxos,
 	topUpCarveInputs,
@@ -23,6 +25,11 @@ function utxo(txHash: string, lovelace: bigint, extra: Partial<UTxO['output']> =
 }
 
 const NO_PENDING = new Set<string>();
+/** A finished replay that found no L2 mints and has verified every output. */
+const ALL_CHECKED: L2MintCheck = {
+	unburnedUnits: new Set(),
+	verifiedOutputs: { has: () => true } as unknown as ReadonlyMap<string, string>,
+};
 
 describe('selectDecommittableUtxos', () => {
 	// The failure this exists to prevent: withdraw the last collateral-sized UTxO
@@ -32,6 +39,7 @@ describe('selectDecommittableUtxos', () => {
 		const result = selectDecommittableUtxos({
 			utxos: [utxo('a'.repeat(64), 20_000_000n), utxo('b'.repeat(64), 6_000_000n)],
 			pendingIncrementRefs: NO_PENDING,
+			l2MintCheck: ALL_CHECKED,
 			drain: false,
 		});
 
@@ -45,6 +53,7 @@ describe('selectDecommittableUtxos', () => {
 		const result = selectDecommittableUtxos({
 			utxos: [utxo('a'.repeat(64), 30_000_000n), utxo('b'.repeat(64), 5_000_000n), utxo('c'.repeat(64), 9_000_000n)],
 			pendingIncrementRefs: NO_PENDING,
+			l2MintCheck: ALL_CHECKED,
 			drain: false,
 		});
 
@@ -58,6 +67,7 @@ describe('selectDecommittableUtxos', () => {
 		const result = selectDecommittableUtxos({
 			utxos: [utxo('a'.repeat(64), 2_000_000n), utxo('b'.repeat(64), 1_000_000n)],
 			pendingIncrementRefs: NO_PENDING,
+			l2MintCheck: ALL_CHECKED,
 			drain: false,
 		});
 
@@ -69,6 +79,7 @@ describe('selectDecommittableUtxos', () => {
 		const result = selectDecommittableUtxos({
 			utxos: [utxo('a'.repeat(64), 20_000_000n), utxo('b'.repeat(64), 6_000_000n)],
 			pendingIncrementRefs: NO_PENDING,
+			l2MintCheck: ALL_CHECKED,
 			drain: true,
 		});
 
@@ -84,6 +95,7 @@ describe('selectDecommittableUtxos', () => {
 		const result = selectDecommittableUtxos({
 			utxos: [utxo('a'.repeat(64), 20_000_000n), utxo('b'.repeat(64), 20_000_000n)],
 			pendingIncrementRefs: pending,
+			l2MintCheck: ALL_CHECKED,
 			drain: true,
 		});
 
@@ -92,12 +104,52 @@ describe('selectDecommittableUtxos', () => {
 		expect(result.excluded.get(`${'a'.repeat(64)}#0`)).toContain('deposit');
 	});
 
+	// A peer can mint a token in the head and send it to us. L1 cannot pay that
+	// token out, so a decommit that includes it fails, and the funds beside it
+	// would go nowhere either.
+	it('excludes token UTxOs that are minted in the head or not yet checked by the replay', () => {
+		const minted = `${'c'.repeat(56)}6576696c`;
+		const l1Token = `${'d'.repeat(56)}5553444d`;
+		const utxos = [
+			utxo('a'.repeat(64), 20_000_000n, {
+				amount: [
+					{ unit: 'lovelace', quantity: '20000000' },
+					{ unit: minted, quantity: '1' },
+				],
+			}),
+			utxo('b'.repeat(64), 20_000_000n, {
+				amount: [
+					{ unit: 'lovelace', quantity: '20000000' },
+					{ unit: l1Token, quantity: '5' },
+				],
+			}),
+			utxo('e'.repeat(64), 20_000_000n),
+		];
+
+		const select = (l2MintCheck: L2MintCheck | undefined) =>
+			selectDecommittableUtxos({ utxos, pendingIncrementRefs: NO_PENDING, l2MintCheck, drain: true });
+		const verified = (...refs: string[]) => new Map(refs.map((ref) => [ref, '']));
+
+		const known = select({ unburnedUnits: new Set([minted]), verifiedOutputs: verified(...utxos.map(utxoRef)) });
+		expect(known.eligible.map((u) => u.input.txHash)).toEqual(['b'.repeat(64), 'e'.repeat(64)]);
+		expect(known.excluded.get(`${'a'.repeat(64)}#0`)).toContain('minted inside the head');
+
+		// The node's UTxO view runs ahead of the replay: a token output the
+		// replay has not reached may come from a mint the tally has not seen.
+		const lagging = select({ unburnedUnits: new Set(), verifiedOutputs: verified(`${'e'.repeat(64)}#0`) });
+		expect(lagging.eligible.map((u) => u.input.txHash)).toEqual(['e'.repeat(64)]);
+		expect(lagging.excluded.get(`${'b'.repeat(64)}#0`)).toContain('not been checked');
+
+		expect(select(undefined).eligible.map((u) => u.input.txHash)).toEqual(['e'.repeat(64)]);
+	});
+
 	// A reference script is something other transactions point at; taking it out
 	// of the head would break them while leaving them looking intact.
 	it('refuses UTxOs carrying a reference script', () => {
 		const result = selectDecommittableUtxos({
 			utxos: [utxo('b'.repeat(64), 20_000_000n, { scriptRef: 'ref' }), utxo('c'.repeat(64), 20_000_000n)],
 			pendingIncrementRefs: NO_PENDING,
+			l2MintCheck: ALL_CHECKED,
 			drain: true,
 		});
 
@@ -120,6 +172,7 @@ describe('selectDecommittableUtxos', () => {
 		const result = selectDecommittableUtxos({
 			utxos: [payout, utxo('b'.repeat(64), 20_000_000n, { dataHash: 'd'.repeat(64) })],
 			pendingIncrementRefs: NO_PENDING,
+			l2MintCheck: ALL_CHECKED,
 			drain: true,
 		});
 
@@ -128,7 +181,12 @@ describe('selectDecommittableUtxos', () => {
 	});
 
 	it('reports nothing eligible for an empty wallet', () => {
-		const result = selectDecommittableUtxos({ utxos: [], pendingIncrementRefs: NO_PENDING, drain: false });
+		const result = selectDecommittableUtxos({
+			utxos: [],
+			pendingIncrementRefs: NO_PENDING,
+			l2MintCheck: ALL_CHECKED,
+			drain: false,
+		});
 
 		expect(result.eligible).toHaveLength(0);
 		expect(result.eligibleLovelace).toBe(0n);
@@ -138,6 +196,7 @@ describe('selectDecommittableUtxos', () => {
 		const result = selectDecommittableUtxos({
 			utxos: [utxo('a'.repeat(64), 20_000_000n), utxo('b'.repeat(64), 6_000_000n)],
 			pendingIncrementRefs: NO_PENDING,
+			l2MintCheck: ALL_CHECKED,
 			drain: false,
 		});
 
@@ -407,5 +466,73 @@ describe('requiredChangeLovelace', () => {
 				perAssetLovelace: PER_ASSET,
 			}),
 		).toBe(BASE + PER_ASSET);
+	});
+});
+
+describe('planLovelaceWithdrawal', () => {
+	const TOKEN = `${'c'.repeat(56)}746f6b656e`;
+	const tokenUtxo = (txHash: string, lovelace: bigint) =>
+		utxo(txHash, lovelace, {
+			amount: [
+				{ unit: 'lovelace', quantity: lovelace.toString() },
+				{ unit: TOKEN, quantity: '1' },
+			],
+		});
+	const plan = (eligible: UTxO[], amount: bigint) =>
+		planLovelaceWithdrawal({ eligible, amount, baseChangeLovelace: 2_000_000n, perAssetChangeLovelace: 500_000n });
+
+	it('takes an exact pure-ADA match whole', () => {
+		const exact = utxo('a'.repeat(64), 10_000_000n);
+		expect(plan([utxo('b'.repeat(64), 50_000_000n), exact], 10_000_000n)).toEqual({ kind: 'whole', inputs: [exact] });
+	});
+
+	it('takes pure-ADA inputs whole when they sum to the amount', () => {
+		const result = plan([utxo('a'.repeat(64), 6_000_000n), utxo('b'.repeat(64), 4_000_000n)], 10_000_000n);
+		expect(result.kind).toBe('whole');
+	});
+
+	// The audit finding: a token-bearing UTxO completed the lovelace sum and the
+	// whole-input shortcut carried its token out on an amount-only request.
+	it('never takes a token-bearing UTxO whole, even when the sum is exact', () => {
+		const withToken = tokenUtxo('a'.repeat(64), 6_000_000n);
+		const pure = utxo('b'.repeat(64), 4_000_000n);
+		const spare = utxo('d'.repeat(64), 5_000_000n);
+		const result = plan([withToken, pure, spare], 10_000_000n);
+		expect(result.kind).toBe('split');
+		if (result.kind !== 'split') return;
+		const covered = result.inputs.reduce((sum, input) => sum + BigInt(input.output.amount[0]!.quantity), 0n);
+		// Room for the amount plus a change output that keeps the token.
+		expect(covered).toBeGreaterThanOrEqual(10_000_000n + 2_500_000n);
+	});
+
+	it('refuses when no change can keep the token', () => {
+		const result = plan([tokenUtxo('a'.repeat(64), 6_000_000n), utxo('b'.repeat(64), 4_000_000n)], 10_000_000n);
+		expect(result).toEqual({ kind: 'remainder-too-small', remainder: 0n, coverHoldsAssets: true });
+	});
+
+	// A borrowed UTxO's own token also lands on the change, so its floor grows.
+	it('re-sizes the change floor for assets on borrowed inputs', () => {
+		const OTHER = `${'e'.repeat(56)}6f74686572`;
+		const withToken = tokenUtxo('a'.repeat(64), 10_000_000n);
+		const borrowedUtxo = (txHash: string) =>
+			utxo(txHash, 1_000_000n, {
+				amount: [
+					{ unit: 'lovelace', quantity: '1000000' },
+					{ unit: OTHER, quantity: '1' },
+				],
+			});
+		// Sized for one asset, pure ADA first: 10 + 1.6 + 1 = 12.6 ADA, which
+		// covers 10 + 2.5 but not 10 + 3 once the borrowed asset joins the change.
+		const spare = utxo('d'.repeat(64), 1_600_000n);
+		const result = plan([withToken, spare, borrowedUtxo('b'.repeat(64)), borrowedUtxo('f'.repeat(64))], 10_000_000n);
+		expect(result.kind).toBe('split');
+		if (result.kind !== 'split') return;
+		const covered = result.inputs.reduce((sum, input) => sum + BigInt(input.output.amount[0]!.quantity), 0n);
+		// Two assets stay behind: 2 ADA base plus 0.5 ADA each.
+		expect(covered).toBeGreaterThanOrEqual(10_000_000n + 3_000_000n);
+	});
+
+	it('reports a short balance', () => {
+		expect(plan([utxo('a'.repeat(64), 4_000_000n)], 10_000_000n)).toEqual({ kind: 'insufficient' });
 	});
 });

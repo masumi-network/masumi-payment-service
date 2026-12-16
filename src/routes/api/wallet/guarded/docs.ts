@@ -35,6 +35,7 @@ const recordExample = {
 	policyId: 'b'.repeat(56),
 	exchainWalletId: 'wal_01M3P5ZM0EP8R4NCQWS7TBWZFZ',
 	governedAsset: 'lovelace',
+	hydraPartyVkey: 'c'.repeat(64),
 	createdAt: new Date('2026-09-29T12:00:00Z'),
 	updatedAt: new Date('2026-09-29T12:00:00Z'),
 };

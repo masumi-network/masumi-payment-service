@@ -1,5 +1,5 @@
 import createHttpError from 'http-errors';
-import { BlockfrostProvider, resolvePaymentKeyHash, slotToBeginUnixTime } from '@meshsdk/core';
+import { resolvePaymentKeyHash, slotToBeginUnixTime } from '@meshsdk/core';
 import { GuardedHydraTransferDirection, GuardedHydraTransferStatus } from '@/generated/prisma/client';
 import { prisma } from '@masumi/payment-core/db';
 import { logger } from '@masumi/payment-core/logger';
@@ -9,6 +9,7 @@ import { HydraTransportAmbiguousError } from '@/lib/hydra/hydra/errors';
 import { assertNodeReadyForDeposit } from '@/routes/api/hydra/head';
 import { convertNetwork } from '@/utils/converter/network-convert';
 import { resolveHydraL2EvidenceSlotConfig } from '@/utils/hydra/l2-slot-context';
+import { getCachedBlockfrostProvider } from '@/utils/mesh-cost-model-sync';
 import { findGuardedWalletInHead } from './location';
 import {
 	assertHotWalletIdle,
@@ -58,7 +59,7 @@ export async function prepareGuardedDeposit(input: { hotWalletId: string; hydraH
 		throw createHttpError(409, 'The derived wallet script differs from the attached guarded wallet');
 	}
 
-	const l1 = new BlockfrostProvider(rpcApiKey);
+	const l1 = getCachedBlockfrostProvider(rpcApiKey);
 	let draft: Awaited<ReturnType<typeof draftAndValidateHydraCommit>>;
 	try {
 		draft = await draftAndValidateHydraCommit({

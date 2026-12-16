@@ -21,35 +21,42 @@ import { HydraHeadStatus } from '@/generated/prisma/client';
 import { hydraAuthHeaders } from './auth';
 import { Connection } from './connection';
 import { HydraProtocolError, HydraTransportError } from './errors';
+import { assertL2TxWithinMaxSize } from './l2-tx-size';
+import { awaitChainSyncedForInit, initCommand } from './node-chain-sync';
 import { ConfirmedTransactionLedger } from './node-confirmed-ledger';
-import { readVerifiedCurrentOutput } from './node-current-output';
+import { isVerifiedPendingCommitOutput, readFinalSnapshot, readVerifiedCurrentOutput } from './node-current-output';
+import { readCurrentClosedSnapshot } from './node-current-output';
 import {
 	HydraCommandOptions,
+	assertTxConfirmationPolling,
 	awaitHydraTxConfirmation,
-	prepareNewTxCommand,
-	sendHydraCommandAndWait,
+	isAwaitingPostChainTx,
+	newTxCommand,
+	sendVerifiedHydraCommand,
 } from './node-command-channel';
+import type { ClosedHeadFacts } from './head-output-tx';
 import {
 	buildHydraCommitRequest,
+	fetchHydraClosedHeadFacts,
 	fetchHydraHeadOutputTxId,
 	fetchHydraPendingDecommitRefs,
 	fetchHydraProtocolParameters,
 	fetchHydraRawCostModels,
 	fetchHydraSnapshotUTxO,
 } from './node-control-queries';
-import { resolveNodeFanoutReference, resolveNodeFanoutReferences } from './node-fanout-references';
+import * as fanoutReferences from './node-fanout-references';
 import {
 	assertExpectedFrameHeadId,
 	createUnsupportedPersistenceRotationError,
 	isEventLogRotatedFrame,
 	protocolErrorToString,
-	stringMapsEqual,
 } from './node-frames';
-import { HydraHistoryReplay, type HistoryReplayHost } from './node-history-replay';
+import { HydraHistoryReplay } from './node-history-replay';
+import type { HistoryReplayHost } from './node-history-replay-host';
 import { HydraHttpClient } from './node-http';
 import {
-	LIVE_SESSION_READY_EVENT,
 	LIVE_SESSION_REJECTED_EVENT,
+	waitForLiveSessionReady,
 	LiveFrameProcessor,
 	type LiveFrameHost,
 } from './node-live-frames';
@@ -61,8 +68,12 @@ import {
 	validateHydraNodeLimits,
 } from './node-api';
 import { withHistorySetting } from './node-url';
-import { canonicalHydraHeadIdSchema, finalizedUtxoOf, headIsFinalizedMessageSchema } from './schemas';
-import { serializeHydraSnapshotOutput, type VerifiedHydraFanoutReference } from './snapshot-verification';
+import type { L2MintCheck } from './l2-mint-tally';
+import { FinalizedFanoutState, type FinalizedFanoutBindingInput } from './node-finalized-fanout';
+import type { HydraFanoutRemainingUtxo } from './fanout-head-state';
+import * as settlementCommands from './node-settlement-commands';
+import { canonicalHydraHeadIdSchema } from './schemas';
+import type { VerifiedHydraFanoutReference } from './snapshot-verification';
 import { HydraConfirmedTransaction, HydraNodeEvent, HydraTransaction } from './types';
 
 export type { HydraHeadClock, HydraNodeClientConfig, HydraRawCostModels, IHydraNode } from './node-api';
@@ -93,11 +104,11 @@ export class HydraNode extends EventEmitter {
 	 * a snapshot forming, not a request/response round trip.
 	 *
 	 * Exceeding it is not a failure but `HydraTransportAmbiguousError`, and the
-	 * reservation then stays Pending and held. Recovery does NOT settle it on
-	 * its own: `reportExpiredL2Reservations` reports an expired reservation
-	 * without releasing it. A node rejection is also insufficient proof that
-	 * the body was never accepted. A timed-out body waits for reconciliation,
-	 * and the wallet lease stays held until
+	 * reservation then stays Pending and held. `reportExpiredL2Reservations`
+	 * releases it only on the input proof (every input unspent in a verified
+	 * snapshot newer than the node's own post-expiry snapshot). A node rejection
+	 * is insufficient proof that the body was never accepted. Until that proof
+	 * holds, the body waits for reconciliation and the wallet lease stays held until
 	 * then. Raising this holds that lease open longer; lowering it sends bodies
 	 * to reconciliation that would have confirmed on their own.
 	 */
@@ -131,8 +142,7 @@ export class HydraNode extends EventEmitter {
 	private _connectPromise: Promise<void> | undefined;
 	private _expectedHeadId: string | undefined;
 	private readonly _trustLocalNodeSnapshotMetadata: boolean;
-	/** Shared between live and replay sightings; they must never disagree. */
-	private _finalizedFanoutOutputs: Map<string, string> | undefined;
+	private readonly _finalizedFanout = new FinalizedFanoutState();
 	private readonly _connectTimeoutMs: number;
 	private readonly _commandTimeoutMs: number;
 
@@ -149,12 +159,13 @@ export class HydraNode extends EventEmitter {
 		super();
 		this._httpUrl = config.httpUrl;
 		this._wsUrl = config.wsUrl ?? config.httpUrl.replace('http://', 'ws://').replace('https://', 'wss://');
-		// Dedicated evidence-only history socket: replay must never feed lifecycle
-		// status or command listeners, which could regress head state or stampede
-		// handlers out of order. Construct the live socket last so existing test
+		const { authToken: token, guardHostDestination: guardHost } = config;
+		// Evidence-only history socket: replay never feeds lifecycle status or command
+		// listeners (they could regress head state or run handlers out of order), except
+		// its verdict on a held headless Idle. Build the live socket last so test
 		// harnesses that capture the latest Connection still exercise live events.
-		this._historyConnection = new Connection(withHistorySetting(this._wsUrl, true), config.authToken);
-		this._connection = new Connection(withHistorySetting(this._wsUrl, false), config.authToken);
+		this._historyConnection = new Connection(withHistorySetting(this._wsUrl, true), token, guardHost);
+		this._connection = new Connection(withHistorySetting(this._wsUrl, false), token, guardHost);
 		this._connectTimeoutMs = config.connectTimeoutMs ?? HydraNode.CONNECTION_TIMEOUT_MS;
 		this._commandTimeoutMs = config.commandTimeoutMs ?? HydraNode.COMMAND_RESPONSE_TIMEOUT_MS;
 		const httpTimeoutMs = config.httpTimeoutMs ?? HydraNode.HTTP_TIMEOUT_MS;
@@ -178,17 +189,18 @@ export class HydraNode extends EventEmitter {
 			httpUrl: this._httpUrl,
 			authHeaders: hydraAuthHeaders(config.authToken),
 			timeoutMs: httpTimeoutMs,
+			guardHostDestination: guardHost,
 		});
 		this._ledger = new ConfirmedTransactionLedger({
 			maxUnreconciledTransactions,
 			maxRetainedTransactionCborBytes,
 			reconciledHistoryCursor: config.reconciledHistoryCursor,
+			retainConfirmedTransactions: config.retainConfirmedTransactions,
 		});
 		this._live = new LiveFrameProcessor(this.liveFrameHost(), this);
-		this._replay = new HydraHistoryReplay(this._historyConnection, this._ledger, this.replayHost());
+		this._replay = new HydraHistoryReplay(this._historyConnection, this._ledger, this.replayHost(config));
 		if (config.expectedHeadId) this.pinExpectedHeadId(config.expectedHeadId);
 	}
-
 	/**
 	 * The seams the two frame processors reach shared session state through.
 	 * Getters proxy live fields — both must always see the current pinned head
@@ -211,18 +223,24 @@ export class HydraNode extends EventEmitter {
 			bindSnapshotPartyOrder: (message) => this.bindSnapshotPartyOrder(message),
 			verifyGreetingsPartyIdentity: (message) => this._partyIdentity.verifyGreetingsPartyIdentity(message),
 			recordFinalizedFanout: (message) => this.recordFinalizedFanout(message),
-			clearFinalizedFanout: () => {
-				this._finalizedFanoutOutputs = undefined;
+			clearFinalizedFanout: () => this._finalizedFanout.clear(),
+			finalizedHeadProven: () => this.finalizedHeadProven(),
+			finalizedSnapshotNumber: () => this._replay.finalizedSnapshotNumber,
+			rereadHistory: (reason = 'Live Greetings is Idle; replaying the history') => {
+				// Still failed only under the rotation latch, which ends the session.
+				if (!this._replay.isFailed) this.restartHistoryReplay(reason);
 			},
+			historyOpenCount: () => this._historyConnection.openCount,
 			setNetworkConnected: (connected) => {
 				this._liveNetworkConnected = connected;
 			},
 			onRotationError: (error) => this._replay.fail(error),
 			invalidateLiveConnection: (error) => this._connection.invalidate(error),
+			isAwaitingPostChainTx: (failure) => isAwaitingPostChainTx(this._connection, failure),
 		};
 	}
 
-	private replayHost(): HistoryReplayHost {
+	private replayHost(config: HydraNodeClientConfig): HistoryReplayHost {
 		// eslint-disable-next-line @typescript-eslint/no-this-alias
 		const self = this;
 		return {
@@ -230,6 +248,7 @@ export class HydraNode extends EventEmitter {
 				return self._expectedHeadId;
 			},
 			trustLocalNodeSnapshotMetadata: this._trustLocalNodeSnapshotMetadata,
+			computeSnapshotAccumulator: config.computeSnapshotAccumulator,
 			get persistenceRotationError(): HydraProtocolError | undefined {
 				return self._unsupportedPersistenceRotationError;
 			},
@@ -243,11 +262,15 @@ export class HydraNode extends EventEmitter {
 				this._replayedNetworkConnected = connected;
 			},
 			recordFinalizedFanout: (message) => this.recordFinalizedFanout(message),
+			onIdleWithoutFinalization: () => this._live.settleHeadlessIdle('rolled-back'),
+			onPassClosed: () => this._live.settleHeadlessIdle(this.finalizedHeadProven() ? 'finalized' : 'disagrees'),
 			rememberReplayedDeposit: (data) => this._live.rememberReplayedDeposit(data),
 			rememberReplayedDecommit: (data) => this._live.rememberReplayedDecommit(data),
 			emitTxConfirmed: (txId, transaction) => {
 				this.emit(HydraNodeEvent.TxConfirmed, txId, transaction);
 			},
+			persistVerifiedSnapshot: config.persistVerifiedSnapshot,
+			reportL2MintOutstanding: (incident) => this.emit(HydraNodeEvent.L2MintOutstanding, incident),
 			onProtocolDrift: (description) => {
 				this.emit(HydraNodeEvent.ProtocolDriftDetected, description);
 			},
@@ -292,7 +315,7 @@ export class HydraNode extends EventEmitter {
 		// Provider construction can call connect() again before Greetings changes
 		// the protocol status. Keep transport startup independent from head status.
 		if (this._connectPromise) return this._connectPromise;
-		if (this._connectionsStarted && this._connection.isOpen() && this._live.isLiveSessionReady()) {
+		if (this._connectionsStarted && this._connection.isOpen() && this._live.isConnectSettled()) {
 			return Promise.resolve();
 		}
 		this._connectionsStarted = true;
@@ -322,34 +345,7 @@ export class HydraNode extends EventEmitter {
 	}
 
 	private waitForPinnedLiveSession(): Promise<void> {
-		if (this._live.isLiveSessionReady()) return Promise.resolve();
-
-		return new Promise<void>((resolve, reject) => {
-			const cleanup = () => {
-				clearTimeout(timeout);
-				this.removeListener(LIVE_SESSION_READY_EVENT, handleReady);
-				this.removeListener(LIVE_SESSION_REJECTED_EVENT, handleRejected);
-			};
-			const handleReady = () => {
-				cleanup();
-				resolve();
-			};
-			const handleRejected = (error: unknown) => {
-				cleanup();
-				reject(
-					error instanceof Error ? error : new HydraProtocolError('Hydra live session identity verification failed'),
-				);
-			};
-			const timeout = setTimeout(() => {
-				handleRejected(
-					new HydraTransportError(
-						`Hydra websocket did not provide a matching identity-bearing Greetings within ${this._connectTimeoutMs}ms`,
-					),
-				);
-			}, this._connectTimeoutMs);
-			this.on(LIVE_SESSION_READY_EVENT, handleReady);
-			this.on(LIVE_SESSION_REJECTED_EVENT, handleRejected);
-		});
+		return waitForLiveSessionReady(this, () => this._live.isConnectSettled(), this._connectTimeoutMs);
 	}
 
 	private assertPersistenceReplayIsSupported(message: unknown): void {
@@ -386,25 +382,19 @@ export class HydraNode extends EventEmitter {
 		assertExpectedFrameHeadId(message, this._expectedHeadId);
 	}
 
-	private bindSnapshotPartyOrder(message: unknown): void {
-		this._partyIdentity.bindSnapshotPartyOrder(message, (parsed) => this.assertExpectedHeadId(parsed));
+	private recordFinalizedFanout(message: unknown): void {
+		this._finalizedFanout.record(message, (parsed) => this.assertExpectedHeadId(parsed));
 	}
 
-	/**
-	 * Record the finalized L1 fanout output map, from live frame or replay
-	 * alike. Both sockets can report it; they must never disagree.
-	 */
-	private recordFinalizedFanout(message: unknown): void {
-		const parsedMessage = headIsFinalizedMessageSchema.parse(message);
-		this.assertExpectedHeadId(parsedMessage);
-		const fanoutOutputs = new Map<string, string>();
-		for (const [reference, output] of Object.entries(finalizedUtxoOf(parsedMessage))) {
-			fanoutOutputs.set(reference.toLowerCase(), serializeHydraSnapshotOutput(output));
-		}
-		if (this._finalizedFanoutOutputs && !stringMapsEqual(this._finalizedFanoutOutputs, fanoutOutputs)) {
-			throw new HydraProtocolError('Hydra history equivocated on the finalized L1 fanout output map');
-		}
-		this._finalizedFanoutOutputs = fanoutOutputs;
+	/** The shared map alone is not proof: it survives a pass that later failed. */
+	private finalizedHeadProven(): boolean {
+		const headId = this._expectedHeadId;
+		if (headId == null || this._finalizedFanout.headId !== headId) return false;
+		return this._live.status === HydraHeadStatus.Final || this._replay.finalizedHeadId === headId;
+	}
+
+	private bindSnapshotPartyOrder(message: unknown): void {
+		this._partyIdentity.bindSnapshotPartyOrder(message, (parsed) => this.assertExpectedHeadId(parsed));
 	}
 
 	get hasPendingIncrement(): boolean {
@@ -413,6 +403,11 @@ export class HydraNode extends EventEmitter {
 
 	get pendingIncrementUtxoRefs(): ReadonlySet<string> {
 		return this._live.pendingIncrementUtxoRefs;
+	}
+
+	/** Unburned L2 mints as of the replay's verified snapshot; undefined until replay completes. See `l2-mint-tally`. */
+	get l2MintCheck(): L2MintCheck | undefined {
+		return this._replay.l2MintCheck;
 	}
 
 	get headClock(): HydraHeadClock | undefined {
@@ -434,7 +429,28 @@ export class HydraNode extends EventEmitter {
 		return readVerifiedCurrentOutput(this.hasVerifiedPinnedSessions, this._live.status, this._replay.verifiedSnapshot, reference, expectedSnapshotNumber);
 	}
 
-	/** Both evidence sockets have authenticated the same explicitly pinned head. */
+	/** The verified snapshot still holds this output as an unfolded deposit; see `isVerifiedPendingCommitOutput`. */
+	isVerifiedPendingCommitOutput(reference: string, expectedSnapshotNumber: bigint): boolean {
+		// prettier-ignore
+		return isVerifiedPendingCommitOutput(this.hasVerifiedPinnedSessions, this._live.status, this._replay.verifiedSnapshot, reference, expectedSnapshotNumber);
+	}
+
+	/** Newest replay-verified snapshot number. Snapshot confirmations never advance `HydraHead.latestSnapshotNumber`. */
+	get verifiedSnapshotNumber(): bigint | undefined {
+		const snapshot = this._replay.verifiedSnapshot;
+		return this.hasVerifiedPinnedSessions && snapshot ? BigInt(snapshot.number) : undefined;
+	}
+
+	/** Newest snapshot a close or contest put on chain, on the same trust as `verifiedSnapshotNumber`. */
+	get closedSnapshotNumber(): bigint | undefined {
+		return readCurrentClosedSnapshot(
+			this.hasVerifiedPinnedSessions,
+			this._replay.closedSnapshotNumber,
+			this._live.lastClosedSnapshotNumber,
+		);
+	}
+
+	/** Both evidence sockets have authenticated the same pinned head; never while a headless Idle is held. */
 	get hasVerifiedPinnedSessions(): boolean {
 		return (
 			this._unsupportedPersistenceRotationError == null &&
@@ -462,31 +478,42 @@ export class HydraNode extends EventEmitter {
 		expectedSnapshotNumber: number,
 	): VerifiedHydraFanoutReference | null {
 		const context = this.fanoutResolutionContext(expectedSnapshotNumber);
-		if (!context) return null;
-		return resolveNodeFanoutReference(context, hydraReference);
+		return context ? fanoutReferences.resolveNodeFanoutReference(context, hydraReference) : null;
 	}
 
 	getVerifiedFanoutReferences(expectedSnapshotNumber: number): VerifiedHydraFanoutReference[] | null {
 		const context = this.fanoutResolutionContext(expectedSnapshotNumber);
-		if (!context) return null;
-		return resolveNodeFanoutReferences(context);
+		return context ? fanoutReferences.resolveNodeFanoutReferences(context) : null;
+	}
+
+	/** Spendable output bytes in the final snapshot this head fanned out; see `readFinalSnapshotOutput`. */
+	getVerifiedFinalOutput(reference: string, expectedSnapshotNumber: number): string | null {
+		const context = this.fanoutResolutionContext(expectedSnapshotNumber);
+		return context ? fanoutReferences.readFinalSnapshotOutput(context, reference) : null;
+	}
+
+	getFinalizedFanoutBindingInput(expectedSnapshotNumber: number): FinalizedFanoutBindingInput | null {
+		const verifiedSnapshot = this.finalSnapshot(expectedSnapshotNumber);
+		return verifiedSnapshot ? this._finalizedFanout.bindingInput(verifiedSnapshot) : null;
+	}
+
+	adoptFinalizedFanoutL1Binding(expectedSnapshotNumber: number, bound: ReadonlyMap<string, string>): boolean {
+		const verifiedSnapshot = this.finalSnapshot(expectedSnapshotNumber);
+		return verifiedSnapshot ? this._finalizedFanout.adoptL1Binding(verifiedSnapshot, bound) : false;
+	}
+
+	private finalSnapshot(expectedSnapshotNumber: number) {
+		// prettier-ignore
+		return readFinalSnapshot(this.hasVerifiedPinnedSessions, this._live.status, this._replay.verifiedSnapshot, expectedSnapshotNumber);
 	}
 
 	private fanoutResolutionContext(expectedSnapshotNumber: number) {
-		const verifiedSnapshot = this._replay.verifiedSnapshot;
-		if (
-			!this.hasVerifiedPinnedSessions ||
-			this._live.status !== HydraHeadStatus.Final ||
-			!Number.isSafeInteger(expectedSnapshotNumber) ||
-			expectedSnapshotNumber < 0 ||
-			verifiedSnapshot?.number !== expectedSnapshotNumber ||
-			this._finalizedFanoutOutputs == null
-		) {
-			return null;
-		}
+		const verifiedSnapshot = this.finalSnapshot(expectedSnapshotNumber);
+		const finalizedFanoutOutputs = verifiedSnapshot && this._finalizedFanout.l1Outputs(verifiedSnapshot);
+		if (!verifiedSnapshot || !finalizedFanoutOutputs) return null;
 		return {
 			verifiedSnapshot,
-			finalizedFanoutOutputs: this._finalizedFanoutOutputs,
+			finalizedFanoutOutputs,
 			getConfirmedTransaction: (txHash: string) => this.getConfirmedTransaction(txHash),
 		};
 	}
@@ -496,16 +523,16 @@ export class HydraNode extends EventEmitter {
 	}
 
 	private sendCommandAndWait(options: HydraCommandOptions): Promise<void> {
-		if (this._unsupportedPersistenceRotationError) {
-			return Promise.reject(this._unsupportedPersistenceRotationError);
-		}
-		if (!this._live.isLiveSessionReady()) {
-			return Promise.reject(new HydraTransportError('Hydra live session identity has not been verified'));
-		}
-		return sendHydraCommandAndWait(this._connection, this._expectedHeadId, options);
+		return sendVerifiedHydraCommand(
+			this._connection,
+			this._expectedHeadId,
+			options,
+			this._unsupportedPersistenceRotationError,
+			this._live.isLiveSessionReady(),
+		);
 	}
 
-	async init(timeoutMs: number = HydraNode.INIT_OBSERVE_TIMEOUT_MS) {
+	async init(timeoutMs: number = HydraNode.INIT_OBSERVE_TIMEOUT_MS, dispatch?: () => Promise<void>) {
 		// The head may already be initializing or open (e.g. on reconnect, or
 		// when hydra-node transitions past Initializing before we observe it).
 		// The node may compact old lifecycle messages even when transaction
@@ -515,35 +542,20 @@ export class HydraNode extends EventEmitter {
 			return;
 		}
 
-		// A node that is behind the chain does not refuse Init — it parks it
-		// (`WaitOnNodeInSync`), to be released on `NodeSynced`. Observed live
-		// 2026-09-07 on preprod: Init handed to a node whose Greetings said
-		// `CatchingUp`, `NodeSynced` 49s later, then nothing at all — no InitTx
-		// posted, no `PostTxOnChainFailed`, no frame — until the observe timeout
-		// raised an ambiguous error for a transaction that had never existed.
-		// So a node that has positively said it is behind is waited out first.
-		// Unknown sync state (no Greetings yet) sends as before: only a reported
-		// "behind" holds, and holding on silence would stall every fresh socket.
-		//
+		// A node that said it is behind is waited out first; see `awaitChainSyncedForInit`.
 		// Guarded rather than awaited unconditionally: an `await` on an
 		// already-resolved promise still yields a microtask, and callers rely on
 		// Init reaching the socket in the same synchronous turn as the call.
 		if (this._live.chainSynced === false) {
-			await this.awaitChainSyncedForInit();
+			await awaitChainSyncedForInit({
+				isChainSynced: () => this._live.chainSynced,
+				headId: this._expectedHeadId,
+				waitMs: HydraNode.INIT_SYNC_WAIT_MS,
+				pollMs: HydraNode.INIT_SYNC_POLL_MS,
+			});
 		}
 
-		return await this.sendCommandAndWait({
-			command: 'Init',
-			payload: { tag: 'Init' },
-			timeoutMs,
-			timeoutMessage: `Head did not reach Initializing within ${Math.round(
-				timeoutMs / 1000,
-			)}s of Init; reconcile the possibly submitted InitTx before retrying`,
-			isComplete: (message) =>
-				message.tag === 'HeadIsInitializing' ||
-				message.tag === 'HeadIsOpen' ||
-				(message.tag === 'Greetings' && (message.headStatus === 'Initializing' || message.headStatus === 'Open')),
-		});
+		return await this.sendCommandAndWait({ ...initCommand(timeoutMs), ...(dispatch ? { dispatch } : {}) });
 	}
 
 	async commit(utxos: UTxO[] = [], blueprintTx?: string | null) {
@@ -560,9 +572,11 @@ export class HydraNode extends EventEmitter {
 	 * Every output leaves — there is no change staying behind — so a partial
 	 * withdrawal has to split the amount off inside the head first. A 200 here
 	 * means the node accepted the request, not that the head agreed: that arrives
-	 * later as DecommitApproved, or does not, as DecommitInvalid.
+	 * later as DecommitApproved. DecommitInvalid is also broadcast for peer
+	 * submissions, so it cannot identify the outcome of this request.
 	 */
 	async decommit(transaction: HydraTransaction) {
+		assertL2TxWithinMaxSize(transaction.cborHex);
 		return await this.post('/decommit', transaction);
 	}
 
@@ -577,8 +591,15 @@ export class HydraNode extends EventEmitter {
 		return await fetchHydraHeadOutputTxId(this, headIdentifier);
 	}
 
+	/** See `fetchHydraClosedHeadFacts`: the deadline a missed close left unrecorded. */
+	async fetchClosedHeadFacts(): Promise<ClosedHeadFacts | undefined> {
+		const headIdentifier = this._expectedHeadId ?? this._live.liveSessionHeadId;
+		if (!headIdentifier) return undefined;
+		return await fetchHydraClosedHeadFacts(this, headIdentifier);
+	}
+
 	/** See `fetchHydraPendingDecommitRefs`: output refs still awaiting L1 decommit. */
-	async fetchPendingDecommitRefs(): Promise<string[]> {
+	async fetchPendingDecommitRefs(): Promise<string[] | undefined> {
 		return await fetchHydraPendingDecommitRefs(this);
 	}
 
@@ -591,51 +612,27 @@ export class HydraNode extends EventEmitter {
 	}
 
 	async newTx(transaction: HydraTransaction) {
-		const { txHash, commandTransaction } = prepareNewTxCommand(transaction);
-		await this.sendCommandAndWait({
-			command: 'NewTx',
-			payload: { tag: 'NewTx', transaction: commandTransaction },
-			timeoutMs: this._commandTimeoutMs,
-			transactionHash: txHash,
-			timeoutMessage: `Hydra did not report an outcome for transaction ${txHash} within ${this._commandTimeoutMs}ms`,
-			isComplete: (message) => message.tag === 'TxValid' && message.transactionId === txHash,
-		});
+		const { txHash, command } = newTxCommand(transaction, this._commandTimeoutMs);
+		await this.sendCommandAndWait(command);
 		return txHash;
 	}
 
-	/**
-	 * Whether the node says it is caught up with its chain, or `undefined` if
-	 * it has not said. See `LiveFrameProcessor.chainSynced`.
-	 */
+	/** Node chain sync status, or `undefined` before its first report. */
 	isChainSynced(): boolean | undefined {
 		return this._live.chainSynced;
 	}
 
 	/**
-	 * Hold until a node that reported itself behind the chain reports synced.
-	 * Resolves at once when the state is synced or unknown. Rejects as a
-	 * transport error — the command was never sent, so there is nothing to
-	 * reconcile — if the node is still behind after `INIT_SYNC_WAIT_MS`.
+	 * Drop the history socket so a fresh pass replays the log and re-earns the
+	 * confirmed-transaction evidence. The replacement socket reconnects on the
+	 * first backoff step; already verified evidence is kept.
 	 */
-	private async awaitChainSyncedForInit(): Promise<void> {
-		logger.info('[HydraNode] Node reports it is catching up; holding Init until it is synced', {
-			headId: this._expectedHeadId,
-		});
-		const deadline = Date.now() + HydraNode.INIT_SYNC_WAIT_MS;
-		while (this._live.chainSynced === false) {
-			if (Date.now() >= deadline) {
-				throw new HydraTransportError(
-					`Init not sent: hydra-node still reports it is behind the chain after ${Math.round(
-						HydraNode.INIT_SYNC_WAIT_MS / 1000,
-					)}s; retry once it reports synced`,
-				);
-			}
-			await new Promise((resolve) => setTimeout(resolve, HydraNode.INIT_SYNC_POLL_MS));
-		}
+	restartHistoryReplay(reason: string): void {
+		this._historyConnection.restart(new HydraTransportError(reason));
 	}
 
 	isTxConfirmed(txHash: string): boolean {
-		return this._ledger.hasConfirmed(txHash);
+		return !this._live.isEvidenceHeld && this._ledger.hasConfirmed(txHash);
 	}
 
 	getConfirmedTransaction(txHash: string): HydraConfirmedTransaction | null {
@@ -653,7 +650,13 @@ export class HydraNode extends EventEmitter {
 		// accumulator verification, and a consecutive signed-state transition. It is
 		// safe to durably drain a bounded page before the terminal Greetings marker;
 		// destructive/live-tip inference remains separately gated on a complete pass.
+		// Not while a headless Idle is held, a live socket close included: a
+		// rollback verdict must close its admission gate before any of this
+		// applies. That [] means held, not drained. Paths that act on an empty
+		// queue are gated on hasVerifiedPinnedSessions (false while held), except
+		// the reconcile loop's stall-marker clear, which only an operator reads.
 		if (this._expectedHeadId == null || this._unsupportedPersistenceRotationError) return [];
+		if (this._live.isEvidenceHeld) return [];
 		return this._ledger.getUnreconciledSorted();
 	}
 
@@ -672,22 +675,17 @@ export class HydraNode extends EventEmitter {
 		this._live.resetOnDisconnect();
 		this._replay.resetPass();
 		this._ledger.clear();
-		this._finalizedFanoutOutputs = undefined;
+		this._finalizedFanout.clear();
 		this._replay.setErrorToRotationLatch();
 		this._connectionsStarted = false;
 	}
 
 	async awaitTx(txHash: string, checkInterval: number = 1000, timeoutMs: number = this._commandTimeoutMs) {
-		if (!Number.isSafeInteger(checkInterval) || checkInterval <= 0) {
-			throw new HydraProtocolError('Hydra confirmation polling interval must be a positive safe integer');
-		}
-		if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0) {
-			throw new HydraProtocolError('Hydra confirmation timeout must be a positive safe integer');
-		}
-		if (this._ledger.hasConfirmed(txHash)) return true;
+		assertTxConfirmationPolling(checkInterval, timeoutMs);
+		if (this.isTxConfirmed(txHash)) return true;
 		return await awaitHydraTxConfirmation({
 			connections: [this._connection, this._historyConnection],
-			hasConfirmed: (hash) => this._ledger.hasConfirmed(hash),
+			hasConfirmed: (hash) => this.isTxConfirmed(hash),
 			txHash,
 			checkIntervalMs: checkInterval,
 			timeoutMs,
@@ -695,23 +693,16 @@ export class HydraNode extends EventEmitter {
 	}
 
 	async close() {
-		return await this.sendCommandAndWait({
-			command: 'Close',
-			payload: { tag: 'Close' },
-			timeoutMs: HydraNode.LIFECYCLE_RESPONSE_TIMEOUT_MS,
-			timeoutMessage: 'Hydra Close outcome was not observed before the lifecycle deadline',
-			isComplete: (message) => message.tag === 'HeadIsClosed',
-		});
+		return await this.sendCommandAndWait(settlementCommands.closeCommand(HydraNode.LIFECYCLE_RESPONSE_TIMEOUT_MS));
 	}
 
 	async fanout() {
-		return await this.sendCommandAndWait({
-			command: 'Fanout',
-			payload: { tag: 'Fanout' },
-			timeoutMs: HydraNode.LIFECYCLE_RESPONSE_TIMEOUT_MS,
-			timeoutMessage: 'Hydra Fanout outcome was not observed before the lifecycle deadline',
-			isComplete: (message) => message.tag === 'HeadIsFinalized',
-		});
+		return await this.sendCommandAndWait(settlementCommands.fanoutCommand(HydraNode.LIFECYCLE_RESPONSE_TIMEOUT_MS));
+	}
+
+	async partialFanout(selection: HydraFanoutRemainingUtxo) {
+		const timeoutMs = HydraNode.LIFECYCLE_RESPONSE_TIMEOUT_MS;
+		return await this.sendCommandAndWait(settlementCommands.partialFanoutCommand(selection, timeoutMs));
 	}
 
 	async get<T = unknown>(url: string): Promise<T> {

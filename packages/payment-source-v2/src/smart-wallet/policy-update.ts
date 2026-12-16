@@ -5,14 +5,15 @@
 // signature and the continuing output (spend.ak `update_is_valid`), so every rule
 // that keeps the wallet usable afterwards is checked here, before anything is built.
 import {
-	BlockfrostProvider,
 	MeshTxBuilder,
 	resolvePaymentKeyHash,
 	resolveTxHash,
 	type Asset,
+	type BlockfrostProvider,
 	type UTxO,
 } from '@meshsdk/core';
-import { withMeshCostModelLock } from '@/utils/mesh-cost-model-sync';
+import { getCachedBlockfrostProvider, withMeshCostModelLock } from '@/utils/mesh-cost-model-sync';
+import { asV2Provider } from '../services/provider-cast';
 import {
 	deriveTotalCollateral,
 	getSpendableWalletUtxos,
@@ -244,7 +245,7 @@ export async function prepareOwnerPolicyUpdate(params: {
 	isRegisteredWithExchain: boolean;
 }): Promise<{ unsignedTx: string; txHash: string; walletUtxoRef: string; script: SmartWalletScript }> {
 	const script = loadSmartWalletScript(params.wallet);
-	const provider = new BlockfrostProvider(params.rpcApiKey);
+	const provider = asV2Provider(getCachedBlockfrostProvider(params.rpcApiKey));
 	const walletUtxo = await fetchWalletUtxo(provider, script, params.wallet.stateTokenName);
 	const plan = planPolicyUpdate({
 		datum: readWalletDatum(walletUtxo),

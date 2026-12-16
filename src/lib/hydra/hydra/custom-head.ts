@@ -1,6 +1,7 @@
 import type { UTxO } from '@meshsdk/core';
 import { HydraHead } from './head';
 import { HydraNode } from './node';
+import type { HydraFanoutRemainingUtxo } from './fanout-head-state';
 import { HydraTransaction, HydraHeadEvent, HydraNodeEvent, HydraNodeConfig, StatusChangeData } from './types';
 import { HydraTransportError } from './errors';
 
@@ -37,6 +38,9 @@ export class CustomHydraHead extends HydraHead<HydraNode> {
 				// headers separately. Copying the config field by field is what made
 				// that possible; the omission is invisible at the call site.
 				authToken: nodeConfig.authToken,
+				guardHostDestination: nodeConfig.guardHostDestination,
+				computeSnapshotAccumulator: nodeConfig.computeSnapshotAccumulator,
+				persistVerifiedSnapshot: nodeConfig.persistVerifiedSnapshot,
 			});
 			this._nodes[nodeConfig.walletId] = node;
 			this._connected[nodeConfig.walletId] = false;
@@ -50,12 +54,12 @@ export class CustomHydraHead extends HydraHead<HydraNode> {
 		});
 	}
 
-	async init(timeoutMs?: number): Promise<void> {
+	async init(timeoutMs?: number, dispatch?: () => Promise<void>): Promise<void> {
 		this.assertMutationAllowed();
 		if (!this.mainNodeConnected) {
 			throw new Error('Main node not connected');
 		}
-		await this.mainNode.init(timeoutMs);
+		await this.mainNode.init(timeoutMs, dispatch);
 	}
 
 	async commit(
@@ -85,6 +89,11 @@ export class CustomHydraHead extends HydraHead<HydraNode> {
 	async fanout(): Promise<void> {
 		this.assertMutationAllowed();
 		await this.mainNode.fanout();
+	}
+
+	async partialFanout(selection: HydraFanoutRemainingUtxo): Promise<void> {
+		this.assertMutationAllowed();
+		await this.mainNode.partialFanout(selection);
 	}
 
 	async cardanoTransaction(transaction: HydraTransaction, participant?: string | null): Promise<unknown> {

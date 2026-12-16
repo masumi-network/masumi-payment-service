@@ -49,7 +49,7 @@ beforeEach(() => {
 		Secret: { encryptedMnemonic: 'enc' },
 		PaymentSource: { network: 'Preprod', PaymentSourceConfig: { rpcProviderApiKey: 'bf' } },
 	});
-	mockClaim.mockResolvedValue(undefined);
+	mockClaim.mockResolvedValue('claim-1');
 	mockRelease.mockResolvedValue(undefined);
 	mockRecoverOnL1.mockImplementation(async (input) => {
 		await (input as { onSigned: OnSigned }).onSigned({ txHash: RECOVER, validUntilMs: VALID_UNTIL });
@@ -82,7 +82,7 @@ describe('recoverDepositWithoutNode', () => {
 		await recoverDepositWithoutNode(params);
 		await jest.advanceTimersByTimeAsync(15_000);
 		expect(mockLookup).toHaveBeenCalledWith(expect.objectContaining({ txHash: RECOVER }));
-		expect(mockRelease).toHaveBeenCalledWith('hw-1');
+		expect(mockRelease).toHaveBeenCalledWith('hw-1', 'claim-1');
 	});
 
 	it('releases the wallet once an unconfirmed recover has expired', async () => {
@@ -91,19 +91,19 @@ describe('recoverDepositWithoutNode', () => {
 		await jest.advanceTimersByTimeAsync(10 * 60 * 1000);
 		expect(mockRelease).not.toHaveBeenCalled();
 		await jest.advanceTimersByTimeAsync(6 * 60 * 1000);
-		expect(mockRelease).toHaveBeenCalledWith('hw-1');
+		expect(mockRelease).toHaveBeenCalledWith('hw-1', 'claim-1');
 	});
 
 	it('maps a deposit the chain says cannot be recovered to 409 and frees the wallet', async () => {
 		mockRecoverOnL1.mockRejectedValue(new DepositNotRecoverableError('already spent'));
 		await expect(recoverDepositWithoutNode(params)).rejects.toMatchObject({ status: 409, message: 'already spent' });
-		expect(mockRelease).toHaveBeenCalledWith('hw-1');
+		expect(mockRelease).toHaveBeenCalledWith('hw-1', 'claim-1');
 	});
 
 	it('maps a build failure to 502 and frees the wallet', async () => {
 		mockRecoverOnL1.mockRejectedValue(new Error('no collateral'));
 		await expect(recoverDepositWithoutNode(params)).rejects.toMatchObject({ status: 502 });
-		expect(mockRelease).toHaveBeenCalledWith('hw-1');
+		expect(mockRelease).toHaveBeenCalledWith('hw-1', 'claim-1');
 	});
 
 	it('keeps the wallet when a signed recover may still land', async () => {

@@ -52,7 +52,7 @@ export async function recoverDepositWithoutNode(params: {
 	if (slotConfig == null) throw createHttpError(500, 'Hydra L1 slot configuration is incomplete or invalid');
 	const rpcApiKey = hotWallet.PaymentSource.PaymentSourceConfig.rpcProviderApiKey;
 
-	await claimHotWalletForL1(params.hotWalletId, 'deposit recovery');
+	const claimToken = await claimHotWalletForL1(params.hotWalletId, 'deposit recovery');
 	// Set from a callback, so it lives in an object TypeScript does not narrow.
 	const signed: { txHash: string | null; validUntilMs: number } = { txHash: null, validUntilMs: 0 };
 	try {
@@ -75,6 +75,7 @@ export async function recoverDepositWithoutNode(params: {
 		});
 		releaseOnceSettled({
 			walletId: params.hotWalletId,
+			claimToken,
 			txHash,
 			validUntilMs,
 			network: hotWallet.PaymentSource.network,
@@ -86,6 +87,7 @@ export async function recoverDepositWithoutNode(params: {
 			// A submit with no clear answer may still land: keep the wallet until it settles.
 			releaseOnceSettled({
 				walletId: params.hotWalletId,
+				claimToken,
 				txHash: signed.txHash,
 				validUntilMs: signed.validUntilMs,
 				network: hotWallet.PaymentSource.network,
@@ -96,7 +98,7 @@ export async function recoverDepositWithoutNode(params: {
 				`The recover ${signed.txHash} was signed but its submit failed: ${describeError(error)}. Check that transaction before retrying`,
 			);
 		}
-		await releaseHotWalletAfterL1(params.hotWalletId);
+		await releaseHotWalletAfterL1(params.hotWalletId, claimToken);
 		if (error instanceof DepositNotRecoverableError || error instanceof DepositDatumError) {
 			throw createHttpError(409, error.message);
 		}
@@ -111,12 +113,13 @@ export async function recoverDepositWithoutNode(params: {
  */
 function releaseOnceSettled(watch: {
 	walletId: string;
+	claimToken: string;
 	txHash: string;
 	validUntilMs: number;
 	network: Parameters<typeof lookupConfirmedChainTx>[0]['network'];
 	rpcApiKey: string;
 }): void {
-	const { walletId, txHash } = watch;
+	const { walletId, claimToken, txHash } = watch;
 	void (async () => {
 		for (;;) {
 			// Unref: a pending watch never holds a shutting-down process open.
@@ -137,7 +140,7 @@ function releaseOnceSettled(watch: {
 				return;
 			}
 		}
-		await releaseHotWalletAfterL1(walletId);
+		await releaseHotWalletAfterL1(walletId, claimToken);
 	})().catch((error: unknown) => {
 		logger.warn('Watching an L1 deposit recover failed; the stale-lock sweep frees its wallet', {
 			txHash,

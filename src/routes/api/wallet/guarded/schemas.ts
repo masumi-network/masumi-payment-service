@@ -1,10 +1,15 @@
 import { z } from '@masumi/payment-core/zod';
 
 const MAX_QUORUM_SIZE = 16;
+const MAX_HYDRA_PARTIES = 16;
 const keyHash = z
 	.string()
 	.regex(/^[0-9a-f]{56}$/, '28-byte hex key hash')
 	.describe('Quorum member key hash (28-byte hex)');
+const hydraPartyKey = z
+	.string()
+	.regex(/^[0-9a-f]{64}$/, '32-byte Ed25519 verification key hex')
+	.describe('Raw 32-byte Ed25519 Hydra party verification key (lowercase hex)');
 const minorUnits = z
 	.string()
 	.regex(/^\d+$/, 'an integer of minor units')
@@ -48,7 +53,16 @@ export const postGuardedWalletSchemaInput = z
 			),
 		exchainWalletId: exchainWalletId.optional().describe('Set when the wallet is already registered with Exchain'),
 		register: z
-			.object({ mandate: guardedWalletMandateSchema })
+			.object({
+				mandate: guardedWalletMandateSchema,
+				hydraParties: z
+					.array(hydraPartyKey)
+					.max(MAX_HYDRA_PARTIES)
+					.optional()
+					.describe(
+						'Optional extra Hydra party verification keys (raw 32-byte hex) to allow for in-head co-signing. Existing local Hydra participant keys for this hot wallet are included automatically.',
+					),
+			})
 			.optional()
 			.describe('Register the wallet with Exchain now, with this mandate'),
 	})
@@ -81,6 +95,12 @@ export const guardedWalletRecordSchema = z.object({
 	policyId: z.string().describe('Policy id of the state token'),
 	exchainWalletId: z.string().nullable(),
 	governedAsset: z.string().describe('The one asset agents pay in: lovelace or <policy>.<nameHex>'),
+	hydraPartyVkey: z
+		.string()
+		.nullable()
+		.describe(
+			'Stable raw 32-byte Ed25519 Hydra party verification key (hex) registered with Exchain and reused across heads opened for this wallet',
+		),
 	createdAt: z.date(),
 	updatedAt: z.date(),
 });

@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, jest } from '@jest/globals';
 import { PurchaseErrorType, PurchasingAction } from '@/generated/prisma/client';
 
-type AsyncFn = (...args: never[]) => Promise<object | string>;
+type AsyncFn = (...args: unknown[]) => Promise<object | string>;
 const mockPurchaseUpdate = jest.fn<(args: { where: { id: string }; data: unknown }) => Promise<unknown>>();
 const mockBuild = jest.fn<AsyncFn>();
 const mockRequestCosign = jest.fn<AsyncFn>();
@@ -36,6 +36,7 @@ jest.unstable_mockModule('@meshsdk/core', () => ({
 }));
 jest.unstable_mockModule('@/utils/security/encryption', () => ({ decrypt: () => 'word '.repeat(24).trim() }));
 jest.unstable_mockModule('@/utils/mesh-cost-model-sync', () => ({
+	getCachedBlockfrostProvider: () => ({}),
 	withMeshCostModelLock: (_key: string, run: () => unknown) => run(),
 }));
 const mockHasOpenMove = jest.fn<(...args: unknown[]) => Promise<boolean>>();

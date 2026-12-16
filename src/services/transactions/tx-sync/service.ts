@@ -4,6 +4,7 @@ import {
 	PaymentErrorType,
 	PaymentSource,
 	PaymentSourceConfig,
+	HotWalletType,
 	Prisma,
 	PurchaseErrorType,
 	PurchasingAction,
@@ -15,6 +16,7 @@ import { BlockFrostAPI } from '@blockfrost/blockfrost-js';
 import { Mutex } from 'async-mutex';
 import { CONFIG, CONSTANTS } from '@masumi/payment-core/config';
 import { extractOnChainTransactionData } from './util';
+import { buildPurchaseTimeoutNote, isFundsFitMissNote } from './timeout-note';
 import { getExtendedTxInformation, getTxsFromCardanoAfterSpecificTx } from './blockchain';
 import {
 	markCanonicalRolledBackQuarantines,
@@ -276,7 +278,7 @@ export async function processPaymentSource(
 //
 // We use a 5-minute grace after payByTime to avoid racing late blockchain
 // confirmations: a buyer's lock tx may have been broadcast right at the
-// deadline and is still propagating to Blockfrost. The grace gives tx-sync
+// deadline and is still propagating to the indexer. The grace gives tx-sync
 // a chance to observe it before we declare the request dead.
 const TIMEOUT_GRACE_MS = 1000 * 60 * 5;
 
@@ -308,7 +310,20 @@ async function invalidateTimedOutPurchaseRequests() {
 				},
 			],
 		},
-		select: { id: true, nextActionId: true, payByTime: true },
+		select: {
+			id: true,
+			nextActionId: true,
+			payByTime: true,
+			NextAction: { select: { errorType: true, errorNote: true } },
+			PaymentSource: {
+				select: {
+					HotWallets: {
+						where: { type: HotWalletType.Purchasing, deletedAt: null, lockedAt: { not: null } },
+						select: { id: true, lockedAt: true, pendingTransactionId: true },
+					},
+				},
+			},
+		},
 	});
 
 	for (const row of timedOut) {
@@ -323,8 +338,20 @@ async function invalidateTimedOutPurchaseRequests() {
 							NextAction: {
 								create: {
 									requestedAction: PurchasingAction.WaitingForManualAction,
-									errorType: PurchaseErrorType.Unknown,
-									errorNote: `Purchase request payByTime (${row.payByTime?.toString() ?? 'unset'}) passed without on-chain lock; no FundsLocked tx observed within ${TIMEOUT_GRACE_MS / 1000}s grace.`,
+									// A request already failed with a cause keeps it. A lock pass
+									// that found no wallet with the funds says so on the pending
+									// action; that is the cause, not a mystery.
+									errorType:
+										row.NextAction.errorType ??
+										(isFundsFitMissNote(row.NextAction.errorNote)
+											? PurchaseErrorType.InsufficientFunds
+											: PurchaseErrorType.Unknown),
+									errorNote: buildPurchaseTimeoutNote({
+										payByTime: row.payByTime,
+										graceSeconds: TIMEOUT_GRACE_MS / 1000,
+										previousErrorNote: row.NextAction.errorNote,
+										heldPurchasingWallets: row.PaymentSource.HotWallets,
+									}),
 								},
 							},
 						},

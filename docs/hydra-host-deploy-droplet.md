@@ -25,7 +25,7 @@ exactly the head state whose loss is unrecoverable. See
 | Requirement                           | Why                                                                                                                                                                             |
 | ------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | **amd64 CPU**                         | The image bakes `hydra-node`, and upstream publishes no `aarch64-linux` build. An arm64 droplet has nothing to run. See [hydra-host-native-mode.md](hydra-host-native-mode.md). |
-| **A block-storage volume**            | Not the droplet's own disk if you want the head to survive rebuilding the droplet. Never a network filesystem.                                                                  |
+| **An encrypted block-storage volume** | Keep head state across droplet rebuilds. The volume holds plaintext node signing-key files while mounted. Use local block storage with LUKS2; never a network filesystem.       |
 | **A stable public hostname or IP**    | It becomes each node's advertise identity and must not change for a head's lifetime.                                                                                            |
 | **A Blockfrost project id in a file** | Every node follows the chain through it.                                                                                                                                        |
 | **A cloud firewall**                  | The peer plane cannot authenticate its callers.                                                                                                                                 |
@@ -53,31 +53,68 @@ unverified.
 
 Losing this volume loses the heads. Recovering one needs the escrowed keys plus
 a snapshot, so treat the volume as the primary copy of something irreplaceable.
+VERIFIED (`packages/hydra-host/src/api/provision.ts`): the Host writes node
+signing keys as mode 0600 files under `keys/`. File permissions do not protect
+an offline copy of the volume. Encrypt the block device before putting a Host
+on it, and keep the unlock secret outside the droplet and its snapshots. LUKS2
+protects an unmounted volume; the running Host can still read its keys.
 
-### Attach, format, mount
+### Attach, encrypt, format, mount
 
 DigitalOcean's control panel prints the exact device path and commands when you
 attach a volume. The device follows the pattern
 `/dev/disk/by-id/scsi-0DO_Volume_<volume-name>`.
+These commands are for a **new, empty volume only**. `luksFormat` and `mkfs.ext4`
+destroy existing data. Do not run them on a volume that holds a live head. For
+an existing plaintext Host, keep the volume and snapshots protected until its
+heads are finalised and an encrypted replacement can be built.
 
 ```bash
 VOLUME=/dev/disk/by-id/scsi-0DO_Volume_hydra-data
-mkfs.ext4 -F "$VOLUME"
+cryptsetup luksFormat --type luks2 "$VOLUME"
+cryptsetup open "$VOLUME" hydra_data
+mkfs.ext4 /dev/mapper/hydra_data
 mkdir -p /mnt/hydra_data
-mount -o defaults,discard,noatime "$VOLUME" /mnt/hydra_data
+mount -o defaults,noatime /dev/mapper/hydra_data /mnt/hydra_data
+cryptsetup status hydra_data
+findmnt -no SOURCE /mnt/hydra_data
 ```
 
-Persist it in `/etc/fstab`:
+The status check must show an active LUKS2 mapping. The mount source must be
+`/dev/mapper/hydra_data`. Store the passphrase in an operator secret store.
+Configure an unlock method that survives droplet rebuilds before enabling the
+Host. A manual unlock requires an operator at each boot; an unattended unlock
+requires an external key service. Do not put the unlock key on the same droplet
+or in a snapshot of it.
+
+Add this entry to `/etc/crypttab` so systemd knows the mapping:
 
 ```
-/dev/disk/by-id/scsi-0DO_Volume_hydra-data /mnt/hydra_data ext4 defaults,nofail,discard,noatime 0 0
+hydra_data /dev/disk/by-id/scsi-0DO_Volume_hydra-data none luks,nofail
 ```
 
-`nofail` lets the droplet finish booting when the volume is missing. That is
-safe here **only because the systemd unit below refuses to start without the
-mount**. Without that guard, `nofail` plus a Docker restart policy is how a Host
-boots on an empty directory, finds no node records, and supervises nothing while
-every head sits unattended.
+Keep `nofail` in this entry. Without it, systemd makes the unlock a hard
+boot dependency and waits at the console for the passphrase with no timeout.
+SSH does not start, so the Host stays offline until someone types the
+passphrase in the DigitalOcean console. With `nofail`, the droplet boots with
+the volume locked. Unlock it over SSH with
+`systemctl start systemd-cryptsetup@hydra_data`, then run
+`systemctl start hydra-host`. The Host unit failed at boot on its missing mount,
+and `Restart=always` does not retry a failed dependency. Starting the unit
+mounts the volume through `RequiresMountsFor`.
+
+Persist the mapped filesystem in `/etc/fstab`:
+
+```
+/dev/mapper/hydra_data /mnt/hydra_data ext4 defaults,nofail,noatime 0 0
+```
+
+`nofail` in `/etc/crypttab` and `/etc/fstab` lets the droplet finish booting
+when the encrypted volume is locked or missing. That is safe here **only because the systemd unit below refuses to
+start without the mount**. After every reboot, confirm `cryptsetup status
+hydra_data`, `findmnt -no SOURCE /mnt/hydra_data`, and the Host service state.
+Without that guard, `nofail` plus a Docker restart policy is how a Host boots
+on an empty directory while every head sits unattended.
 
 ### Ownership
 
@@ -93,9 +130,12 @@ chmod 700 /mnt/hydra_data
 ### The Blockfrost file
 
 `BLOCKFROST_PROJECT_FILE` is a **path to a file containing the project id**, not
-the id itself. It is handed to `hydra-node` as `--blockfrost`, and the node opens
-it. A Host with no such file starts fine and then every node it spawns dies,
-which reads as a node problem rather than a missing secret.
+the id itself. VERIFIED (`packages/hydra-host/src/supervisor/args.ts:194-195`,
+`packages/hydra-host/src/api/init-admission.ts:28-69,96-135`): Both the Host and
+`hydra-node` read this file. Before each Init, the Host uses the key to read
+current L1 parameters from Blockfrost. If the file or the Blockfrost response
+is unavailable, the Host refuses Init. A Host
+with no such file starts fine, but every node it spawns also fails to start.
 
 ```bash
 mkdir -p /srv/hydra
@@ -104,32 +144,81 @@ install -o 10001 -g 10001 -m 600 /dev/null /srv/hydra/blockfrost.txt
 cat > /srv/hydra/blockfrost.txt
 ```
 
+### The token file
+
+Keep the two Host tokens in a root-owned file with mode 600. Do not pass them
+as `-e NAME=value` arguments. Those arguments are visible in the process list
+to every local user while the command runs. With `--env-file`, the Docker client
+reads the file itself, so the tokens never appear in process arguments.
+
+```bash
+install -o root -g root -m 600 /dev/null /srv/hydra/host.env
+# Type the two lines below with the real tokens, then Ctrl-D.
+# Avoids leaving the tokens in shell history.
+cat > /srv/hydra/host.env
+```
+
+The file contains exactly these two lines:
+
+```
+HYDRA_HOST_ADMIN_TOKEN=<admin token>
+HYDRA_HOST_USER_TOKEN=<user token>
+```
+
+Docker reads each line literally. Do not put quotes around a value, because the
+quotes become part of the token.
+
 ## 2. Run the container
+
+Verify the signed Host release and set `HYDRA_HOST_IMAGE` to its immutable
+reference before creating the container. Use the procedure in
+[hydra-host-upgrade.md](hydra-host-upgrade.md#release-integrity). Keep the
+trusted public key outside the downloaded release assets.
 
 Use `--network host`. Publishing 32 peer ports individually spawns 32 userland
 proxies and caps how many heads one Host can carry. Under host networking the
 `hydra-node` API range stays shut anyway, because it is pinned to `127.0.0.1` in
 code ([args.ts:27](../packages/hydra-host/src/supervisor/args.ts:27)).
 
+The `--dns 127.0.0.53` value below is an example. Use a reachable IPv4 DNS
+server on the target host, then put the same address in
+`HYDRA_EGRESS_DNS_IPV4` in section 4. Repeat `--dns` for each server and keep
+the same order in that comma-separated setting.
+
+VERIFIED (`packages/hydra-host/Dockerfile`, `USER hydra` and uid `10001`):
+the outbound peer rule matches host uid `10001`. Before `docker create`, make
+the root-owned receipt directory that the container will read. Keep it on
+`/run`, which is cleared at boot.
+
+```bash
+install -d -o root -g root -m 755 /run/hydra-peer-egress
+```
+
 ```bash
 docker create --name hydra-host \
   --network host \
+  --dns 127.0.0.53 \
   --restart no \
   --stop-timeout 250 \
+  --memory 4g \
   -v /mnt/hydra_data:/data \
+  -v /run/hydra-peer-egress:/run/hydra-peer-egress:ro \
   -v /srv/hydra/blockfrost.txt:/run/secrets/blockfrost.txt:ro \
+  -e HYDRA_HOST_CONTROL_SOCKET=/data/peer-firewall.sock \
   -e HYDRA_HOST_PUBLIC_HOST=hydra1.example.com \
   -e HYDRA_HOST_PUBLIC_EXCHANGE_URL=https://hydra-exchange.example.com:8444/exchange \
   -e HYDRA_HOST_EXCHANGE_TRUST_PROXY=false \
   -e HYDRA_HOST_NETWORK=preprod \
-  -e HYDRA_HOST_ADMIN_TOKEN="$HYDRA_HOST_ADMIN_TOKEN" \
-  -e HYDRA_HOST_USER_TOKEN="$HYDRA_HOST_USER_TOKEN" \
+  --env-file /srv/hydra/host.env \
   -e BLOCKFROST_PROJECT_FILE=/run/secrets/blockfrost.txt \
   -e HYDRA_HOST_SCRIPTS_TX_IDS="<txid,txid from publish-scripts>" \
   -e HYDRA_HOST_PEER_PORT_START=5001 \
+  -e HYDRA_HOST_API_PORT_START=4001 \
   -e HYDRA_HOST_PEER_PORT_COUNT=32 \
+  -e HYDRA_HOST_REQUIRE_PEER_FIREWALL_REFRESH=true \
+  -e HYDRA_HOST_REQUIRE_PEER_EGRESS_FIREWALL=true \
   -e HYDRA_HOST_MONITORING_ENABLED=false \
-  ghcr.io/example/hydra-host@sha256:...
+  "${HYDRA_HOST_IMAGE:?verify the signed release first}"
 ```
 
 `HYDRA_HOST_SCRIPTS_TX_IDS` holds the comma-separated transaction ids of a
@@ -156,12 +245,26 @@ transaction ids`.
 started by systemd in the next step, so there is exactly one thing that decides
 when it runs.
 
+The private control socket is inside the existing `/data` mount. The Host
+checks that its directory belongs to uid `10001` and has no group or other
+access, as set in the Ownership step. The socket is separate from TCP 8443.
+When upgrading an existing container, recreate it with this environment
+setting. `docker start` cannot add an environment setting to a created
+container.
+
+`--memory` caps what the container can take from the droplet. Under
+`--network host` the peer plane is open to every address the nftables ruleset
+admits, so a flood from a peer must not be able to take the whole machine.
+`4g` is an example: size it for the number of heads this Host runs, and leave
+headroom for the OS. It is the same limit as `HYDRA_HOST_MEMORY_LIMIT` in the
+compose file.
+
 Pin an immutable digest. A floating `latest` replaces reviewed code at the next
 pull, and both sides of a head must run the same `hydra-node` version.
 
 Leave `HYDRA_HOST_LEDGER_PARAMS_FILE` and `HYDRA_HOST_USE_SYSTEM_ETCD` unset.
-The image copies the reviewed params to `/opt/hydra/params` and bakes a matching
-etcd, which are the defaults. Overriding either is how you get
+The image copies the reviewed params to `/opt/hydra/params` and bakes etcd 3.5.35
+(same 3.5 line as the copy hydra-node embeds), which are the defaults. Overriding either is how you get
 `PPViewHashesDontMatch` on the first spend inside a head.
 
 ### Why `--stop-timeout 250`
@@ -191,7 +294,8 @@ dependency; Docker cannot.
 [Unit]
 Description=Hydra Host
 Requires=docker.service
-After=docker.service network-online.target
+Wants=nftables.service hydra-peer-firewall.timer
+After=docker.service network-online.target nftables.service
 RequiresMountsFor=/mnt/hydra_data
 
 [Service]
@@ -199,6 +303,8 @@ Type=simple
 Restart=always
 RestartSec=10
 TimeoutStopSec=270
+ExecStartPre=/usr/local/sbin/hydra-peer-firewall baseline
+ExecStartPre=/usr/local/sbin/hydra-peer-egress baseline
 ExecStart=/usr/bin/docker start --attach hydra-host
 ExecStop=/usr/bin/docker stop --timeout 250 hydra-host
 
@@ -211,6 +317,25 @@ is not mounted, so a Host never comes up on an empty registry.
 `TimeoutStopSec` must exceed the `docker stop` timeout, or systemd kills the
 client while the drain is still running.
 
+`ExecStartPre` is the firewall gate. Before every start, including each
+`Restart=always` restart, it loads a ruleset that refuses the whole peer range.
+Then it reads the loaded ruleset back. If `nft` fails, or the loaded table does
+not refuse the range on both hooks, the script exits non-zero and systemd does
+not start the container. No accept rule from an earlier run survives a restart.
+The refresh timer in [section 4](#4-the-firewall) opens each peered port again
+after the Host answers. Install the script and the timer before you enable this
+unit.
+
+VERIFIED (`packages/hydra-host/scripts/hydra-peer-egress:176`): the
+second prestart check loads and reads back a separate outbound nftables table.
+It writes a root-owned receipt only after verification. The Host checks that
+receipt before it adopts or starts any node (`packages/hydra-host/src/index.ts`).
+If Docker needs more than 30 seconds to start, the Host refuses boot. The
+systemd restart runs both prestart checks again.
+
+`After=nftables.service` matters at boot. A distribution `nftables.conf` that
+starts with `flush ruleset` would otherwise delete the baseline after it loads.
+
 ```bash
 systemctl daemon-reload
 systemctl enable --now hydra-host
@@ -218,9 +343,9 @@ systemctl enable --now hydra-host
 
 ## 4. The firewall
 
-Two layers, and both are needed. The cloud firewall keeps strangers off the
-machine. The nftables ruleset keeps a peer port open only to the counterparty
-that head actually peers with.
+The cloud firewall restricts inbound traffic. The inbound nftables table keeps
+each peer port open only to its counterparty. The separate outbound table
+restricts connections from the Hydra uid (section 4, below).
 
 ### The five ranges
 
@@ -261,38 +386,120 @@ peer port is closed cannot reach its counterparty. The Host therefore generates 
 per-head source allow-list from what it already knows: a counterparty's address
 must already be configured to set `--peer`.
 
-The Host emits the rules and does not apply them. The container cannot alter the
-firewall of the machine it runs on, and should not try.
+The Host reports the allowed peer addresses and does not apply firewall rules.
+The root helper validates those addresses and renders the nftables commands
+itself. It does not execute the `nftables` text returned by the Host.
 
-Save this as `/usr/local/sbin/hydra-peer-rules`, because you will run it often:
+[`packages/hydra-host/scripts/hydra-peer-firewall`](../packages/hydra-host/scripts/hydra-peer-firewall)
+applies them. Install it with its settings and the admin token:
 
 ```bash
-#!/bin/bash
-set -euo pipefail
-umask 077
-
-DEST=/etc/nftables.d/hydra-peer.nft
-TMP="$DEST.new"
-mkdir -p /etc/nftables.d
-
-curl -fsS \
-  -H "Authorization: Bearer $HYDRA_HOST_ADMIN_TOKEN" \
-  http://127.0.0.1:8443/v1/peer-allowlist \
-  | python3 -c 'import json,sys; sys.stdout.write(json.load(sys.stdin)["nftables"])' \
-  > "$TMP"
-
-test -s "$TMP"      # refuse an empty or truncated fetch
-nft -c -f "$TMP"    # syntax check
-mv "$TMP" "$DEST"
-nft -f "$DEST"
+install -o root -g root -m 755 packages/hydra-host/scripts/hydra-peer-firewall /usr/local/sbin/hydra-peer-firewall
+install -o root -g root -m 600 /dev/null /srv/hydra/admin-token
+# Paste the admin token, then Ctrl-D.
+cat > /srv/hydra/admin-token
+cat > /etc/default/hydra-peer-firewall <<'EOF'
+HYDRA_PEER_PORT_START=5001
+HYDRA_PEER_PORT_COUNT=32
+HYDRA_ADMIN_TOKEN_FILE=/srv/hydra/admin-token
+HYDRA_CONTROL_SOCKET=/mnt/hydra_data/peer-firewall.sock
+HYDRA_CONTROL_SOCKET_UID=10001
+EOF
 ```
 
-The temporary file and the `test -s` both matter, and `nft -c` alone does not
-replace them. The generated ruleset opens with `add table` and `flush
-table`, so a fetch that dies after those two lines leaves a file that is
-perfectly valid syntax and that flushes every accept rule. Written straight to
-the destination and applied, that empties the table and opens the whole peer
-range. Fetch to one side, prove the file is non-empty, then move it into place.
+The helper sends the admin token through this Unix socket only. It has no TCP
+fallback, even while the Host is restarting. Remove any old
+`HYDRA_CONTROL_URL` setting. A refresh fails closed if the socket is absent.
+The Host socket path and helper socket path refer to the same file through the
+`/data` bind mount. The helper checks that the socket and its private parent
+directory belong to uid `10001` before it sends the token.
+
+The port range must match `HYDRA_HOST_PEER_PORT_START` and
+`HYDRA_HOST_PEER_PORT_COUNT`. `refresh` compares it with the `peerRange` the
+Host reports and refuses a mismatch.
+
+It has three commands:
+
+| Command    | What it does                                                                                                                                                                             |
+| ---------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `baseline` | Loads a ruleset that refuses the whole peer range. The `ExecStartPre` of the Host unit runs it.                                                                                          |
+| `refresh`  | Fetches `GET /v1/peer-allowlist` over the private socket, validates addresses, renders and applies the rules, persists them to `/etc/nftables.d/hydra-peer.nft`, then acknowledges them. |
+| `verify`   | Reads the loaded ruleset and exits 0 only if both the `input` and `forward` chains refuse the range. Prints `verified` on success.                                                       |
+
+`baseline` and `refresh` both end with `verify`. A command that cannot prove the
+loaded state exits non-zero. A failed fetch leaves the loaded ruleset unchanged.
+
+`refresh` checks the Host range, peer ports, closed states and IPv4 addresses
+before it writes a local ruleset. It then requires a drop on both hooks and a
+closing brace. `nft -c` alone does not catch a truncated file. The generated
+ruleset opens with `add table` and `flush table`, so a partial file could
+otherwise open the peer range.
+
+Refresh on a timer, so membership and DNS changes reach the firewall without an
+operator. `/etc/systemd/system/hydra-peer-firewall.service`:
+
+```ini
+[Unit]
+Description=Refresh the Hydra Host peer firewall
+After=hydra-host.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/hydra-peer-firewall refresh
+```
+
+`/etc/systemd/system/hydra-peer-firewall.timer`:
+
+```ini
+[Unit]
+Description=Refresh the Hydra Host peer firewall every 30 seconds
+
+[Timer]
+OnActiveSec=15s
+OnUnitActiveSec=30s
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target
+```
+
+```bash
+systemctl daemon-reload
+systemctl enable --now hydra-peer-firewall.timer
+```
+
+The script takes a lock, so a manual `refresh` and a timer run never apply at
+the same time. A refresh fails while the Host is down. That is expected, and the
+loaded ruleset stays as it is.
+
+Also refuse the range before Docker starts. The Host unit above already runs
+`baseline`, but anything else that Docker restarts on its own, such as a
+compose container with `restart: unless-stopped`, publishes its ports again at
+boot with no check. `/etc/systemd/system/hydra-peer-firewall-baseline.service`:
+
+```ini
+[Unit]
+Description=Refuse the Hydra Host peer range before Docker starts
+Wants=nftables.service
+After=nftables.service
+Before=docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/hydra-peer-firewall baseline
+
+[Install]
+RequiredBy=docker.service
+```
+
+```bash
+systemctl daemon-reload
+systemctl enable hydra-peer-firewall-baseline.service
+```
+
+`RequiredBy=docker.service` makes the failure mode closed: if the baseline
+cannot be loaded and verified, Docker does not start.
 
 What the generated ruleset does:
 
@@ -307,15 +514,167 @@ What the generated ruleset does:
   are never interpolated into nftables syntax, so a syntactically valid hostname
   cannot change the meaning of the ruleset.
 
-**Re-apply the ruleset whenever peer membership or DNS changes.** That means
-after every provision, every invite redemption, every node removal, and whenever
-a counterparty's address moves. The `add` plus `flush` plus declarations are one
-`nft` transaction, so an update replaces every prior accept rule with no
-fail-open interval.
+**The timer re-applies the ruleset at most 30 seconds after peer membership or
+DNS changes.** To close that window, run
+`systemctl start hydra-peer-firewall.service` right after every provision, every
+invite redemption and every node removal. The `add` plus `flush` plus
+declarations are one `nft` transaction, so an update replaces every prior accept
+rule with no fail-open interval.
 
-Persist it across reboots the way your distribution expects, for example by
-including `/etc/nftables.d/hydra-peer.nft` from `/etc/nftables.conf` and enabling
-`nftables.service`.
+Include `/etc/nftables.d/hydra-peer.nft` from `/etc/nftables.conf`, after any
+`flush ruleset` line, and enable `nftables.service`. This is required. A
+distribution `nftables.conf` usually starts with `flush ruleset`, so without the
+include a `systemctl reload nftables` deletes the peer table and opens the range
+until the next refresh. With the include, the reload restores the last applied
+ruleset. Include that one file by name, not a glob over the directory. Run
+`hydra-peer-firewall baseline` once before you add the include: nft refuses the
+whole `nftables.conf` when an included file does not exist.
+
+### Outbound peer connections
+
+VERIFIED (`packages/hydra-host/src/peer-target-policy.ts:149`): the Host checks
+a peer name once at admission. REPORTED (`docs/hydra-operations.md:143`):
+`hydra-node` resolves it again on reconnect. A peer
+that changes its DNS after admission can make a new connection to an internal
+address. The separate `hydra_peer_egress` table drops those destinations for
+uid `10001` on the host-network deployment. It does not change the inbound peer
+table (`packages/hydra-host/scripts/hydra-peer-firewall:10`).
+
+VERIFIED (`packages/hydra-host/docker-compose.yml:112`): the local bridge-network
+Compose rig opts out of this gate. This outbound rule covers the documented
+production host-network launch only. A bridge-network deployment needs its own
+outbound control.
+
+VERIFIED (`packages/hydra-host/scripts/hydra-peer-egress:86`): the script renders
+an output rule for uid `10001`. It allows replies to inbound connections and
+permits the configured loopback node API, derived etcd client ports, and exact
+Docker DNS servers on TCP and UDP port `53`. It then drops host-local and
+non-public IPv4 and IPv6 destinations. Other public destinations follow the
+base accept policy. It has no exception for the control plane on `8443`.
+The Host refuses peer advertisements on DNS port `53` and on the local
+API and etcd client ranges (`packages/hydra-host/src/peer-target-policy.ts:76`).
+The `fib daddr type local` rule covers addresses assigned to this machine.
+INFERRED: a floating IP or external load balancer may route back to the machine
+without being a local FIB address. Check that routing separately before rollout.
+
+Install the script and configure the same port layout as the container:
+
+```bash
+install -o root -g root -m 755 packages/hydra-host/scripts/hydra-peer-egress /usr/local/sbin/hydra-peer-egress
+install -o root -g root -m 600 /dev/null /etc/default/hydra-peer-egress
+cat > /etc/default/hydra-peer-egress <<'EOF'
+HYDRA_HOST_PEER_PORT_START=5001
+HYDRA_HOST_API_PORT_START=4001
+HYDRA_HOST_PEER_PORT_COUNT=32
+HYDRA_EGRESS_DNS_IPV4=127.0.0.53
+EOF
+```
+
+VERIFIED (`packages/hydra-host/scripts/hydra-peer-egress:130`): `baseline` refuses a
+non-host-network container, a changed port layout, a private-peer opt-in, a
+missing firewall opt-in, user namespace remapping, or rootless Docker. It also
+requires the created container's `--dns` list to match
+`HYDRA_EGRESS_DNS_IPV4` exactly. Inspect both before starting:
+
+```bash
+cat /etc/resolv.conf
+docker inspect --format '{{json .HostConfig.Dns}}' hydra-host
+```
+
+VERIFIED (local `docker create --network host --dns 127.0.0.53` and
+`docker inspect --format '{{json .HostConfig.Dns}}'`: `["127.0.0.53"]`):
+Docker records explicit DNS servers before start. On the tested Docker host,
+`/etc/resolv.conf` was empty before first start and then contained
+`nameserver 127.0.0.53`. INFERRED: another Docker host may populate that file
+differently. After first start, compare
+`docker exec hydra-host cat /etc/resolv.conf` with the configured list. If a
+private resolver differs, DNS may fail on that first boot because the firewall
+drops unlisted private DNS traffic. Stop the Host, correct `--dns` and the
+exception list, recreate the stopped container, then restart through systemd.
+A private IPv6 resolver needs a reachable IPv4 replacement.
+
+INFERRED: changing the host uid mapping would make a uid-scoped rule miss all
+Hydra sockets. Keep the reviewed image user and check the Docker namespace
+setting on the target host. The script checks both before it applies a rule.
+It does not change Docker's existing namespace mode.
+
+INFERRED: the uid rule also affects unrelated host processes that use uid
+`10001`. Use a dedicated droplet. Before rollout, inspect the host account and
+current process inventory:
+
+```bash
+getent passwd 10001 || true
+ps -eo uid,pid,comm | awk '$1 == 10001 { print }'
+```
+
+An empty process list does not prove that no scheduled job uses this uid.
+
+VERIFIED (`packages/hydra-host/src/api/server.ts:475`): before the first rollout,
+list every stored peer advertisement through the authenticated `GET /v1/nodes`.
+Check for port `53`, the configured node API
+range, the derived etcd client range, private peers, and peers on this same
+machine. Such heads need an operator plan before this gate is enabled. Do not
+change an open head's peer identity in place. The Host refuses stored records
+using exception ports before it starts any node. INFERRED: stored peers that
+resolve to private or same-machine addresses lose connectivity under the new
+rule, so resolve them before rollout. The Host also refuses stored nodes whose
+API or derived etcd client port is outside the configured exception ranges
+(`packages/hydra-host/src/peer-target-policy.ts:92`). The API omits `apiPort`
+(`packages/hydra-host/src/api/serialize.ts:60`), so inspect the protected
+`/data/nodes/<nodeId>/node.json` records if the port layout has changed.
+
+VERIFIED (`packages/hydra-host/scripts/hydra-peer-egress:170`): `baseline`
+requires a stopped container. Use this rollout order for an existing Host:
+
+1. Run `systemctl stop hydra-host`. Confirm
+   `docker inspect --format '{{.State.Running}}' hydra-host` prints `false`.
+2. Rename the stopped container with
+   `docker rename hydra-host hydra-host-before-egress`. Recreate `hydra-host`
+   with the `docker create` command in section 2. Keep its `/data` bind mount,
+   image digest, identity, tokens and port layout. Add the read-only
+   `/run/hydra-peer-egress` mount, explicit `--dns`, and egress setting shown
+   there.
+3. Install the root-owned script and `/etc/default/hydra-peer-egress` settings
+   above. Check the host's resolver addresses and configured exceptions.
+4. Run `hydra-peer-egress baseline` and `hydra-peer-egress verify`. Add the
+   persisted nft file to `/etc/nftables.conf` as described below.
+5. Run `systemctl start hydra-host`. The service repeats `baseline` before
+   Docker starts the replacement container.
+
+VERIFIED (`packages/hydra-host/scripts/hydra-peer-egress:178`, `:185`): the script persists
+`/etc/nftables.d/hydra-peer-egress.nft` and writes a fresh receipt under
+`/run/hydra-peer-egress`. Include that one nft file by name in
+`/etc/nftables.conf`, after `flush ruleset`, beside `hydra-peer.nft`. This keeps
+the outbound table present after a firewall reload. Run `baseline` once before
+adding the include, because nft rejects a missing included file. The Host
+service runs `baseline` again before every Docker start.
+
+Run `packages/hydra-host/scripts/test-hydra-peer-egress-linux` as root on an
+isolated Linux test host. It creates a temporary network namespace, loads the
+real nft rule, and checks local exceptions, denied connections, and inbound
+replies. A macOS unit test checks rendered rules and startup errors, but cannot
+execute Linux nftables.
+
+`HYDRA_HOST_REQUIRE_PEER_FIREWALL_REFRESH=true` closes the last window. Without
+it, a new node can take the port of a removed node. The old counterparty's
+address then reaches the new node until the next successful refresh. With it,
+the Host keeps each released peer port out of use. `refresh` acknowledges each
+ruleset after it applies and verifies it, through
+`POST /v1/peer-allowlist/applied`. The Host frees a port only when it gets an
+acknowledgement for a ruleset rendered after the release.
+
+Expect these effects:
+
+- A provision that finds only held ports gets `503`. Retry after the next
+  refresh.
+- After each Host start, every provision gets `503` until the first refresh
+  succeeds. The Host cannot know which ports an earlier process released. With
+  the timer above, that takes at most about 30 seconds after the Host answers.
+- A refresh that keeps failing keeps released ports held. Alert on failures of
+  `hydra-peer-firewall.service`.
+
+Install the current script before you set the variable. An older script does
+not acknowledge, so the Host never frees a released port.
 
 ## 5. TLS and the load balancer
 
@@ -359,6 +718,58 @@ The peer plane bypasses the load balancer entirely. It has no TLS upstream, and
 per-head dynamic TCP ports behind a managed load balancer are unworkable, so
 peer ports sit directly on the droplet IP under the allow-list above.
 
+### Control Plane traffic limits
+
+VERIFIED (`packages/hydra-host/src/api/server.ts`,
+`packages/hydra-host/src/api/server-limits.ts`): the Host caps JSON request
+bodies at 256 KiB and bounds header and request read time. It closes a socket
+that moves no bytes for 60 seconds. Authenticated node proxy requests and
+proxied WebSockets opt out of that idle timeout. Its control socket cap is the
+greater of 256 and eight times `HYDRA_HOST_PEER_PORT_COUNT`. The default 32
+Head slots get 256 sockets. A Host configured for more Heads gets a larger
+finite cap. This formula is a guard, not a measured capacity claim. When the
+cap refuses a connection, the Host logs `control plane is at its N-connection
+cap`, at once and then at most once a minute while drops continue. VERIFIED (`packages/hydra-host/src/api/proxy.ts`):
+the node proxy streams HTTP bodies and tunnels WebSocket frames. Only an
+authenticated caller reaches it. The proxy caps each WebSocket message at
+4 MiB in both directions (`MAX_WS_MESSAGE_BYTES`), the same as the payment
+client's own frame cap. The Host does not bound request rate or proxy HTTP
+byte volume.
+
+The Control Plane ingress must enforce these limits before forwarding to port
+`8443`:
+
+- **Connections:** Set a total cap below the Host's capacity-derived socket
+  cap and a per-source cap. Without a per-source cap, one client that keeps
+  opening connections can fill the Host cap, and the Host then drops new
+  service calls and WebSocket reconnects. Alert on the Host's
+  `connection cap` warning. Count WebSocket upgrades for the life of each
+  session. Leave room for one live session per Head and normal control
+  requests. Check OS file descriptor and memory limits at the chosen cap.
+- **HTTP rate:** Set per-source and total request budgets with a short burst
+  allowance. Reject excess requests with `429` before they reach the Host.
+  Apply this to public docs routes as well as token routes.
+- **HTTP bodies:** Reject Host JSON bodies over 256 KiB. Give proxied node
+  `POST` routes a separate finite byte cap, based on the largest valid request
+  measured in staging. Reject over-limit bodies before forwarding.
+- **WebSocket messages:** Cap each reassembled client-to-Host message, including
+  fragmented frames. Do not apply that cap to the Host-to-client history replay.
+  Close an over-limit client message before it reaches a node.
+
+Record the numeric limits in the ingress configuration. Size the proxy body,
+WebSocket message, rate, and burst limits from a staging run with the maximum
+configured Heads and a full `?history=yes` replay. Do not assume the load
+balancer from section 5 enforces any of these rules. Check each rule against
+its current documentation. If it cannot enforce a rule, put a capable ingress
+between it and the Host. Keep the backend firewall restricted to that ingress.
+
+Before production, verify the ingress rejects an over-rate request with `429`,
+an oversized proxied body before it reaches the node, and an oversized client
+WebSocket message before it reaches the node. Hold connections up to the chosen
+cap and confirm that the next one is refused. Then confirm normal provisioning,
+node transactions, and full history replay still complete. This checks both
+the limits and the capacity left for valid traffic.
+
 ## 6. Health
 
 The control plane deliberately has no unauthenticated health route. Probe an
@@ -396,6 +807,24 @@ goes stale after 60 seconds, so a Host that died without releasing it blocks its
 own replacement for up to that long. That is expected; do not shorten it by
 deleting the lock directory while a Host may still be running.
 
+VERIFIED (`packages/hydra-host/src/registry/host-lock.ts:190`): startup also uses
+`/data/host.lock.takeover` as an exclusive acquisition gate. Gate age never proves
+that its creator stopped. Startup leaves an existing gate intact and fails after
+bounded retries. A crash during acquisition can therefore require manual recovery.
+
+If startup reports a held takeover gate:
+
+1. Stop every Host and startup contender that can access this volume. Disable
+   automatic restarts, including replacement containers on other machines.
+2. Verify that no Host owner or startup attempt remains. A local PID check cannot
+   establish this for a volume shared between containers or machines.
+3. Remove only `/data/host.lock.takeover`, then start one Host. Keep
+   `/data/host.lock` intact so its lease and heartbeat checks still apply.
+
+VERIFIED (`packages/hydra-host/src/registry/host-lock.spec.ts`, test
+`does not reclaim a paused contender gate and replace the successor lease`): a
+paused acquisition keeps its gate even when the directory timestamp is old.
+
 A head is pinned to its Host for life. Persistence is not relocatable, so
 placement happens once at provisioning and the head stays there. Process,
 container and droplet restarts recover on their own from the intact volume. Only
@@ -409,6 +838,10 @@ advertise identity, and a counterparty dials it.
 ## 8. Backups
 
 Take DigitalOcean volume snapshots on a schedule.
+Keep the LUKS unlock secret outside both the droplet and its snapshots. Test a
+restore by unlocking a snapshot on an isolated machine before relying on it.
+Deleting a key file is not secure erasure on block storage or in old snapshots;
+retain and retire snapshots under the same secret-handling policy as the volume.
 
 A snapshot of a mounted volume is a crash-consistent image, not a clean copy: it
 catches the event store and the raft WAL mid-write. That is the same class of
@@ -434,32 +867,51 @@ coordinated change, not a rolling one. Close and fan out every open head
 first: an upgraded node cannot use a head opened by the previous version. The
 2.3.0 to 2.4.1 move has its own steps in
 [hydra-2.4.1-upgrade-runbook.md](hydra-2.4.1-upgrade-runbook.md).
+Verify the new signed release before stopping the current Host. Follow
+[hydra-host-upgrade.md](hydra-host-upgrade.md#release-integrity) and set
+`HYDRA_HOST_IMAGE` to the verified digest.
 
 ```bash
 systemctl stop hydra-host                          # drains, up to 250s
 docker rm hydra-host
-docker create --name hydra-host ... <new digest>   # same flags, same volume
+docker create --name hydra-host ... "$HYDRA_HOST_IMAGE" # same flags and volume
 systemctl start hydra-host
 ```
 
-After any change to the running version or scripts, press **Check** on the node in
-the admin UI and re-pin `HYDRA_EXPECTED_VERSION` and
-`HYDRA_EXPECTED_SCRIPT_CATALOGUE_HASH` in your payment service. See
+After any change to the running version or scripts, review the binary and
+update `src/services/hydra-host/reviewed-catalogue.ts` before placement. Press
+**Check** on the node and confirm that its values match the reviewed record. See
 [hydra-operations.md §2b](hydra-operations.md).
 
 ## Checklist
 
-1. amd64 droplet, block-storage volume mounted at `/mnt/hydra_data`, owned by
-   `10001:10001`.
-2. Blockfrost project id in a file, mode 600, owned by `10001:10001`.
-3. Container run with `--network host`, `--stop-timeout 250`, `--restart no`.
+1. amd64 droplet, LUKS2 block-storage volume unlocked and mounted at
+   `/mnt/hydra_data`, owned by `10001:10001`; unlock secret stored separately.
+2. Blockfrost project id in a file, mode 600, owned by `10001:10001`. Host
+   tokens in `/srv/hydra/host.env`, mode 600, owned by root.
+3. Container run with `--network host`, `--stop-timeout 250`, `--restart no`,
+   and `HYDRA_HOST_CONTROL_SOCKET=/data/peer-firewall.sock`.
 4. systemd unit with `RequiresMountsFor` and `TimeoutStopSec=270`, enabled.
-5. Cloud firewall: 8443 restricted, 8444 open, 5001-5032 to counterparties, 22 to
-   you.
-6. `/usr/local/sbin/hydra-peer-rules` installed, run once, and re-run on every
-   membership or DNS change.
-7. Load balancer terminating TLS in front of 8443, health check expecting 401.
-8. Volume snapshots scheduled; escrowed keys stored separately.
+5. Cloud firewall: 8443 from the Control Plane load balancer, 8444 from the
+   Exchange Plane load balancer, 5001-5032 from counterparties, and 22 from
+   your administrative range.
+6. Install `/usr/local/sbin/hydra-peer-firewall` and set
+   `HYDRA_CONTROL_SOCKET=/mnt/hydra_data/peer-firewall.sock` with uid `10001`.
+   Run `baseline` before the Host starts. Run `refresh` on its timer and after
+   membership changes.
+7. Enable `hydra-peer-firewall-baseline.service`.
+8. Install `/usr/local/sbin/hydra-peer-egress` and
+   `/etc/default/hydra-peer-egress`. Run `baseline`, then `verify`.
+9. Include `/etc/nftables.d/hydra-peer.nft` and
+   `/etc/nftables.d/hydra-peer-egress.nft` from `/etc/nftables.conf`, after
+   `flush ruleset`.
+10. The Host unit runs `hydra-peer-firewall baseline` and
+    `hydra-peer-egress baseline` as `ExecStartPre`.
+11. Use separate TLS Control and Exchange Plane load balancers. Set TCP health
+    checks on backend ports 8443 and 8444. Keep the local 401 request as a
+    manual check.
+12. Volume snapshots scheduled and restore tested; unlock secret and escrowed
+    keys stored separately.
 
 ## Related
 

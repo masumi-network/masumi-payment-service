@@ -28,6 +28,8 @@ import { WALLET_SPLITTER_LOVELACE } from '../../../builders/batch-helpers';
 import { convertNetwork, convertNetworkToId } from '@/utils/converter/network-convert';
 import { decrypt } from '@/utils/security/encryption';
 import { resolveHydraL2WindowOptions } from '@/utils/hydra/l2-slot-context';
+import { COLLATERAL_RESERVE_LOVELACE } from '../../wallet-collateral/ensure-collateral-ready';
+import { pickCollateralUtxo } from '@/utils/utxo';
 import { planL2EscrowLock } from './l2-lock-output';
 import {
 	reserveAndSubmitL2Lock,
@@ -123,7 +125,7 @@ export async function executeL2Lock(
 	// deposit has to wait, and that falls out of selection below.
 	const pendingIncrementRefs = hydraProvider.getPendingIncrementUtxoRefs?.() ?? new Set<string>();
 	const tFetchUtxos = Date.now();
-	const allWalletUtxos = await wallet.getUtxos();
+	const allWalletUtxos = hydraProvider.spendableUTxOs(await wallet.getUtxos());
 	const fetchUtxosMs = Date.now() - tFetchUtxos;
 	const walletUtxos = allWalletUtxos.filter(
 		(utxo) => !pendingIncrementRefs.has(`${utxo.input.txHash}#${utxo.input.outputIndex}`.toLowerCase()),
@@ -197,6 +199,9 @@ export async function executeL2Lock(
 		hydraHeadId,
 		hydraProvider,
 		signedTx,
+		maxTxSize: protocolParameters.maxTxSize,
+		inputRefs: selected.map((u) => `${u.input.txHash}#${u.input.outputIndex}`.toLowerCase()),
+		walletHoldsCollateral: pickCollateralUtxo(walletUtxos, COLLATERAL_RESERVE_LOVELACE) != null,
 		buyerReturnAddress,
 		collateralReturnLovelace: valuePlan.collateralReturnLovelace,
 		guardedWallet: false,

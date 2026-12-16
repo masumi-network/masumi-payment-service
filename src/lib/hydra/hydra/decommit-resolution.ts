@@ -17,7 +17,7 @@
  * that is up and Open.
  */
 
-import type { HydraTransaction } from './types';
+import type { DecommitSettledData, HydraTransaction } from './types';
 
 /**
  * The transactions behind the decommits this transition declares for the first
@@ -56,4 +56,69 @@ export function resolveNewlyDeclaredDecommitTransactions(
 		if (transaction) resolved.push(transaction);
 	}
 	return resolved;
+}
+
+/**
+ * How many decommit transactions to keep for transition checking.
+ *
+ * Only one can be pending at a time, so this is generous by design: it exists
+ * so a long history cannot grow the map without bound.
+ */
+export const MAX_TRACKED_DECOMMIT_TRANSACTIONS = 64;
+
+/** Keep a requested decommit for the `lookup` above, keyed by its lower-case tx id. */
+export function rememberDecommitTransaction(
+	tracked: Map<string, HydraTransaction>,
+	transaction: HydraTransaction,
+): void {
+	const txId = transaction.txId?.toLowerCase();
+	if (!txId) return;
+	if (tracked.has(txId)) return;
+	// Narrowed to the modelled fields, not stored verbatim. `hydraTransactionSchema`
+	// is deliberately loose so a field a newer node adds cannot wedge replay, and
+	// this map's only bound is an entry count — 64 frames each just under the 4 MiB
+	// frame limit because of one unmodelled field retain ~256 MiB per node, four
+	// times the whole configured CBOR budget, and nothing clears the map on
+	// disconnect. Only `txId` and `cborHex` are ever read back off these entries.
+	tracked.set(txId, {
+		type: transaction.type,
+		cborHex: transaction.cborHex,
+		description: transaction.description,
+		txId: transaction.txId,
+	});
+	if (tracked.size > MAX_TRACKED_DECOMMIT_TRANSACTIONS) {
+		const oldest = tracked.keys().next().value;
+		if (oldest !== undefined) tracked.delete(oldest);
+	}
+}
+
+/** One ordered socket/pass owns this cursor; never share it between live and replay. */
+export type DecommitOutcomeCursor = { approval?: DecommitSettledData | null };
+
+/**
+ * Hydra 2.4.1 finalizations omit the decommit id. Their distributedUTxO keys
+ * come from the L1 decrement inputs (Hydra.Tx.Decrement.observeDecrementTx),
+ * so they cannot supply it either. Only the preceding approval in this same
+ * ordered stream identifies the withdrawal. A fresh stream starts empty.
+ */
+export function correlateDecommitOutcome(
+	cursor: DecommitOutcomeCursor,
+	data: DecommitSettledData,
+): DecommitSettledData | undefined {
+	if (data.outcome === 'approved') {
+		// Different approvals without a finalization make the stream ambiguous.
+		cursor.approval =
+			cursor.approval === undefined || cursor.approval?.decommitTxId === data.decommitTxId ? data : null;
+		return data;
+	}
+	if (data.outcome !== 'finalized') return data;
+	const approval = cursor.approval;
+	if (data.decommitTxId != null && approval != null && data.decommitTxId !== approval.decommitTxId) {
+		return undefined;
+	}
+	if (data.observedAt && approval?.observedAt && data.observedAt < approval.observedAt) return undefined;
+	const decommitTxId = data.decommitTxId ?? approval?.decommitTxId;
+	cursor.approval = undefined;
+	// An uncorrelated finalization may be the peer's. Never attribute it by age.
+	return decommitTxId == null ? undefined : { ...data, decommitTxId };
 }

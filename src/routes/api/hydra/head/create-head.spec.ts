@@ -1,5 +1,6 @@
 import { beforeAll, beforeEach, describe, expect, it, jest } from '@jest/globals';
 import type { Mock } from 'jest-mock';
+import createHttpError from 'http-errors';
 
 type AnyMock = Mock<(...args: any[]) => any>;
 
@@ -25,8 +26,17 @@ const transactionClient = {
 	$queryRaw: mockQueryRaw,
 	hydraRelation: { findUnique: mockFindRelation },
 	hydraHead: {
-		findFirst: mockFindActiveHead,
-		findMany: mockFindFinalHeads,
+		// The prior-head check asks for live and Final heads in one query (its where
+		// has an OR); the evidence recheck asks for Final heads alone.
+		findMany: async (args: { where: { OR?: unknown } }) => {
+			const finalHeads = (await mockFindFinalHeads(args)) as Array<Record<string, unknown>>;
+			if (args.where.OR === undefined) return finalHeads;
+			const active = (await mockFindActiveHead()) as Record<string, unknown> | null;
+			return [
+				...(active === null ? [] : [{ ...active, status: 'Open' }]),
+				...finalHeads.map((head) => ({ ...head, status: 'Final' })),
+			];
+		},
 		create: mockCreateHead,
 		findUniqueOrThrow: mockFindCreatedHead,
 	},
@@ -81,6 +91,7 @@ const relation = {
 const localParticipant = {
 	id: 'local-participant-1',
 	walletId: relation.localHotWalletId,
+	hydraHostId: 'host-1',
 	hydraHeadId: null,
 	Wallet: {
 		deletedAt: null,
@@ -110,7 +121,7 @@ beforeEach(() => {
 		async (operation: (tx: typeof transactionClient) => Promise<unknown>) => await operation(transactionClient),
 	);
 	mockFindRelation.mockResolvedValue(relation);
-	mockQueryRaw.mockResolvedValue([{ id: relation.id }]);
+	mockQueryRaw.mockResolvedValue([{ id: relation.id, pausedAt: null }]);
 	mockFindActiveHead.mockResolvedValue(null);
 	mockFindFinalHeads.mockResolvedValue([]);
 	mockPaymentHandoffCount.mockResolvedValue(0);
@@ -137,6 +148,13 @@ beforeEach(() => {
 });
 
 describe('createBoundHydraHead', () => {
+	it('does not adopt a reserved node after its Host was paused', async () => {
+		mockQueryRaw.mockResolvedValue([{ id: relation.id, pausedAt: new Date() }]);
+
+		await expect(createBoundHydraHead(input)).rejects.toMatchObject({ statusCode: 409 });
+		expect(mockCreateHead).not.toHaveBeenCalled();
+	});
+
 	it('claims the exact relation participants in one Serializable transaction', async () => {
 		await expect(createBoundHydraHead(input)).resolves.toMatchObject({ id: 'head-1' });
 
@@ -164,6 +182,24 @@ describe('createBoundHydraHead', () => {
 			},
 			data: { hydraHeadId: 'head-1' },
 		});
+	});
+
+	it('links the invite inside the head transaction, after both participants are claimed', async () => {
+		const linkInvite = jest.fn(async (_tx: unknown, _hydraHeadId: string) => {});
+		await expect(createBoundHydraHead({ ...input, linkInvite })).resolves.toMatchObject({ id: 'head-1' });
+
+		expect(linkInvite).toHaveBeenCalledWith(transactionClient, 'head-1');
+		expect(linkInvite.mock.invocationCallOrder[0]).toBeGreaterThan(
+			mockClaimRemoteParticipant.mock.invocationCallOrder[0],
+		);
+	});
+
+	it('fails the head transaction when the invite cannot be linked', async () => {
+		const linkInvite = jest.fn(async () => {
+			throw createHttpError(409, 'the invite was adopted or discarded concurrently');
+		});
+		await expect(createBoundHydraHead({ ...input, linkInvite })).rejects.toMatchObject({ statusCode: 409 });
+		expect(mockFindCreatedHead).not.toHaveBeenCalled();
 	});
 
 	it('rejects a participant belonging to another relation wallet', async () => {

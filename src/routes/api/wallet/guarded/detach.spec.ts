@@ -13,6 +13,10 @@ jest.unstable_mockModule('@masumi/payment-source-v2/smart-wallet/guarded-wallet'
 jest.unstable_mockModule('./service', () => ({
 	loadPurchasingHotWallet: mockLoadHotWallet,
 	hotWalletBusyError: () => Object.assign(new Error('busy'), { status: 409 }),
+	toPublicGuardedWalletRecord: (record: Record<string, unknown>) => {
+		const { hydraSigningKeyEncrypted: _secret, ...rest } = record;
+		return { ...rest, hydraPartyVkey: (record.hydraPartyVkey as string | null | undefined) ?? null };
+	},
 }));
 jest.unstable_mockModule('./hydra/location', () => ({ findGuardedWalletInHead: mockFindInHead }));
 jest.unstable_mockModule('./hydra/transfers', () => ({

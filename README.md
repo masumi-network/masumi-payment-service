@@ -25,18 +25,23 @@ Learn more about Masumi in our [Introduction Guide](https://www.masumi.network/d
 
 ## Getting Started
 
-Prerequisites: Node.js ≥ 20, [pnpm](https://pnpm.io), and a PostgreSQL ≥ 13 database (the x402 migrations use the built-in `gen_random_uuid()`).
+Prerequisites: Node.js 24.22.1 or later in the 24.x line, [pnpm](https://pnpm.io), and a PostgreSQL ≥ 13 database (the x402 migrations use the built-in `gen_random_uuid()`).
+
+Choose native Koios, Iagon Insight, Demeter.run or the default Blockfrost service for each network. See [Cardano provider setup](docs/configuration.md#cardano-provider-selection) for Preprod and Mainnet examples. The seed requires Preprod. Mainnet is optional.
 
 ```bash
 git clone https://github.com/masumi-network/masumi-payment-service.git
 cd masumi-payment-service
 pnpm install                    # installs deps + generates the Prisma client
 
-cp .env.example .env            # then fill in DATABASE_URL, ENCRYPTION_KEY,
-                                # BLOCKFROST_API_KEY_PREPROD, ... (see docs/configuration.md)
-
-# Required before seeding Preprod payment sources (minimum for a new install):
-#   DATABASE_URL, ENCRYPTION_KEY, BLOCKFROST_API_KEY_PREPROD
+cp .env.example .env
+# Set DATABASE_URL and ENCRYPTION_KEY. Choose the Cardano provider before seeding.
+# Example for public Koios on Preprod, in .env
+# CARDANO_PROVIDER_PREPROD=koios
+# BLOCKFROST_API_KEY_PREPROD=preprod:koios
+# To add Mainnet with Koios, also set
+# CARDANO_PROVIDER_MAINNET=koios
+# BLOCKFROST_API_KEY_MAINNET=mainnet:koios
 # Recommended: ADMIN_KEY (a secure value; the seed falls back to a public default if unset)
 # Optional wallet mnemonics: PURCHASE_WALLET_* / SELLING_WALLET_* (brewed and printed if blank)
 # Legacy V1 sources: set SEED_V1_LEGACY=true (requires separate PURCHASE/SELLING_WALLET_V2_* when seeding both types)
@@ -84,9 +89,10 @@ are still cramped below ~1024px.
 
 ### Database migrations for contributors
 
-Use `pnpm run prisma:migrate` to apply checked-in migrations when installing or
-deploying — it runs `prisma migrate deploy` and does **not** need a shadow
-database.
+Use `pnpm run prisma:migrate` to apply checked-in migrations to a local or
+source install. It runs `prisma migrate deploy` and does **not** need a shadow
+database. The Docker image applies them itself on start, see
+[Migrations run on container start](docs/deployment.md#migrations-run-on-container-start).
 
 Use `pnpm run prisma:migrate:dev` only when you **author or edit** migrations.
 That command runs `prisma migrate dev`, which creates a temporary shadow

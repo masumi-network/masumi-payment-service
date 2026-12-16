@@ -105,6 +105,15 @@ model UnitValue {
   // relation and makes otherwise unrelated purchases serialize against each other.
   @@index([apiKeyId])
   @@index([apiKeyId, unit])
+  // Every RequestedFunds / PaidFunds / withdrawn-funds include and every pricing
+  // load joins on one of these foreign keys.
+  @@index([agentFixedPricingId])
+  @@index([paymentRequestId])
+  @@index([purchaseRequestId])
+  @@index([buyerWithdrawnPaymentRequestId])
+  @@index([buyerWithdrawnPurchaseRequestId])
+  @@index([sellerWithdrawnPaymentRequestId])
+  @@index([sellerWithdrawnPurchaseRequestId])
 }
 
 model HotWallet {
@@ -185,9 +194,13 @@ model GuardedWallet {
   policyId        String
   exchainWalletId String?
   /// The one asset agents pay in, in Exchain AssetId form: `lovelace` or `<policy>.<nameHex>`.
-  governedAsset   String    @default("lovelace")
-  HotWallet       HotWallet @relation(fields: [hotWalletId], references: [id], onDelete: Cascade)
-  HydraTransfers  GuardedHydraTransfer[]
+  governedAsset            String    @default("lovelace")
+  /// Stable raw 32-byte Ed25519 Hydra party verification key (hex) registered with Exchain.
+  hydraPartyVkey           String?
+  /// Encrypted Hydra signing key text envelope reused across heads opened for this guarded wallet.
+  hydraSigningKeyEncrypted String?
+  HotWallet                HotWallet @relation(fields: [hotWalletId], references: [id], onDelete: Cascade)
+  HydraTransfers           GuardedHydraTransfer[]
 }
 
 model HotWalletLowBalanceRule {
@@ -259,15 +272,37 @@ model Transaction {
   l2ReservationPreviousCollateralReturn      BigInt?
   /// When the head itself refused this transaction body, naming its hash.
   ///
-  /// The one signal that separates "we do not know what happened" from "this
-  /// can never confirm". Everything else about an unconfirmed L2 reservation is
-  /// ambiguous -- absence from replay does not prove absence from the ledger --
-  /// which is why a reservation without this stays held. With it, and once the
-  /// validity window has closed, the body is provably dead and the request can
-  /// be handed back for a fresh attempt.
+  /// Diagnostic only. A node can relay a body, withhold the snapshot that
+  /// applied it and still report it invalid, so a rejection does not prove the
+  /// body dead and never releases a reservation on its own. Release needs the
+  /// input proof (see l2ReservationInputRefs).
   l2RejectedByHeadAt                         DateTime?
   /// The head's own words for that refusal, kept for the operator.
   l2RejectedByHeadReason                     String?
+  /// Inputs (`txHash#index`) the reserved in-head body spends. The release nudge
+  /// spends the wallet's share of them, so once it applies the body never can
+  /// (l2-release-nudge-proof).
+  l2ReservationInputRefs                     String[]                        @default([])
+  /// Set when the reservation was auto-released on an input proof. A later
+  /// confirmation of such a body halts the head's replay (invariant breach).
+  l2ReleasedByInputProofAt                   DateTime?
+  /// Legacy, no longer written: the wallet UTxO an earlier release nudge
+  /// self-sent. Superseded by l2ReleaseNudgeTx.
+  l2ReleaseNudgeInputRef                     String?
+  /// The signed release nudge (CBOR hex): an in-head self-send of this body's
+  /// own wallet inputs into one output tagged with a random nonce datum. Its
+  /// exact output bytes in a verified snapshot prove the body can never apply
+  /// (l2-release-nudge-proof). Resent unchanged, so at most one nudge exists.
+  l2ReleaseNudgeTx                           String?
+  /// Set when an admin released this reservation without a proof that the body
+  /// is dead (the nudge never applied, or the row has no value floor). Like
+  /// l2ReleasedByInputProofAt, a later confirmation of the body halts replay.
+  l2ReleasedByOperatorAt                     DateTime?
+  /// Set when automatic recovery released an expired non-locking action because
+  /// one of its inputs was still in the node's live snapshot. It trusts the
+  /// local node, so like l2ReleasedByOperatorAt a later confirmation halts
+  /// replay and the admin re-apply can undo it.
+  l2ReleasedByUnspentInputsAt                DateTime?
   BlocksWallet                               HotWallet?
   // V2 batch txs: one Transaction row referenced from N PaymentRequests / PurchaseRequests.
   // For V1 single-item txs each list still holds at most one entry, so existing code paths are unchanged.
@@ -308,6 +343,8 @@ model Transaction {
   @@index([txHash])
   @@index([layer])
   @@index([hydraHeadId])
+  // The Hydra pending-transaction poll filters L2 rows by status.
+  @@index([layer, status])
 }
 
 model SwapTransaction {
@@ -465,6 +502,10 @@ model RegistryRequest {
   ExampleOutputs                 ExampleOutput[]
   SupportedPaymentSources        SupportedPaymentSource[]
   Verifications                  AgentVerification[]
+  /// A2A-only fields, kept off this table so every other entry type does not
+  /// carry NULL columns for them. Present iff `type` is A2A (enforced at the
+  /// API boundary — a DB CHECK cannot span the relation).
+  A2ADetail                      A2ARegistryDetail?
   /// V1-only legacy pricing. V2 pricing is owned by each SupportedPaymentSource.
   Pricing                        AgentPricing?
   CurrentTransaction             Transaction?             @relation(fields: [currentTransactionId], references: [id])
@@ -478,6 +519,41 @@ model RegistryRequest {
   @@index([recipientHotWalletId])
   @@index([deregistrationHotWalletId])
   @@index([requestedById])
+  // Registry sync filters by source and state, the lock by wallet, failure handling by tx.
+  @@index([paymentSourceId, state])
+  @@index([smartContractWalletId])
+  @@index([currentTransactionId])
+}
+
+/// A2A (MIP-002) endpoint descriptor, split out of RegistryRequest rather than
+/// added as two more nullable columns there. Every other entry type would carry
+/// NULLs for these, and A2A is the only type whose descriptor is more than a
+/// single URL — so it is the one type that earns its own row.
+///
+/// One-to-one with RegistryRequest (the FK IS the primary key), so this adds no
+/// duplicated registry fields: name, author, legal, tags, pricing, wallet and
+/// transaction lifecycle all stay on the parent and the whole mint/sync/
+/// deregister pipeline is inherited unchanged. See ADR 0010.
+///
+/// A row exists iff `RegistryRequest.type` is A2A. That invariant is enforced at
+/// the API boundary (getRegistryEndpointError), not by a DB CHECK, which cannot
+/// span the relation — the same posture as X402Network's facilitator XOR.
+model A2ARegistryDetail {
+  /// FK and PK in one: guarantees at most one detail row per registry entry.
+  registryRequestId String   @id
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+  /// URL of the agent's MIP-002 Agent Card JSON document. Fetched and validated
+  /// once at registration time (unless explicitly overridden); only the URL is
+  /// stored on chain, never the card body — same reasoning as x402ResourcesUrl.
+  /// NOT NULL: an A2A entry without a card URL is not representable here.
+  agentCardUrl      String
+  /// A2A protocol versions this agent declares, cross-checked against the
+  /// fetched card's `protocolVersions`. Emitted on chain as the raw (unchunked)
+  /// `a2a_protocol_versions` array. Non-empty is enforced at the API boundary.
+  protocolVersions  String[]
+
+  RegistryRequest RegistryRequest @relation(fields: [registryRequestId], references: [id], onDelete: Cascade)
 }
 
 /// One KERI/Veridian verification claim advertised by a registry entry. Flat,
@@ -689,6 +765,21 @@ model X402PaymentAttempt {
   paymentIdentifier        String?
   errorReason              String?
   errorMessage             String?
+  // Outbound only: the usage-credit unit and row the payment reserved against the key's spend
+  // cap. Null when the key was not usage limited (nothing was debited) and on legacy rows. The
+  // outbound settlement check reads these to give the reservation back when the authorization
+  // expires unused, long after the request that reserved it has returned.
+  reservedCreditUnit       String?
+  reservedCreditRowId      String?
+  // Outbound only: the signed authorization's method ('eip3009' or 'permit2'), nonce (0x bytes32
+  // for EIP-3009, a decimal uint256 for Permit2) and expiry, kept in clear (none can move funds)
+  // so the settlement check can find expired attempts without decrypting payloads.
+  authorizationMethod      String?
+  authorizationNonce       String?
+  authorizationValidBefore DateTime?
+  // Outbound only: the tx that used the authorization, once the settlement check finds it.
+  // Outbound attempts own no X402Settlement row: those rows record this node's inbound income.
+  settlementTxHash         String?
   ApiKey                   ApiKey                  @relation(fields: [apiKeyId], references: [id], onDelete: Cascade)
   Network                  X402Network             @relation(fields: [networkId], references: [id], onDelete: Restrict)
   EvmWallet                X402EvmWallet?          @relation(fields: [evmWalletId], references: [id], onDelete: Restrict)
@@ -706,6 +797,7 @@ model X402PaymentAttempt {
   @@index([paymentIdentifier])
   @@index([networkId, asset])
   @@index([status, createdAt])
+  @@index([status, authorizationValidBefore])
   @@index([evmWalletId])
   @@index([counterpartyWalletId])
   // Settle dedup/crash-window guards look up attempts by paymentPayloadHash
@@ -788,6 +880,10 @@ model InboxAgentRegistrationRequest {
   @@index([recipientHotWalletId])
   @@index([deregistrationHotWalletId])
   @@index([requestedById])
+  // Registry sync filters by source and state, the lock by wallet, failure handling by tx.
+  @@index([paymentSourceId, state])
+  @@index([smartContractWalletId])
+  @@index([currentTransactionId])
 }
 
 model ExampleOutput {
@@ -922,20 +1018,27 @@ model PaymentRequest {
   @@index([unresolvedHydraTerminalTxHash])
   @@index([hydraFanoutHandoffHeadId])
   @@index([layer])
+  // Per-wallet lock queries and wallet-scoped lists filter on the contract wallet.
+  @@index([smartContractWalletId, createdAt])
 }
 
 model PaymentActionData {
-  id                      String            @id @default(cuid())
-  createdAt               DateTime          @default(now())
-  updatedAt               DateTime          @updatedAt
-  requestedAction         PaymentAction
-  resultHash              String?
-  submittedTxHash         String?
-  errorType               PaymentErrorType?
-  errorNote               String?
-  PaymentRequestCurrent   PaymentRequest?   @relation("NextAction")
-  paymentRequestHistoryId String?
-  PaymentRequestHistory   PaymentRequest?   @relation("PaymentActionHistory", fields: [paymentRequestHistoryId], references: [id])
+  id                         String            @id @default(cuid())
+  createdAt                  DateTime          @default(now())
+  updatedAt                  DateTime          @updatedAt
+  requestedAction            PaymentAction
+  resultHash                 String?
+  submittedTxHash            String?
+  errorType                  PaymentErrorType?
+  errorNote                  String?
+  /// Operator hid this action from Needs Action. A DB trigger resets it when requestedAction, errorType or errorNote changes.
+  manualActionAcknowledgedAt DateTime?
+  PaymentRequestCurrent      PaymentRequest?   @relation("NextAction")
+  paymentRequestHistoryId    String?
+  PaymentRequestHistory      PaymentRequest?   @relation("PaymentActionHistory", fields: [paymentRequestHistoryId], references: [id])
+
+  // ActionHistory includes and history lookups join on this foreign key.
+  @@index([paymentRequestHistoryId])
 }
 
 model PurchaseRequest {
@@ -1042,19 +1145,26 @@ model PurchaseRequest {
   @@index([unresolvedHydraTerminalTxHash])
   @@index([hydraFanoutHandoffHeadId])
   @@index([layer])
+  // Per-wallet lock queries and wallet-scoped lists filter on the contract wallet.
+  @@index([smartContractWalletId, createdAt])
 }
 
 model PurchaseActionData {
-  id                       String             @id @default(cuid())
-  createdAt                DateTime           @default(now())
-  updatedAt                DateTime           @updatedAt
-  requestedAction          PurchasingAction
-  submittedTxHash          String?
-  errorType                PurchaseErrorType?
-  errorNote                String?
-  PurchaseRequestCurrent   PurchaseRequest?   @relation("NextAction")
-  purchaseRequestHistoryId String?
-  PurchaseRequestHistory   PurchaseRequest?   @relation("PurchaseActionHistory", fields: [purchaseRequestHistoryId], references: [id])
+  id                         String             @id @default(cuid())
+  createdAt                  DateTime           @default(now())
+  updatedAt                  DateTime           @updatedAt
+  requestedAction            PurchasingAction
+  submittedTxHash            String?
+  errorType                  PurchaseErrorType?
+  errorNote                  String?
+  /// Operator hid this action from Needs Action. A DB trigger resets it when requestedAction, errorType or errorNote changes.
+  manualActionAcknowledgedAt DateTime?
+  PurchaseRequestCurrent     PurchaseRequest?   @relation("NextAction")
+  purchaseRequestHistoryId   String?
+  PurchaseRequestHistory     PurchaseRequest?   @relation("PurchaseActionHistory", fields: [purchaseRequestHistoryId], references: [id])
+
+  // ActionHistory includes and history lookups join on this foreign key.
+  @@index([purchaseRequestHistoryId])
 }
 
 model PaymentSourceIdentifiers {
@@ -1265,6 +1375,7 @@ enum RegistryEntryType {
   Standard
   OpenApi
   X402
+  A2A
 }
 
 enum PaymentErrorType {
@@ -1570,6 +1681,11 @@ model WebhookDelivery {
   errorMessage String?
   deliveredAt  DateTime?
   durationMs   Int?
+
+  // The delivery queue polls by status and nextRetryAt; cleanup deletes by status and age.
+  @@index([status, nextRetryAt])
+  @@index([status, createdAt])
+  @@index([webhookEndpointId])
 }
 
 enum WebhookEventType {
@@ -1585,6 +1701,10 @@ enum WebhookEventType {
   X402_PAYMENT_FAILED
   X402_WALLET_LOW_BALANCE
   HYDRA_HEAD_LOW_BALANCE
+  HYDRA_HEAD_SNAPSHOT_ROUND_STUCK
+  HYDRA_HEAD_POST_TX_FAILED
+  HYDRA_HEAD_CONTEST_MISSING
+  HYDRA_HEAD_CONTEST_WATCH_ALERT
 }
 
 // Critical is retained for historical rows only: the dispatcher creates
@@ -1629,6 +1749,7 @@ enum HydraHeadStatus {
   Open
   Closed
   FanoutPossible
+  FanningOut
   Final
 }
 
@@ -1641,6 +1762,10 @@ enum HydraErrorType {
   TxInvalid
   /// Client input was invalid.
   InvalidInput
+  /// The head was closed on an older snapshot than this node holds and no contest landed.
+  ContestMissing
+  /// The contest watch could not see the head for longer than its alert threshold.
+  ContestWatchAlert
 }
 
 /// Lifecycle of a single incremental-commit (top-up) deposit into an Open head.
@@ -1666,8 +1791,9 @@ enum HydraTopupStatus {
   Absorbed
   /// The deposit was spent back to the wallet and the funds have arrived.
   ///
-  /// Distinct from asking for a recovery: `recoveryRequestedAt` records the
-  /// request, and this records the outcome. Without it a recovered deposit read
+  /// Distinct from asking for a recovery: `recoveryRequestedAt` records an
+  /// attempt, including one whose dispatch outcome is unknown. This status
+  /// records the confirmed outcome. Without it a recovered deposit read
   /// as "Submitted" forever, because the status describes what the head did
   /// with the deposit and the head never did anything — leaving an operator no
   /// way to tell posted-and-pending from home-and-safe.
@@ -1730,124 +1856,6 @@ model HydraRelation {
   @@unique([network, localHotWalletId, remoteWalletId])
   @@index([network])
   @@index([localHotWalletId])
-}
-
-/// A single Hydra head instance within a participant relation.
-/// Each head is one "session" — it goes through Idle → Open → Closed → Final.
-/// A relation can have many heads over its lifetime, but typically only one is Open.
-model HydraHead {
-  id        String   @id @default(cuid())
-  createdAt DateTime @default(now())
-  updatedAt DateTime @updatedAt
-
-  /// The participant relation this head belongs to
-  hydraRelationId String
-  HydraRelation   HydraRelation @relation(fields: [hydraRelationId], references: [id], onDelete: Cascade)
-
-  /// Hydra head identifier (assigned after Init)
-  headIdentifier String? @unique
-
-  /// Current status of the Hydra head
-  status HydraHeadStatus @default(Idle)
-
-  /// Contestation period in seconds (configured on the Hydra node)
-  contestationPeriod BigInt @default(86400)
-
-  /// Lifecycle timestamps
-  openedAt    DateTime?
-  closedAt    DateTime?
-  finalizedAt DateTime?
-
-  /// Deadline after which fanout is possible (set when head is closed)
-  contestationDeadline DateTime?
-
-  /// Latest activity timestamp for idle detection / auto-close
-  latestActivityAt DateTime?
-
-  /// Latest confirmed snapshot number (monotonically increasing while head is open)
-  latestSnapshotNumber BigInt @default(0)
-
-  /// Durable ordered history high-water mark. Both fields are null or both set.
-  lastReconciledSnapshotSequence         BigInt?
-  lastReconciledSnapshotTransactionIndex Int?
-
-  /// Set only after a Final head has completed authenticated history replay,
-  /// live-tip reconciliation, and has no pending L2 work left. Destructive
-  /// cleanup must require this marker rather than treating Final as sufficient.
-  reconciliationCompletedAt DateTime?
-
-  /// Operator surface for fail-closed replay halts: when the ordered replay is
-  /// stuck on one confirmed transaction (unparseable evidence, or an apply that
-  /// keeps returning retry), the stall is persisted here so it is visible in the
-  /// API/UI instead of only in logs. Cleared automatically when replay drains.
-  reconciliationStalledTxId   String?
-  reconciliationStalledReason String?
-  reconciliationStalledSince  DateTime?
-
-  /// Durable admission gate set before Close is sent. Reservation writers lock
-  /// the head row and refuse new L2 work once closing has begun.
-  isClosing Boolean @default(false)
-
-  /// When the admission gate above was taken.
-  ///
-  /// Written once, because the stalled-close reaper has to age off something the
-  /// rest of the service does not touch: `updatedAt` is refreshed by every write
-  /// to the row, including the ownerEpoch increment the connection manager makes
-  /// on every attach, so a flapping session hid a stuck latch from it forever.
-  closingSince DateTime?
-
-  /// L1 transaction hashes for head lifecycle events
-  initTxHash   String?
-  closeTxHash  String?
-  fanoutTxHash String?
-
-  /// Chain-replay anchor for hydra-node persistence-loss recovery: the block
-  /// point immediately BEFORE the block that carries the InitTx. A wiped node
-  /// restarted with `--start-chain-from <initChainSlot>.<initChainHash>`
-  /// re-observes the whole head from L1 (verified live on preprod; see
-  /// docs/hydra-persistence-recovery-verification.md). Both fields are null or
-  /// both set; written alongside initTxHash during on-chain verification.
-  initChainSlot BigInt?
-  initChainHash String?
-
-  /// Monotonic ownership fence (fencing token): incremented once per
-  /// head-session acquisition. Lifecycle writes carry it, so a stale session's
-  /// late write misses its guarded UPDATE and self-demotes instead of
-  /// clobbering (or durably disabling) a head a newer session owns.
-  ownerEpoch BigInt @default(0)
-
-  /// Errors that have occurred during the head's lifecycle
-  Errors HydraHeadError[]
-
-  /// Incremental-commit top-ups into this head
-  Topups HydraTopup[]
-
-  /// Incremental-decommit withdrawals out of this head
-  Withdrawals HydraDecommit[]
-
-  /// Guarded wallets moved into or out of this head.
-  GuardedWalletTransfers GuardedHydraTransfer[]
-
-  /// The local participant in this head (this server's wallet + node)
-  LocalParticipant HydraLocalParticipant?
-
-  /// Remote participants in this head (counterparties, public info only)
-  RemoteParticipants HydraRemoteParticipant[]
-
-  /// Transactions submitted through this head (L2)
-  Transactions Transaction[]
-
-  /// The redeemed invite that produced this head.
-  Invite HydraHeadInvite?
-
-  /// Is enabled
-  isEnabled Boolean @default(true)
-  // One non-Final head per relation is enforced by the partial unique index
-  // HydraHead_one_non_final_per_relation_key in the head-binding migration.
-
-  @@index([status])
-  @@index([hydraRelationId, status])
-  @@index([hydraRelationId, status, isEnabled])
 }
 
 /// Low-balance monitoring for a local participant's OWN funds inside its head.
@@ -1982,8 +1990,14 @@ model HydraTopup {
   /// The L1 self-payment that carves the exact amount into its own UTxO, when an
   /// exact amount was asked for. Recorded as soon as it is submitted: waiting for
   /// it to confirm is the longest part of a top-up, and without this there is no
-  /// transaction an operator can look up during that wait.
+  /// transaction an operator can look up during that wait. Stored after signing
+  /// and before submission.
   splitTxHash String?
+
+  /// Signed invalid-hereafter slot of the pre-split transaction. It is stored
+  /// with splitTxHash before submission, so an ambiguous submit can be checked
+  /// against a finite validity window. Null when no pre-split was built.
+  splitInvalidHereafterSlot BigInt?
 
   /// The incremental-commit deposit L1 transaction hash (64 hex).
   ///
@@ -2011,6 +2025,11 @@ model HydraTopup {
   /// transaction is in a block.
   nodeDeadline DateTime?
 
+  /// The token of the hot-wallet claim this top-up holds until its reconciler
+  /// releases it. A late release for this row then cannot free a newer claim
+  /// that took the wallet over after this one went stale.
+  walletClaimToken String?
+
   /// True when this row is the head's initial commit rather than a later top-up.
   ///
   /// The commit handler records its commit as a deposit so an operator can see
@@ -2031,7 +2050,7 @@ model HydraTopup {
 
   status HydraTopupStatus @default(Pending)
 
-  /// When the node was asked to spend this deposit back to the wallet.
+  /// When the latest recovery request was sent or may have reached the node.
   ///
   /// Recovery leaves no other trace: the deposit keeps its status, because what
   /// it records is what the head did with it, and the head did nothing. Without
@@ -2039,8 +2058,10 @@ model HydraTopup {
   /// second press — which is why it is recorded rather than left to the client
   /// to remember for as long as the page is open.
   ///
-  /// Requested, not completed: the node builds and posts the transaction after
-  /// answering, so the funds arrive later and this only says it was asked.
+  /// Attempted, not completed: a lost response may leave dispatch unknown, and
+  /// even an accepted request needs independent L1 evidence of a posted spend.
+  /// Written before dispatch as a compare-and-swap claim, then restored to its
+  /// prior value only when the node definitely did not receive the request.
   recoveryRequestedAt DateTime?
 
   @@index([hydraLocalParticipantId, status])
@@ -2093,16 +2114,16 @@ model HydraDecommit {
   /// Native-asset amounts it set out to remove, as { unit: quantityString }.
   requestedAssets Json
 
-  /// Lovelace that actually reached L1, as the head reported it. Null until the
-  /// withdrawal finalizes.
+  /// Lovelace that the node reported in its L1 decrement. Null until that
+  /// event arrives. Independent L1 depth is still required for Finalized.
   ///
   /// Rarely equal to the requested amount, and the difference is not a bug: a
   /// decommit removes whole outputs, so a token withdrawal carries the ADA that
   /// output held, and the L1 decrement's fee comes out of the value that travels.
   settledLovelace BigInt?
 
-  /// Native assets that actually reached L1, as { unit: quantityString }. Null
-  /// until the withdrawal finalizes.
+  /// Native assets the node reported in its L1 decrement, as
+  /// { unit: quantityString }. Null until that event arrives.
   settledAssets Json?
 
   /// Where the funds land on L1. The participant's own wallet address, recorded
@@ -2120,8 +2141,14 @@ model HydraDecommit {
   /// the value is gone from the head whatever happens next on L1.
   approvedAt DateTime?
 
-  /// When the node observed its own L1 decrement transaction, i.e. when the
-  /// funds actually became spendable on L1.
+  /// The node reported an L1 decrement. This is a retry marker, not independent
+  /// finality proof. The row stays Approved until the payout reaches L1 depth.
+  l1ObservedAt DateTime?
+
+  /// Last independent check of a Finalized payout. Orders rollback checks fairly.
+  l1CheckedAt DateTime?
+
+  /// When an independent L1 observer confirmed the payout at required depth.
   finalizedAt DateTime?
 
   /// The L1 transaction that paid the withdrawal out.
@@ -2137,82 +2164,8 @@ model HydraDecommit {
   @@index([status, updatedAt])
   @@index([hydraHeadId])
   @@index([decommitTxId])
-}
-
-/// Status of a Hydra Host deployment.
-enum HydraHostStatus {
-  /// Accepting new node placements.
-  Active
-  /// Reachable and serving existing heads, but no new placements.
-  Draining
-  /// Health checks are failing; existing heads keep their placement because a
-  /// head cannot be moved (its persistence directory is not relocatable).
-  Unreachable
-  /// Administratively disabled.
-  Disabled
-}
-
-/// A deployment that supervises hydra-node processes and exposes a token-gated
-/// control plane. Several Hosts may serve one payment service; a head is placed
-/// on exactly one Host at provisioning time and stays there for its whole life,
-/// because its persistence directory holds the only copy of the head state on
-/// that machine and cannot be moved.
-model HydraHost {
-  id        String   @id @default(cuid())
-  createdAt DateTime @default(now())
-  updatedAt DateTime @updatedAt
-
-  /// Operator-facing label.
-  name    String
-  network Network
-
-  /// Base URL of the Host control plane, e.g. https://hydra1.example.com.
-  /// Prefer TLS terminated in front of the Host. Plain HTTP requires the
-  /// explicit allowInsecureHttp opt-in below.
-  baseUrl String
-
-  /// Explicit operator opt-in for sending bearer tokens to an HTTP Host URL.
-  /// Intended for loopback or a separately secured private network only.
-  allowInsecureHttp Boolean @default(false)
-
-  /// Hostname the Host advertises for per-head peer ports. Recorded so the
-  /// counterparty handshake can be checked against what the Host actually
-  /// returns — etcd rejects a mismatch between advertised and cluster URLs.
-  publicPeerHost String
-
-  /// Encrypted admin token. Fleet operations only: provision, escrow-ack,
-  /// reconfigure, delete. Nullable so a Host may be registered for runtime use
-  /// without handing this service the ability to provision on it.
-  encryptedAdminToken String?
-
-  /// Encrypted user token. Runtime access to the proxied node API.
-  encryptedUserToken String
-
-  /// Last values reported by GET /v1/capabilities. Provisioning is refused when
-  /// these do not match what this service expects, so a version skew fails at
-  /// placement rather than at first commit.
-  hydraVersion        String?
-  scriptCatalogueHash String?
-  ledgerParamsHash    String?
-
-  /// Port this Host serves its Exchange Plane on, as the Host itself reports it.
-  ///
-  /// A property of the Host, not of this service: an invite's redemption URL is
-  /// built from it, so assuming one fleet-wide value sends counterparties to a
-  /// Host that never issued the nonce — which they see as a 404 and cannot act
-  /// on. Null until the first capabilities probe fills it in.
-  exchangePort Int?
-
-  status          HydraHostStatus @default(Active)
-  lastHealthAt    DateTime?
-  lastHealthError String?
-
-  Participants     HydraLocalParticipant[]
-  HydraHeadInvites HydraHeadInvite[]
-
-  @@unique([network, baseUrl])
-  /// Placement scans for an Active Host on a given network.
-  @@index([network, status])
+  @@index([status, l1ObservedAt])
+  @@index([status, l1CheckedAt])
 }
 
 /// Which side of a head offer this row represents.
@@ -2237,6 +2190,9 @@ enum HydraInviteStatus {
   Expired
   /// Withdrawn by the operator before anyone redeemed it.
   Revoked
+  /// Redeemed with a signature that did not verify. The node was removed and
+  /// the nonce stays spent; the operator issues a new invite to retry.
+  Failed
 }
 
 /// A signed proposal to open the next [[Hydra Head]] on a relation.
@@ -2399,7 +2355,7 @@ model TxSyncQuarantine {
   /// Retries are due when now() >= nextRetryAt. Backs off with attempts.
   nextRetryAt              DateTime               @default(now())
   /// Set once successfully processed or independently confirmed rolled back.
-  /// Rows are retained for audit.
+  /// Resolved rows are kept for TX_SYNC_QUARANTINE_RETENTION_DAYS (0 keeps all).
   resolvedAt               DateTime?
   /// Terminal failures (e.g. a deterministic parse error) stop being retried
   /// and must be looked at by an operator.

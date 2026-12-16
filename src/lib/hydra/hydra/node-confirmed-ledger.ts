@@ -11,6 +11,7 @@
  */
 
 import { resolveTxHash } from '@meshsdk/core';
+import { Transaction } from '@emurgo/cardano-serialization-lib-nodejs';
 import { CircularBuffer, setsEqual } from './node-frames';
 import { HydraProtocolError } from './errors';
 import { canonicalHydraTransactionIdSchema, historySnapshotConfirmedMessageSchema } from './schemas';
@@ -18,6 +19,17 @@ import { HydraConfirmedTransaction } from './types';
 import { type VerifiedHydraSnapshot } from './snapshot-verification';
 
 type SnapshotConfirmedMessage = ReturnType<typeof historySnapshotConfirmedMessageSchema.parse>;
+
+/** Witnesses can change without changing the transaction body or its id. */
+function hasSameConfirmedPayload(firstCborHex: string, secondCborHex: string): boolean {
+	const first = Transaction.from_hex(firstCborHex);
+	const second = Transaction.from_hex(secondCborHex);
+	return (
+		first.body().to_hex() === second.body().to_hex() &&
+		first.is_valid() === second.is_valid() &&
+		(first.auxiliary_data()?.to_hex() ?? null) === (second.auxiliary_data()?.to_hex() ?? null)
+	);
+}
 
 export function compareConfirmedTransactions(a: HydraConfirmedTransaction, b: HydraConfirmedTransaction): number {
 	const sequenceDifference =
@@ -35,6 +47,8 @@ export interface ConfirmedLedgerConfig {
 	maxRetainedTransactionCborBytes: number;
 	/** Durable high-water mark; replay entries at/before it are parsed but not retained. */
 	reconciledHistoryCursor?: { snapshotSequence: number; snapshotTransactionIndex: number };
+	/** Observers can validate confirmations without retaining a reconciliation queue. */
+	retainConfirmedTransactions?: boolean;
 }
 
 export class ConfirmedTransactionLedger {
@@ -49,10 +63,12 @@ export class ConfirmedTransactionLedger {
 	private _reconciledHistoryCursor: { snapshotSequence: number; snapshotTransactionIndex: number } | undefined;
 	private readonly _maxUnreconciledTransactions: number;
 	private readonly _maxRetainedTransactionCborBytes: number;
+	private readonly _retainConfirmedTransactions: boolean;
 
 	constructor(config: ConfirmedLedgerConfig) {
 		this._maxUnreconciledTransactions = config.maxUnreconciledTransactions;
 		this._maxRetainedTransactionCborBytes = config.maxRetainedTransactionCborBytes;
+		this._retainConfirmedTransactions = config.retainConfirmedTransactions !== false;
 		this._reconciledHistoryCursor = config.reconciledHistoryCursor ? { ...config.reconciledHistoryCursor } : undefined;
 	}
 
@@ -181,8 +197,8 @@ export class ConfirmedTransactionLedger {
 			}
 			const existing =
 				this._confirmedTransactions.get(computedTxId) ?? this._unreconciledConfirmedTransactions.get(computedTxId);
-			if (existing && existing.cborHex.toLowerCase() !== tx.cborHex.toLowerCase()) {
-				throw new HydraProtocolError('SnapshotConfirmed equivocated on the CBOR for one transaction id');
+			if (existing && !hasSameConfirmedPayload(existing.cborHex, tx.cborHex)) {
+				throw new HydraProtocolError('SnapshotConfirmed equivocated on the payload for one transaction id');
 			}
 			if (
 				existing &&
@@ -212,6 +228,9 @@ export class ConfirmedTransactionLedger {
 		if (new Set(validatedTransactions.map(({ tx }) => tx.txId)).size !== validatedTransactions.length) {
 			throw new HydraProtocolError('SnapshotConfirmed contained duplicate transaction identifiers');
 		}
+		// Contest observers have no payment reconciliation consumer. Keeping this
+		// queue would truncate their replay permanently once its budget fills.
+		if (!this._retainConfirmedTransactions) return { truncated: false };
 
 		for (const { tx, snapshotTransactionIndex, existing, isAfterCursor } of validatedTransactions) {
 			const isCurrentSnapshotProducer = protectedProducerTxIds.has(tx.txId);

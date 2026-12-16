@@ -16,20 +16,30 @@ import { prisma } from '@masumi/payment-core/db';
 import { logger } from '@masumi/payment-core/logger';
 import { withSerializableSlotRetry } from '@masumi/payment-core/serializable-semaphore';
 import { z } from '@masumi/payment-core/zod';
+import { createId } from '@paralleldrive/cuid2';
 import createHttpError from 'http-errors';
 
-import { HydraTransportError } from '@/lib/hydra';
+import {
+	HydraCommandRefusedUnsyncedError,
+	HydraCommandRejectedError,
+	HydraTransportAmbiguousError,
+	HydraTransportError,
+} from '@/lib/hydra';
 import { getHydraConnectionManager } from '@/services/hydra-connection-manager/hydra-connection-manager.service';
 import { recordHeadError } from '@/services/hydra-head-error/record';
-import { countHydraHeadActiveWork, hasActiveWork } from '@/utils/hydra/active-work';
+import { closeNonexecutionClientInput } from '@/services/hydra-close-admission/nonexecution-evidence';
+import { assertHydraCommitRecoveryRecorded, countHydraHeadActiveWork, hasActiveWork } from '@/utils/hydra/active-work';
 import { describeCloseWithActiveWork } from '@/utils/hydra/close-with-active-work';
 
+import { fanoutsInFlight } from './fanout-in-flight';
 import { lifecycleInput, lifecycleOutput } from './lifecycle';
 
 // --- Lifecycle: POST close ---
 
-export async function beginHydraHeadClose(headId: string, acknowledgedActiveEscrows = false): Promise<void> {
-	await withSerializableSlotRetry(
+type CloseAdmission = { closingSince: Date; closeAdmissionId: string };
+
+export async function beginHydraHeadClose(headId: string, acknowledgedActiveEscrows = false): Promise<CloseAdmission> {
+	return await withSerializableSlotRetry(
 		() =>
 			prisma.$transaction(
 				async (tx) => {
@@ -64,6 +74,7 @@ export async function beginHydraHeadClose(headId: string, acknowledgedActiveEscr
 
 					// Counted by the same function the readiness endpoint uses, so what
 					// the dialog offered and what this admits agree.
+					await assertHydraCommitRecoveryRecorded(tx, headId);
 					const activeWork = await countHydraHeadActiveWork(tx, headId);
 					// Refused by default, but never forbidden. Closing with live escrows
 					// fans them out to L1, where they stay collectible against the same
@@ -75,6 +86,8 @@ export async function beginHydraHeadClose(headId: string, acknowledgedActiveEscr
 						throw createHttpError(409, describeCloseWithActiveWork(head.contestationPeriod, activeWork));
 					}
 
+					const closingSince = new Date();
+					const closeAdmissionId = createId();
 					const claimed = await tx.hydraHead.updateMany({
 						where: {
 							id: headId,
@@ -83,9 +96,13 @@ export async function beginHydraHeadClose(headId: string, acknowledgedActiveEscr
 							isClosing: false,
 							initTxHash: { not: null },
 						},
-						data: { isClosing: true, closingSince: new Date() },
+						// `closeRefusedAt` reset here, not trusted to have been cleared:
+						// a refusal left over from an earlier attempt would let the reaper
+						// release this one while it may still post.
+						data: { isClosing: true, closingSince, closeAdmissionId, closeRefusedAt: null },
 					});
 					if (claimed.count !== 1) throw createHttpError(409, 'Hydra head close eligibility changed concurrently');
+					return { closingSince, closeAdmissionId };
 				},
 				{
 					isolationLevel: Prisma.TransactionIsolationLevel.Serializable,
@@ -97,11 +114,58 @@ export async function beginHydraHeadClose(headId: string, acknowledgedActiveEscr
 	);
 }
 
-async function releaseHydraHeadCloseAdmission(headId: string): Promise<void> {
+async function releaseHydraHeadCloseAdmission(headId: string, admission: CloseAdmission): Promise<void> {
 	await prisma.hydraHead.updateMany({
-		where: { id: headId, status: HydraHeadStatus.Open, isClosing: true },
-		data: { isClosing: false, closingSince: null },
+		where: { id: headId, status: HydraHeadStatus.Open, isClosing: true, closeAdmissionId: admission.closeAdmissionId },
+		data: { isClosing: false, closingSince: null, closeAdmissionId: null, closeRefusedAt: null },
 	});
+}
+
+/**
+ * The node rejected this Close, or the transport proved it never sent it.
+ *
+ * The answer stays ambiguous for the caller — the head may have been closed by
+ * the other party — but it does prove that this node will not post this Close.
+ * Recorded so the stalled-close reaper can release the latch once L1 shows the
+ * head still Open. Guarded on the latch, so it never outlives the attempt.
+ */
+async function recordHydraHeadCloseNonexecution(
+	headId: string,
+	admission: CloseAdmission,
+	reason: 'node-refused' | 'not-sent',
+): Promise<void> {
+	const refusedAt = new Date();
+	try {
+		await prisma.hydraHead.updateMany({
+			where: {
+				id: headId,
+				status: HydraHeadStatus.Open,
+				isClosing: true,
+				closeAdmissionId: admission.closeAdmissionId,
+			},
+			data: { closeRefusedAt: refusedAt },
+		});
+	} catch (writeError) {
+		// A failed head update must not lose definitive nonexecution proof. This
+		// separate row survives a process restart and names the exact admission.
+		await prisma.hydraHeadError.create({
+			data: {
+				hydraHeadId: headId,
+				errorType: HydraErrorType.CommandFailed,
+				errorMessage:
+					reason === 'node-refused'
+						? 'Hydra node refused this Close; head marker update reported an error'
+						: 'Hydra Close transport failed before dispatch; head marker update reported an error',
+				headStatus: HydraHeadStatus.Open,
+				clientInput: closeNonexecutionClientInput(admission.closeAdmissionId),
+				errorAt: refusedAt,
+			},
+		});
+		logger.error('[HydraAPI] Stored Close nonexecution proof after head update reported an error', {
+			headId,
+			writeError,
+		});
+	}
 }
 
 export const closeHeadInput = lifecycleInput.extend({
@@ -138,8 +202,9 @@ export const closeHeadPost = adminAuthenticatedEndpointFactory.build({
 			throw createHttpError(502, 'No active connection to Hydra head');
 		}
 
+		let admission: CloseAdmission | null = null;
 		try {
-			await beginHydraHeadClose(head.id, input.acknowledgeActiveEscrows === true);
+			admission = await beginHydraHeadClose(head.id, input.acknowledgeActiveEscrows === true);
 			await hydraHead.close();
 			await cm.flushHeadStatus(head.id);
 			const persistedHead = await prisma.hydraHead.findUnique({
@@ -151,11 +216,40 @@ export const closeHeadPost = adminAuthenticatedEndpointFactory.build({
 			logger.info(`[HydraAPI] Head ${head.id} close completed`, { status: persistedHead.status });
 			return { headId: head.id, status: persistedHead.status };
 		} catch (error) {
-			// Only a pre-send transport failure proves that neither this node nor a
-			// concurrent party could have moved the head out of Open. Any response after
-			// dispatch stays fail-closed until an authenticated status frame converges DB.
-			if (error instanceof HydraTransportError) {
-				await releaseHydraHeadCloseAdmission(head.id);
+			// A pre-send transport failure proves this node did not send Close. Another
+			// party may still close the head, so the reaper checks L1 before release.
+			// Any response after dispatch stays fail-closed until an authenticated
+			// status frame converges DB.
+			if (admission !== null && error instanceof HydraTransportError) {
+				try {
+					await releaseHydraHeadCloseAdmission(head.id, admission);
+				} catch (writeError) {
+					logger.error('[HydraAPI] Could not clear unsent Close admission; storing recovery proof', {
+						headId: head.id,
+						writeError,
+					});
+					try {
+						await recordHydraHeadCloseNonexecution(head.id, admission, 'not-sent');
+					} catch (proofError) {
+						logger.error('[HydraAPI] Could not persist unsent Close proof; close latch remains held', {
+							headId: head.id,
+							proofError,
+						});
+					}
+				}
+			} else if (
+				admission !== null &&
+				error instanceof HydraTransportAmbiguousError &&
+				error.cause instanceof HydraCommandRejectedError
+			) {
+				try {
+					await recordHydraHeadCloseNonexecution(head.id, admission, 'node-refused');
+				} catch (writeError) {
+					logger.error('[HydraAPI] Could not persist Close refusal; close latch remains held', {
+						headId: head.id,
+						writeError,
+					});
+				}
 			}
 			await recordHeadError(head.id, head.status, HydraErrorType.CommandFailed, error, 'Close');
 			throw error;
@@ -179,15 +273,36 @@ export const fanoutHeadPost = adminAuthenticatedEndpointFactory.build({
 			throw createHttpError(409, 'Cannot fanout a disabled Hydra head');
 		}
 
+		// Once a partial step has landed, hydra-node accepts only PartialFanout.
+		// The live status can be ahead of the stored one, so check both.
+		const cm = getHydraConnectionManager();
+		const hydraHead = cm.getHead(head.id);
+		if (head.status === HydraHeadStatus.FanningOut || hydraHead?.status === HydraHeadStatus.FanningOut) {
+			throw createHttpError(
+				409,
+				'Cannot fanout: the head is fanning out in steps; select what is left with POST /hydra/head/partial-fanout',
+			);
+		}
 		if (head.status !== HydraHeadStatus.FanoutPossible) {
 			throw createHttpError(409, `Cannot fanout: head status is ${head.status}, expected FanoutPossible`);
 		}
+		// The stored status can lag a fanout that just landed: the live head is then
+		// Final, or Idle once hydra-node greets without a head. Null means the node
+		// has not reported yet, which is no evidence either way.
+		if (hydraHead?.status != null && hydraHead.status !== HydraHeadStatus.FanoutPossible) {
+			throw createHttpError(409, `Cannot fanout: live head status is ${hydraHead.status}, expected FanoutPossible`);
+		}
 
-		const cm = getHydraConnectionManager();
-		const hydraHead = cm.getHead(head.id);
 		if (!hydraHead) {
 			throw createHttpError(502, 'No active connection to Hydra head');
 		}
+
+		// No await between this check and the add, so two requests cannot both pass.
+		// Thrown before the try: a refusal is not a failed command.
+		if (fanoutsInFlight.has(head.id)) {
+			throw createHttpError(409, 'Hydra head fanout is already in progress');
+		}
+		fanoutsInFlight.add(head.id);
 
 		try {
 			await hydraHead.fanout();
@@ -201,8 +316,19 @@ export const fanoutHeadPost = adminAuthenticatedEndpointFactory.build({
 			logger.info(`[HydraAPI] Head ${head.id} fanout completed`, { status: persistedHead.status });
 			return { headId: head.id, status: persistedHead.status };
 		} catch (error) {
+			// Behind the chain, the node drops Fanout without posting anything.
+			// Self-resolving, so it gets an actionable answer and no head error.
+			if (error instanceof HydraCommandRefusedUnsyncedError) {
+				throw createHttpError(
+					503,
+					`${error.message}. Fanout was not posted; send it again once the node has caught up.`,
+					{ expose: true },
+				);
+			}
 			await recordHeadError(head.id, head.status, HydraErrorType.CommandFailed, error, 'Fanout');
 			throw error;
+		} finally {
+			fanoutsInFlight.delete(head.id);
 		}
 	},
 });

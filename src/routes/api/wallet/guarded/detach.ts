@@ -2,7 +2,7 @@ import createHttpError from 'http-errors';
 import { inspectGuardedWallet } from '@masumi/payment-source-v2/smart-wallet/guarded-wallet';
 import { findGuardedWalletInHead } from './hydra/location';
 import { assertNoOpenTransfer, guardedWalletParams, withGuardedWalletLock } from './hydra/transfers';
-import { hotWalletBusyError, loadPurchasingHotWallet } from './service';
+import { hotWalletBusyError, loadPurchasingHotWallet, toPublicGuardedWalletRecord } from './service';
 
 type Scope = Parameters<typeof loadPurchasingHotWallet>[1];
 
@@ -30,6 +30,7 @@ export async function detachGuardedWallet(hotWalletId: string, scope: Scope) {
 	// A move prepared during the reads above would be lost with the row.
 	return await withGuardedWalletLock(guarded.id, async (tx) => {
 		await assertNoOpenTransfer(guarded.id, new Date(), tx);
-		return await tx.guardedWallet.delete({ where: { hotWalletId: hotWallet.id } });
+		const deleted = await tx.guardedWallet.delete({ where: { hotWalletId: hotWallet.id } });
+		return toPublicGuardedWalletRecord(deleted);
 	});
 }

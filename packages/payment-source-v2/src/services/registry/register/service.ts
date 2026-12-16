@@ -1,21 +1,13 @@
-import {
-	PaymentSourceType,
-	RegistrationState,
-	PricingType,
-	RegistryEntryType,
-	TransactionStatus,
-	X402PaymentScheme,
-} from '@/generated/prisma/client';
-import { REGISTRY_ENTRY_ON_CHAIN_TYPE } from '@masumi/payment-core/registry-entry-type';
+import { buildAgentMetadata, validateRegistrationPricing } from './metadata';
+import { PaymentSourceType, RegistrationState, TransactionStatus } from '@/generated/prisma/client';
 import { prisma } from '@masumi/payment-core/db';
 import { logger } from '@masumi/payment-core/logger';
 import type { UTxO } from '@meshsdk/core';
 import { convertNetwork } from '@/utils/converter/network-convert';
 import { lockAndQueryRegistryRequests } from '@/utils/db/lock-and-query-registry-request';
 import { retryOnSerializationConflict } from '@masumi/payment-core/db-retry';
-import { DEFAULTS } from '@masumi/payment-core/config';
 import { getRegistryScriptFromNetworkHandlerV2 } from '@/utils/generator/contract-generator';
-import { stringToMetadata, cleanMetadata } from '@/utils/converter/metadata-string-convert';
+import { getCachedChainProtocolParameters } from '@/utils/mesh-cost-model-sync';
 import { Mutex, MutexInterface, tryAcquire } from 'async-mutex';
 import { interpretBlockchainError } from '@masumi/payment-core/blockchain-error-interpreter';
 import { sortUtxosByLovelaceDesc } from '@/utils/utxo';
@@ -27,18 +19,12 @@ import {
 } from '@/services/shared';
 import {
 	generateRegistryAssetNameV2,
-	type RegistryMetadata,
 	registryNonceForIndex,
 	resolveRegistryFundingLovelace,
 	resolveRegistryRecipientWalletAddress,
 	V2_REGISTRY_MAX_MINTS_PER_UTXO,
 } from '@/services/registry/shared';
-import {
-	assertTxSizeWithinLimit,
-	isTxSizeWithinLimit,
-	pickBatchCollateral,
-	shrinkBatchToFit,
-} from '../../../builders/batch-helpers';
+import { pickBatchCollateral, shrinkBatchToFit } from '../../../builders/batch-helpers';
 import { type BatchRegistryMintItem, generateRegistryBatchMintTransaction } from '../../../builders/batch-registry';
 import { ensureCollateralReady } from '../../wallet-collateral/ensure-collateral-ready';
 import {
@@ -48,8 +34,7 @@ import {
 } from '../../wallet-collateral/prep-failure-guard';
 import { unlockHotWalletIfNoPendingTransaction } from '../../wallet-lock-helpers';
 import { asV2Provider } from '../../provider-cast';
-import { MAX_SUPPORTED_PAYMENT_SOURCES, SupportedPaymentSourceChain } from '@/types/payment-source';
-import { verificationRowToApi, verificationsToMetadata, type AgentVerificationRow } from '@/types/verification';
+import { buildSignedRegistryMintPrefix } from './signed-batch';
 
 // V2 registry batch sizing. The on-chain `MintAction` validator runs once for
 // the policy bucket and verifies every minted asset name against the set of
@@ -61,32 +46,12 @@ import { verificationRowToApi, verificationsToMetadata, type AgentVerificationRo
 // block (see batch-registry.ts), and per-agent metadata can be large once
 // verification claims, example outputs, and multiple payment sources are
 // folded in (see buildAgentMetadata). At 7 a fully-populated batch routinely
-// overran MAX_SAFE_TX_BYTES. The size-aware shrink below is the real guard —
+// overran the available transaction size. The signed-size shrink below is the guard;
 // this cap just keeps the common case from wasting build passes on a batch
 // that will always shrink.
 const REGISTRY_BATCH_SIZE = 5;
 
 const mutex = new Mutex();
-
-type RegistrySupportedPaymentSourceMetadataRow = {
-	chain: string;
-	network: string;
-	paymentSourceType: PaymentSourceType | null;
-	address: string;
-	scheme?: X402PaymentScheme | null;
-	dynamicAsset?: string | null;
-	dynamicDecimals?: number | null;
-	fixedDecimals?: number | null;
-	payTo?: string | null;
-	resource?: string | null;
-	extra?: unknown;
-	Pricing: {
-		pricingType: PricingType;
-		FixedPricing?: {
-			Amounts: Array<{ unit: string; amount: bigint }>;
-		} | null;
-	} | null;
-};
 
 type LockedPaymentSource = Awaited<ReturnType<typeof lockAndQueryRegistryRequests>>[number];
 type RegistryRequestRecord = LockedPaymentSource['RegistryRequest'][number];
@@ -97,231 +62,6 @@ type ValidatedRegistryItem = {
 	assetName: string;
 	policyId: string;
 };
-
-export function validateRegistrationPricing(request: {
-	Pricing: unknown;
-	SupportedPaymentSources: RegistrySupportedPaymentSourceMetadataRow[];
-}): void {
-	if (request.Pricing != null) {
-		throw new Error('V2 registry requests must not contain top-level AgentPricing');
-	}
-	if (request.SupportedPaymentSources.length === 0) {
-		throw new Error('V2 registry requests require at least one supported payment source');
-	}
-
-	for (const [index, source] of request.SupportedPaymentSources.entries()) {
-		if (source.Pricing == null) {
-			throw new Error(`Supported payment source ${index + 1} is missing pricing`);
-		}
-		if (
-			source.Pricing.pricingType !== PricingType.Fixed &&
-			source.Pricing.pricingType !== PricingType.Free &&
-			source.Pricing.pricingType !== PricingType.Dynamic
-		) {
-			throw new Error(`Supported payment source ${index + 1} has an unsupported pricing type`);
-		}
-		const amounts = source.Pricing.FixedPricing?.Amounts ?? [];
-		if (source.Pricing.pricingType === PricingType.Fixed && amounts.length === 0) {
-			throw new Error(`Supported payment source ${index + 1} has no fixed pricing amounts`);
-		}
-		if (source.Pricing.pricingType !== PricingType.Fixed && source.Pricing.FixedPricing != null) {
-			throw new Error(`Supported payment source ${index + 1} has fixed amounts for non-fixed pricing`);
-		}
-		if (
-			source.chain === SupportedPaymentSourceChain.EVM &&
-			source.Pricing.pricingType === PricingType.Fixed &&
-			(amounts.length !== 1 || source.fixedDecimals == null)
-		) {
-			throw new Error(`Fixed x402 payment source ${index + 1} requires one asset and decimals`);
-		}
-	}
-}
-
-export function buildAgentMetadata(request: {
-	name: string;
-	description: string | null;
-	type: RegistryEntryType;
-	apiBaseUrl: string | null;
-	openApiSpecUrl: string | null;
-	x402ResourcesUrl: string | null;
-	ExampleOutputs: Array<{ name: string; mimeType: string; url: string }>;
-	capabilityName?: string | null;
-	capabilityVersion?: string | null;
-	authorName: string | null;
-	authorContactEmail: string | null;
-	authorContactOther: string | null;
-	authorOrganization: string | null;
-	privacyPolicy: string | null;
-	terms: string | null;
-	other: string | null;
-	tags: string[];
-	Pricing: unknown;
-	metadataVersion: number;
-	SupportedPaymentSources: RegistrySupportedPaymentSourceMetadataRow[];
-	// Persisted AgentVerification rows; reshaped to nested form before emit.
-	Verifications?: AgentVerificationRow[];
-}): RegistryMetadata {
-	const supportedPaymentSources = request.SupportedPaymentSources;
-	if (supportedPaymentSources.length === 0) {
-		throw new Error('Cannot register agent: V2 requires at least one supported payment source');
-	}
-	if (supportedPaymentSources.length > MAX_SUPPORTED_PAYMENT_SOURCES) {
-		throw new Error(
-			`Cannot register agent: ${supportedPaymentSources.length} payment sources exceed ` +
-				`the on-chain maximum of ${MAX_SUPPORTED_PAYMENT_SOURCES}`,
-		);
-	}
-	// Mirror the V1 builder's hard version guard: a V2 row carrying a V1
-	// metadata version would gate off supported_payment_sources while V2 no
-	// longer emits a top-level agentPricing block — minting a permanently
-	// unpurchasable entry with no pricing at all. Fail the registration
-	// instead. Only reachable via corrupt/hand-edited rows; the route always
-	// writes the current version for V2.
-	if (request.metadataVersion < DEFAULTS.DEFAULT_REGISTRY_METADATA_VERSION) {
-		throw new Error(
-			`Cannot register agent: V2 requires metadataVersion >= ${DEFAULTS.DEFAULT_REGISTRY_METADATA_VERSION}`,
-		);
-	}
-	// Optional KERI/Veridian verification claims (see @masumi/payment-core/
-	// verification). Gated on the same metadata version as supported_payment_sources
-	// (a v2-metadata concept); self-describing on chain for third-party verification.
-	const verificationRows = request.Verifications ?? [];
-	const verificationsMetadata =
-		request.metadataVersion >= DEFAULTS.DEFAULT_REGISTRY_METADATA_VERSION && verificationRows.length > 0
-			? verificationsToMetadata(verificationRows.map(verificationRowToApi), stringToMetadata)
-			: undefined;
-	const metadata = {
-		// Standard entries emit no `type` (undefined -> stripped by cleanMetadata)
-		// so their metadata stays byte-identical to pre-type-discriminator mints.
-		type: REGISTRY_ENTRY_ON_CHAIN_TYPE[request.type],
-		name: stringToMetadata(request.name),
-		description: stringToMetadata(request.description),
-		// Null for OpenApi/X402 entries -> omitted by cleanMetadata.
-		api_base_url: stringToMetadata(request.apiBaseUrl),
-		// Set only for OpenApi entries; null otherwise -> omitted by cleanMetadata.
-		openapi_spec_url: stringToMetadata(request.openApiSpecUrl),
-		// Set only for X402 entries; null otherwise -> omitted by cleanMetadata.
-		x402_resources_url: stringToMetadata(request.x402ResourcesUrl),
-		example_output: request.ExampleOutputs.map((exampleOutput) => ({
-			name: stringToMetadata(exampleOutput.name),
-			mime_type: stringToMetadata(exampleOutput.mimeType),
-			url: stringToMetadata(exampleOutput.url),
-		})),
-		capability:
-			request.capabilityName && request.capabilityVersion
-				? {
-						name: stringToMetadata(request.capabilityName),
-						version: stringToMetadata(request.capabilityVersion),
-					}
-				: undefined,
-		author: {
-			name: stringToMetadata(request.authorName),
-			contact_email: stringToMetadata(request.authorContactEmail),
-			contact_other: stringToMetadata(request.authorContactOther),
-			organization: stringToMetadata(request.authorOrganization),
-		},
-		legal: {
-			privacy_policy: stringToMetadata(request.privacyPolicy),
-			terms: stringToMetadata(request.terms),
-			other: stringToMetadata(request.other),
-		},
-		tags: request.tags,
-		image: stringToMetadata(DEFAULTS.DEFAULT_IMAGE),
-		metadata_version: request.metadataVersion.toString(),
-		supported_payment_sources:
-			request.metadataVersion >= DEFAULTS.DEFAULT_REGISTRY_METADATA_VERSION
-				? supportedPaymentSources.map((source) => {
-						if (source.Pricing == null) {
-							throw new Error('Cannot register agent: supported payment source pricing is missing');
-						}
-						const fixedAmounts = source.Pricing.FixedPricing?.Amounts ?? [];
-						// Completeness checks run BEFORE the pricing object is built so a
-						// missing decimals value can never be stringified into emitted
-						// metadata as the literal "null".
-						if (source.chain === SupportedPaymentSourceChain.EVM) {
-							if (source.payTo == null) {
-								throw new Error('Cannot register agent: x402 supported payment source is incomplete');
-							}
-							if (
-								source.Pricing.pricingType === PricingType.Fixed &&
-								(fixedAmounts.length !== 1 || source.fixedDecimals == null)
-							) {
-								throw new Error('Cannot register agent: fixed x402 pricing is incomplete');
-							}
-							if (
-								source.Pricing.pricingType === PricingType.Dynamic &&
-								(source.dynamicAsset == null) !== (source.dynamicDecimals == null)
-							) {
-								throw new Error('Cannot register agent: dynamic x402 pricing is incomplete');
-							}
-							if (
-								source.Pricing.pricingType === PricingType.Free &&
-								(source.dynamicAsset != null ||
-									source.dynamicDecimals != null ||
-									source.fixedDecimals != null ||
-									fixedAmounts.length > 0)
-							) {
-								throw new Error('Cannot register agent: free x402 pricing must not include an asset or amount');
-							}
-						}
-						const pricing =
-							source.Pricing.pricingType === PricingType.Fixed
-								? {
-										pricingType: PricingType.Fixed,
-										fixed: fixedAmounts.map((amount) => ({
-											asset: stringToMetadata(amount.unit, false),
-											amount: amount.amount.toString(),
-											...(source.chain === SupportedPaymentSourceChain.EVM
-												? { decimals: String(source.fixedDecimals) }
-												: {}),
-										})),
-									}
-								: source.Pricing.pricingType === PricingType.Dynamic &&
-									  source.chain === SupportedPaymentSourceChain.EVM &&
-									  source.dynamicAsset != null
-									? {
-											pricingType: PricingType.Dynamic,
-											dynamic: [
-												{
-													asset: stringToMetadata(source.dynamicAsset, false),
-													decimals: String(source.dynamicDecimals),
-												},
-											],
-										}
-									: { pricingType: source.Pricing.pricingType };
-
-						if (source.chain === SupportedPaymentSourceChain.EVM) {
-							return {
-								chain: stringToMetadata(source.chain),
-								network: stringToMetadata(String(source.network)),
-								settlement: {
-									scheme: stringToMetadata(source.scheme ?? X402PaymentScheme.Exact),
-									payTo: stringToMetadata(source.payTo),
-									resource: stringToMetadata(source.resource),
-									// Prisma represents an omitted nullable JSON field as null.
-									// Cardano metadata has no null value, so omit it before Mesh
-									// recursively converts this object to metadatum.
-									extra: source.extra ?? undefined,
-								},
-								pricing,
-							};
-						}
-						return {
-							chain: stringToMetadata(source.chain),
-							network: stringToMetadata(String(source.network)),
-							settlement: {
-								paymentSourceType:
-									source.paymentSourceType != null ? stringToMetadata(source.paymentSourceType) : undefined,
-								address: stringToMetadata(source.address),
-							},
-							pricing,
-						};
-					})
-				: undefined,
-		verifications: verificationsMetadata,
-	};
-	return cleanMetadata(metadata) as RegistryMetadata;
-}
 
 async function markRequestFailed(
 	request: RegistryRequestRecord,
@@ -416,34 +156,6 @@ function validateAndBuildItem(
 			metadata,
 		},
 	};
-}
-
-/**
- * Peel registry items off the END of a pre-sorted batch until the built
- * (default-exUnits) tx fits within MAX_SAFE_TX_BYTES, returning the largest
- * fitting prefix plus its evaluation tx (so the caller can reuse it for the
- * evaluateTx fee pass without rebuilding). Tx size does not depend on the
- * evaluated redeemer budget, so the default-exUnits build is a faithful size
- * proxy for the final budgeted build.
- *
- * This is the async analogue of `shrinkBatchToFit`: the builder is async and
- * therefore cannot run inside that helper's synchronous predicate. Returns
- * `fit: []` when even a single item overruns the cap, signalling the caller to
- * route that item through the single-item fallback.
- */
-async function shrinkRegistryBatchToTxSize(
-	fit: ValidatedRegistryItem[],
-	buildEvalTx: (items: BatchRegistryMintItem[]) => Promise<string>,
-): Promise<{ fit: ValidatedRegistryItem[]; evaluationTx: string; dropped: number }> {
-	let working = fit;
-	while (working.length > 0) {
-		const evaluationTx = await buildEvalTx(working.map((v) => v.item));
-		if (isTxSizeWithinLimit(evaluationTx)) {
-			return { fit: working, evaluationTx, dropped: fit.length - working.length };
-		}
-		working = working.slice(0, working.length - 1);
-	}
-	return { fit: [], evaluationTx: '', dropped: fit.length };
 }
 
 export async function registerAgentV2() {
@@ -642,14 +354,11 @@ export async function registerAgentV2() {
 						return;
 					}
 
-					// Shrink the batch until tx-size is safe. We do NOT pre-check
-					// no-collateral-overlap here: the mint path tolerates the
-					// `firstUtxo == collateral` case (mesh routes the ref into both
-					// body fields and dedupes the collateral side at assembly
-					// time). Forcing the current separate-collateral policy onto
-					// mint-only batches would block 1-UTxO wallets from minting at
-					// all. Tx-size is checked inline after the build pass via
-					// assertTxSizeWithinLimit further down.
+					// Prepare the candidate batch. The signed-size loop below shrinks it
+					// if needed. The mint path permits `firstUtxo == collateral`:
+					// Mesh puts the ref in both body fields and dedupes collateral
+					// during assembly. A separate collateral requirement would block
+					// wallets with one UTxO. The loop checks the live L1 size limit.
 					const shrinkResult = shrinkBatchToFit(validated, () => ({ ok: true }));
 
 					if (shrinkResult.fit.length === 0) {
@@ -665,18 +374,16 @@ export async function registerAgentV2() {
 						);
 					}
 
-					// Size-aware pre-shrink. The combined CIP-25 metadata block (one
-					// `721` label spanning every item, see batch-registry.ts) grows with
-					// both batch size and per-agent metadata (verification claims, example
-					// outputs, payment sources). A full batch can overrun
-					// MAX_SAFE_TX_BYTES. Build with default exUnits (tx size is
-					// independent of the evaluated budget) and peel items off the END
-					// until the batch fits, preserving the largest viable batch. Dropped
-					// items stay in RegistrationRequested and re-batch on the next tick.
+					// Build, evaluate, and sign the largest prefix that fits the current
+					// L1 protocol limit. Dropped items stay queued for the next tick.
 					let fit = shrinkResult.fit;
-					let evaluationTx: string;
+					let unsignedTx: string;
+					let signedTx: string;
 					try {
-						const sized = await shrinkRegistryBatchToTxSize(fit, (subsetItems) =>
+						const protocolParameters =
+							getCachedChainProtocolParameters(rpcApiKey) ??
+							(await blockchainProvider.fetchProtocolParameters(Number.NaN));
+						const buildMintTx = (subsetItems: BatchRegistryMintItem[], mintBudget?: { mem: number; steps: number }) =>
 							generateRegistryBatchMintTransaction(
 								asV2Provider(blockchainProvider),
 								network,
@@ -686,16 +393,21 @@ export async function registerAgentV2() {
 								subsetItems,
 								collateralUtxo,
 								spendableUtxos,
-								undefined,
+								mintBudget,
 								rpcApiKey,
-							),
+							);
+						const sized = await buildSignedRegistryMintPrefix(
+							fit.map((v) => v.item),
+							protocolParameters,
+							(subsetItems) => buildMintTx(subsetItems),
+							async (evaluationTx) => await blockchainProvider.evaluateTx(evaluationTx),
+							(subsetItems, mintBudget) => buildMintTx(subsetItems, mintBudget),
+							(tx) => wallet.signTx(tx, true),
 						);
-						if (sized.fit.length === 0) {
-							// The highest-priority item alone exceeds the tx-size cap — its
-							// metadata is too large to ever mint as-is. Fail it hard; the
-							// remaining items keep their queued state and re-batch next tick
-							// without it (markRequestFailed clears the shared wallet lock).
-							logger.error('V2 register batch: a single item exceeds the tx-size cap; marking it failed', {
+						if (sized == null) {
+							// The first item alone exceeds the protocol size limit.
+							// Fail it so later requests can proceed on the next tick.
+							logger.error('V2 register batch: a single item exceeds the tx-size limit; marking it failed', {
 								requestId: fit[0].request.id,
 							});
 							await markRequestFailed(
@@ -704,56 +416,16 @@ export async function registerAgentV2() {
 							);
 							return;
 						}
-						if (sized.dropped > 0) {
+						if (sized.fitCount < fit.length) {
 							logger.warn(
-								`V2 register batch shrunk from ${fit.length} to ${sized.fit.length} for tx-size; deferring ${sized.dropped} to next tick`,
+								`V2 register batch shrunk from ${fit.length} to ${sized.fitCount} for signed tx-size; deferring ${fit.length - sized.fitCount} to next tick`,
 							);
 						}
-						fit = sized.fit;
-						evaluationTx = sized.evaluationTx;
-					} catch (sizeError) {
-						logger.error('V2 register batch size-shrink build failed; marking batch failed', {
-							error:
-								sizeError instanceof Error
-									? { message: sizeError.message, stack: sizeError.stack, name: sizeError.name }
-									: sizeError,
-							batchSize: fit.length,
-						});
-						await markBatchFailed(fit, sizeError);
-						return;
-					}
-
-					const items = fit.map((v) => v.item);
-
-					let unsignedTx: string;
-					try {
-						// Two-pass evaluateTx: pass 1 (the size-shrink build above, reused
-						// here as `evaluationTx`) with default exUnits; pass 2 with the
-						// single MINT redeemer budget the validator returns (V2 mint
-						// contract shares one redeemer for the whole policy bucket).
-						const estimatedFee = (await blockchainProvider.evaluateTx(evaluationTx)) as Array<{
-							tag?: string;
-							budget: { mem: number; steps: number };
-						}>;
-						const mintBudget = estimatedFee.find((action) => action.tag === 'MINT')?.budget ?? estimatedFee[0]?.budget;
-						if (mintBudget == null) {
-							throw new Error('evaluateTx returned no MINT budget for V2 register batch');
-						}
-						unsignedTx = await generateRegistryBatchMintTransaction(
-							asV2Provider(blockchainProvider),
-							network,
-							script,
-							address,
-							policyId,
-							items,
-							collateralUtxo,
-							spendableUtxos,
-							mintBudget,
-							rpcApiKey,
-						);
-						assertTxSizeWithinLimit(unsignedTx, 'v2-registry-batch-mint');
+						fit = fit.slice(0, sized.fitCount);
+						unsignedTx = sized.unsignedTx;
+						signedTx = sized.signedTx;
 					} catch (batchError) {
-						logger.error('V2 register batch build failed; marking batch failed', {
+						logger.error('V2 register batch build or sign failed; marking batch failed', {
 							error:
 								batchError instanceof Error
 									? { message: batchError.message, stack: batchError.stack, name: batchError.name }
@@ -761,21 +433,6 @@ export async function registerAgentV2() {
 							batchSize: fit.length,
 						});
 						await markBatchFailed(fit, batchError);
-						return;
-					}
-
-					let signedTx: string;
-					try {
-						signedTx = await wallet.signTx(unsignedTx, true);
-					} catch (signError) {
-						logger.error('V2 register batch sign failed; marking batch failed', {
-							error:
-								signError instanceof Error
-									? { message: signError.message, stack: signError.stack, name: signError.name }
-									: signError,
-							batchSize: fit.length,
-						});
-						await markBatchFailed(fit, signError);
 						return;
 					}
 

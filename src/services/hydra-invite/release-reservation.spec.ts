@@ -16,11 +16,17 @@ const mockParticipantDeleteMany = jest.fn() as AnyMock;
 const mockSecretDeleteMany = jest.fn() as AnyMock;
 const mockInviteFindMany = jest.fn() as AnyMock;
 const mockHostFindUnique = jest.fn() as AnyMock;
-const mockRemoveHostNode = jest.fn() as AnyMock;
+const mockRemoveUnclaimedHostNode = jest.fn() as AnyMock;
 const mockWithdrawNodeFunds = jest.fn() as AnyMock;
 
 const tx = {
-	hydraLocalParticipant: { findMany: mockParticipantFindMany, deleteMany: mockParticipantDeleteMany },
+	hydraLocalParticipant: {
+		findMany: mockParticipantFindMany,
+		findUnique: async () => ({ hydraHeadId: null, hydraSecretKeyId: 'key-1' }),
+		deleteMany: mockParticipantDeleteMany,
+	},
+	hydraHeadInvite: { findFirst: async () => null },
+	walletFundTransfer: { findFirst: async () => null },
 	hydraSecretKey: { deleteMany: mockSecretDeleteMany },
 };
 
@@ -29,12 +35,18 @@ jest.unstable_mockModule('@masumi/payment-core/db', () => ({
 		hydraLocalParticipant: { findMany: mockParticipantFindMany },
 		hydraHeadInvite: { findMany: mockInviteFindMany },
 		hydraHost: { findUnique: mockHostFindUnique },
+		walletFundTransfer: { findMany: async () => [] },
 		$transaction: (run: (client: typeof tx) => Promise<unknown>) => run(tx),
 	},
 }));
 
+jest.unstable_mockModule('@masumi/payment-core/serializable-semaphore', () => ({
+	withSerializableSlotRetry: async (operation: () => Promise<unknown>) => operation(),
+}));
+jest.unstable_mockModule('@/services/hydra-node-funding/node-address', () => ({ nodeCardanoAddress: () => 'addr' }));
+
 jest.unstable_mockModule('@/services/hydra-host/client', () => ({
-	removeHostNode: mockRemoveHostNode,
+	removeUnclaimedHostNode: mockRemoveUnclaimedHostNode,
 	HydraHostRequestError: class HydraHostRequestError extends Error {
 		constructor(
 			message: string,
@@ -59,13 +71,21 @@ jest.unstable_mockModule('@masumi/payment-core/logger', () => ({
 
 let releaseReservedParticipants: typeof import('./release-reservation').releaseReservedParticipants;
 let releaseAbandonedReservations: typeof import('./release-reservation').releaseAbandonedReservations;
+let canRemoveReservedHostNode: typeof import('./release-reservation').canRemoveReservedHostNode;
 
 beforeAll(async () => {
-	({ releaseReservedParticipants, releaseAbandonedReservations } = await import('./release-reservation'));
+	({ releaseReservedParticipants, releaseAbandonedReservations, canRemoveReservedHostNode } =
+		await import('./release-reservation'));
 });
 
 const RESERVATION = { hydraHostId: 'host-1', hostNodeId: 'node-1' };
 const HOST = { baseUrl: 'https://host.example', encryptedAdminToken: 'token', allowInsecureHttp: false };
+const PARTICIPANT = {
+	id: 'participant-1',
+	hydraSecretKeyId: 'key-1',
+	cardanoVkey: 'vkey',
+	Wallet: { PaymentSource: { network: 'Preprod' } },
+};
 
 function sweep(code: string) {
 	return { address: 'addr', balanceLovelace: '0', txHash: null, reason: null, code };
@@ -73,11 +93,11 @@ function sweep(code: string) {
 
 beforeEach(() => {
 	jest.clearAllMocks();
-	mockParticipantFindMany.mockResolvedValue([{ id: 'participant-1', hydraSecretKeyId: 'key-1' }]);
+	mockParticipantFindMany.mockResolvedValue([PARTICIPANT]);
 	mockInviteFindMany.mockResolvedValue([]);
 	mockWithdrawNodeFunds.mockResolvedValue(sweep('dust'));
 	mockHostFindUnique.mockResolvedValue(HOST);
-	mockRemoveHostNode.mockResolvedValue(undefined);
+	mockRemoveUnclaimedHostNode.mockResolvedValue(undefined);
 });
 
 describe('releaseReservedParticipants', () => {
@@ -104,11 +124,12 @@ describe('releaseReservedParticipants', () => {
 		expect(result).toEqual({ released: 0, retained: 1 });
 	});
 
-	// Nothing is behind a key that does not exist here, so keeping the row would
-	// protect nothing.
-	it('deletes a node whose key was never stored here', async () => {
+	// The last signer can still be on the Host.
+	it('keeps a node whose Cardano key is only on the Host', async () => {
 		mockWithdrawNodeFunds.mockResolvedValue(sweep('no-key'));
-		expect(await releaseReservedParticipants(RESERVATION)).toEqual({ released: 1, retained: 0 });
+		expect(await releaseReservedParticipants(RESERVATION)).toEqual({ released: 0, retained: 1 });
+		expect(mockRemoveUnclaimedHostNode).not.toHaveBeenCalled();
+		expect(mockSecretDeleteMany).not.toHaveBeenCalled();
 	});
 
 	// The defect this exists for: the balance is unknown, not zero. Deleting the
@@ -142,8 +163,8 @@ describe('releaseReservedParticipants', () => {
 
 	it('releases only the nodes it could settle', async () => {
 		mockParticipantFindMany.mockResolvedValue([
-			{ id: 'participant-1', hydraSecretKeyId: 'key-1' },
-			{ id: 'participant-2', hydraSecretKeyId: 'key-2' },
+			PARTICIPANT,
+			{ ...PARTICIPANT, id: 'participant-2', hydraSecretKeyId: 'key-2' },
 		]);
 		mockWithdrawNodeFunds.mockImplementation((id: string) =>
 			Promise.resolve(sweep(id === 'participant-1' ? 'dust' : 'chain-unreadable')),
@@ -160,6 +181,23 @@ describe('releaseReservedParticipants', () => {
 
 		expect(await releaseReservedParticipants(RESERVATION)).toEqual({ released: 0, retained: 0 });
 		expect(mockWithdrawNodeFunds).not.toHaveBeenCalled();
+	});
+});
+
+describe('early Host node removal', () => {
+	it('keeps a legacy Host signer before invite cleanup checks its funds', async () => {
+		mockParticipantFindMany.mockResolvedValue([{ HydraSecretKey: { cardanoSK: null } }]);
+		expect(await canRemoveReservedHostNode('host-1', 'node-1')).toBe(false);
+	});
+
+	it('allows early removal when every participant has an escrowed Cardano signer', async () => {
+		mockParticipantFindMany.mockResolvedValue([{ HydraSecretKey: { cardanoSK: 'encrypted-signer' } }]);
+		expect(await canRemoveReservedHostNode('host-1', 'node-1')).toBe(true);
+	});
+
+	it('allows removal when no local participant claims the node', async () => {
+		mockParticipantFindMany.mockResolvedValue([]);
+		expect(await canRemoveReservedHostNode('host-1', 'node-1')).toBe(true);
 	});
 });
 
@@ -203,15 +241,14 @@ describe('the Host node behind a reservation', () => {
 	it('is removed before the rows that name it are deleted', async () => {
 		await releaseReservedParticipants(RESERVATION);
 
-		expect(mockRemoveHostNode).toHaveBeenCalledWith('https://host.example', 'token', 'node-1', {
-			force: false,
+		expect(mockRemoveUnclaimedHostNode).toHaveBeenCalledWith('https://host.example', 'token', 'node-1', {
 			allowInsecureHttp: false,
 		});
 		expect(mockParticipantDeleteMany).toHaveBeenCalled();
 	});
 
 	it('keeps the participant when the Host will not give the node up', async () => {
-		mockRemoveHostNode.mockRejectedValue(new Error('host unreachable'));
+		mockRemoveUnclaimedHostNode.mockRejectedValue(new Error('host unreachable'));
 
 		// `hostNodeId` is recorded nowhere else, so deleting the rows here would
 		// leave a running node nobody can name, with the only keys to its funds
@@ -222,10 +259,23 @@ describe('the Host node behind a reservation', () => {
 	});
 
 	it('treats a node the Host no longer has as removed', async () => {
-		const { HydraHostRequestError } = await import('@/services/hydra-host/client');
-		mockRemoveHostNode.mockRejectedValue(new HydraHostRequestError('gone', 404));
+		// The client verifies a 404 with GET /v1/nodes/node-1 before returning.
+		mockRemoveUnclaimedHostNode.mockResolvedValue(undefined);
 
 		await expect(releaseReservedParticipants(RESERVATION)).resolves.toEqual({ released: 1, retained: 0 });
 		expect(mockParticipantDeleteMany).toHaveBeenCalled();
+	});
+
+	// A base URL missing a proxy prefix answers 404 for the route itself. Taking
+	// that as removed would delete the only rows that name the node.
+	it('keeps the reservation when the 404 is for an unknown route, not the node', async () => {
+		const { HydraHostRequestError } = await import('@/services/hydra-host/client');
+		mockRemoveUnclaimedHostNode.mockRejectedValue(
+			new HydraHostRequestError('DELETE /v1/nodes/node-1 on the hydra host failed (404): not found', 404),
+		);
+
+		await expect(releaseReservedParticipants(RESERVATION)).resolves.toMatchObject({ released: 0 });
+		expect(mockParticipantDeleteMany).not.toHaveBeenCalled();
+		expect(mockSecretDeleteMany).not.toHaveBeenCalled();
 	});
 });

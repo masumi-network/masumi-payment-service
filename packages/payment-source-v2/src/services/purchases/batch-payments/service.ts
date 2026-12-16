@@ -25,7 +25,6 @@ import { isTransientPreSubmitError } from '@masumi/payment-core/pre-submit-error
 import { WALLET_SPLITTER_LOVELACE } from '../../../builders/batch-helpers';
 import { processL2PurchaseLocks, type L2LockPassResult } from './l2-lock';
 import { executeGuardedBatch } from './execute-guarded-batch';
-import { parkUnfundedPurchases } from './park-unfunded';
 import { guardedWalletAmounts } from './guarded-packing';
 import { isPackableForWallet } from './packing-eligibility';
 import { convertNetwork } from '@/utils/converter/network-convert';
@@ -35,6 +34,8 @@ import {
 	type WalletPairing,
 	executeSpecificBatchPayment,
 } from './execute-batch';
+import { revertOwnedL1BatchRequests } from './l1-claim';
+import { settleUnpairedPurchaseRequests } from '@/services/shared/unpaired-purchase-requests';
 
 async function unlockUnusedPurchasingWallets(candidateWalletIds: string[], usedWalletIds: string[]) {
 	const usedWalletIdSet = new Set(usedWalletIds);
@@ -737,10 +738,11 @@ export async function batchLatestPaymentEntriesV2() {
 					}
 					//only go into error state if we did not reach max batch size, as otherwise we might have enough funds in other wallets
 					if (paymentRequestsRemaining.length > 0 && maxBatchSizeReached == false) {
-						await parkUnfundedPurchases({
+						await settleUnpairedPurchaseRequests({
 							paymentSourceId: paymentContract.id,
-							purchases: paymentRequestsRemaining,
-							evaluatedWalletIds: potentialWallets.map((w) => w.id).filter((id) => !unevaluatedWalletIds.has(id)),
+							requests: paymentRequestsRemaining,
+							freeWallets: potentialWallets.filter((w) => !unevaluatedWalletIds.has(w.id)),
+							walletFitMisses,
 						});
 					}
 
@@ -863,7 +865,7 @@ export async function batchLatestPaymentEntriesV2() {
 								// SAFE to revert request state and unlock the wallet.
 								//
 								// A pre-submit failure caused by a TRANSIENT error (cost-model sync /
-								// Blockfrost 5xx / transport drop during build+sign) is not a real
+								// provider 5xx / transport drop during build+sign) is not a real
 								// failure — the tx was never broadcast and a later tick can succeed.
 								// Revert those to FundsLockingRequested so the scheduler re-batches
 								// them instead of parking a whole batch in WaitingForManualAction for
@@ -892,30 +894,12 @@ export async function batchLatestPaymentEntriesV2() {
 									},
 								);
 								const originalPairing = pairingByWalletId.get(outcome.walletId);
-								const batchedRequestsForRevert = originalPairing?.batchedRequests ?? [];
-								for (const batchedRequest of batchedRequestsForRevert) {
-									await prisma.purchaseRequest.update({
-										where: { id: batchedRequest.paymentRequest.id },
-										data: {
-											ActionHistory: {
-												connect: { id: batchedRequest.paymentRequest.nextActionId },
-											},
-											NextAction: {
-												create: isRetryableTransient
-													? {
-															requestedAction: PurchasingAction.FundsLockingRequested,
-															errorType: null,
-															errorNote: null,
-														}
-													: {
-															requestedAction: PurchasingAction.WaitingForManualAction,
-															errorType: PurchaseErrorType.Unknown,
-															errorNote: errNote,
-														},
-											},
-										},
-									});
-								}
+								await revertOwnedL1BatchRequests({
+									sharedTxId: outcome.sharedTxId,
+									requests: (originalPairing?.batchedRequests ?? []).map((b) => b.paymentRequest),
+									isRetryable: isRetryableTransient,
+									errorNote: errNote,
+								});
 								if (outcome.sharedTxId != null) {
 									try {
 										await prisma.transaction.update({
@@ -981,6 +965,11 @@ export async function batchLatestPaymentEntriesV2() {
 					// loop below rolls back their sharedTx, so funding-reconciliation
 					// can't resolve them (it polls by intendedTxHash); revert to
 					// FundsLockingRequested so the next tick re-batches them.
+					// Only rows on this tick's own placeholders: an L2 reservation from
+					// another replica also starts with no hashes and must stay untouched.
+					const ownPlaceholderIds = paymentContract.HotWallets.flatMap(
+						(wallet) => (wallet as HotWallet & { placeholderTransactionId?: string }).placeholderTransactionId ?? [],
+					);
 					const orphanedInitiatedRequests = await prisma.purchaseRequest.findMany({
 						where: {
 							id: { in: potentiallyFailedPurchaseRequests.map((x) => x.id) },
@@ -989,6 +978,7 @@ export async function batchLatestPaymentEntriesV2() {
 							},
 							CurrentTransaction: {
 								is: {
+									id: { in: ownPlaceholderIds },
 									intendedTxHash: null,
 									txHash: null,
 								},
@@ -1072,7 +1062,8 @@ export async function batchLatestPaymentEntriesV2() {
 					await Promise.allSettled(
 						failedPurchaseRequests.map(async (x) => {
 							await prisma.purchaseRequest.update({
-								where: { id: x.id },
+								// Another replica may have claimed it since the read above.
+								where: { id: x.id, nextActionId: x.nextActionId, currentTransactionId: null },
 								data: {
 									ActionHistory: {
 										connect: {
@@ -1097,7 +1088,7 @@ export async function batchLatestPaymentEntriesV2() {
 					await Promise.allSettled(
 						orphanedInitiatedRequests.map(async (r) => {
 							await prisma.purchaseRequest.update({
-								where: { id: r.id },
+								where: { id: r.id, nextActionId: r.nextActionId, currentTransactionId: r.currentTransactionId },
 								data: {
 									ActionHistory: {
 										connect: { id: r.nextActionId },

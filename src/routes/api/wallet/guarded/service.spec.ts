@@ -1,8 +1,9 @@
 import { beforeEach, describe, expect, it, jest } from '@jest/globals';
 import { HotWalletType, Network, PaymentSourceType } from '@/generated/prisma/client';
 
-type AsyncFn = (...args: never[]) => Promise<unknown>;
+type AsyncFn = (...args: unknown[]) => Promise<unknown>;
 const mockFindFirst = jest.fn<AsyncFn>();
+const mockFindParticipants = jest.fn<AsyncFn>();
 const mockCreate = jest.fn<(args: { data: Record<string, unknown> }) => Promise<unknown>>();
 const mockUpdateMany = jest.fn<(args: unknown) => Promise<{ count: number }>>();
 const mockInspect = jest.fn<(params: unknown, rpcApiKey: string) => Promise<unknown>>();
@@ -17,6 +18,7 @@ const config = {
 jest.unstable_mockModule('@masumi/payment-core/db', () => ({
 	prisma: {
 		hotWallet: { findFirst: mockFindFirst },
+		hydraLocalParticipant: { findMany: mockFindParticipants },
 		guardedWallet: { create: mockCreate },
 		$transaction: (run: (tx: unknown) => Promise<unknown>) =>
 			run({ hotWallet: { updateMany: mockUpdateMany }, guardedWallet: { create: mockCreate } }),
@@ -28,6 +30,18 @@ jest.unstable_mockModule('@masumi/payment-core/db-retry', () => ({
 jest.unstable_mockModule('@masumi/payment-core/config', () => ({ CONFIG: config }));
 jest.unstable_mockModule('@masumi/payment-core/logger', () => ({
 	logger: { info: jest.fn(), warn: jest.fn(), error: jest.fn(), debug: jest.fn() },
+}));
+jest.unstable_mockModule('@/utils/security/encryption', () => ({
+	decrypt: (value: string) => value.replace(/^enc:/, ''),
+	encrypt: (value: string) => `enc:${value}`,
+}));
+jest.unstable_mockModule('@/lib/hydra/hydra/keys', () => ({
+	deriveHydraVerificationKeyCborHex: (sk: string) => `5820${sk}`,
+	generateHydraSigningKeyEnvelope: () => ({
+		signingKeyEnvelope: '99'.repeat(32),
+		verificationKeyRawHex: '99'.repeat(32),
+	}),
+	hydraVerificationKeyRawHex: (vk: string) => (vk.startsWith('5820') ? vk.slice(4) : vk),
 }));
 jest.unstable_mockModule('@masumi/payment-source-v2/smart-wallet/guarded-wallet', () => ({
 	ExchainRegistrationError: class extends Error {},
@@ -79,6 +93,7 @@ function hotWallet(overrides: Record<string, unknown> = {}) {
 beforeEach(() => {
 	jest.clearAllMocks();
 	mockFindFirst.mockResolvedValue(hotWallet());
+	mockFindParticipants.mockResolvedValue([]);
 	mockInspect.mockResolvedValue({
 		scriptAddress: 'addr_test1script',
 		policyId: 'c'.repeat(56),
@@ -207,5 +222,60 @@ describe('attachGuardedWallet', () => {
 			status: 400,
 		});
 		expect(mockCreate).not.toHaveBeenCalled();
+	});
+
+	it('forwards explicit and local Hydra participant party keys when registering with Exchain', async () => {
+		const explicitKey = '11'.repeat(32);
+		const participantRawKey = '22'.repeat(32);
+		mockFindParticipants.mockResolvedValue([
+			{ HydraSecretKey: { hydraSK: `enc:${participantRawKey}` } },
+			{ HydraSecretKey: { hydraSK: `enc:${explicitKey}` } },
+		]);
+		mockRegister.mockResolvedValue({
+			walletId: 'wal_01M3P5ZM0EP8R4NCQWS7TBWZFZ',
+			mandateEnglish: 'cap',
+			alreadyRegistered: false,
+		});
+
+		const attached = await attachGuardedWallet({ ...input, register: { mandate, hydraParties: [explicitKey] } }, scope);
+
+		expect(mockRegister).toHaveBeenCalledWith(
+			expect.objectContaining({
+				hydraParties: [participantRawKey, explicitKey],
+			}),
+		);
+		expect(mockCreate).toHaveBeenCalledWith({
+			data: expect.objectContaining({
+				hydraPartyVkey: participantRawKey,
+				hydraSigningKeyEncrypted: `enc:${participantRawKey}`,
+			}),
+		});
+		expect(attached).not.toHaveProperty('hydraSigningKeyEncrypted');
+		expect(attached.hydraPartyVkey).toBe(participantRawKey);
+	});
+
+	it('generates and registers a stable Hydra party key when no prior head exists', async () => {
+		mockFindParticipants.mockResolvedValue([]);
+		mockRegister.mockResolvedValue({
+			walletId: 'wal_01M3P5ZM0EP8R4NCQWS7TBWZFZ',
+			mandateEnglish: 'cap',
+			alreadyRegistered: false,
+		});
+
+		const attached = await attachGuardedWallet({ ...input, register: { mandate } }, scope);
+
+		expect(mockRegister).toHaveBeenCalledWith(
+			expect.objectContaining({
+				hydraParties: ['99'.repeat(32)],
+			}),
+		);
+		expect(mockCreate).toHaveBeenCalledWith({
+			data: expect.objectContaining({
+				hydraPartyVkey: '99'.repeat(32),
+				hydraSigningKeyEncrypted: `enc:${'99'.repeat(32)}`,
+			}),
+		});
+		expect(attached).not.toHaveProperty('hydraSigningKeyEncrypted');
+		expect(attached.hydraPartyVkey).toBe('99'.repeat(32));
 	});
 });

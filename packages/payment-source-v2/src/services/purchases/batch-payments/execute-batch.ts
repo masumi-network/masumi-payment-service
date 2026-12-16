@@ -19,6 +19,7 @@ import { isDefinitiveNodeRejection } from '@masumi/payment-core/submit-error-cla
 import { WALLET_SPLITTER_LOVELACE } from '../../../builders/batch-helpers';
 import { syncMeshCostModelsFromChainV2 } from '../../../utils/mesh-cost-model-sync';
 import { withMeshCostModelLock } from '@/utils/mesh-cost-model-sync';
+import { claimSelectedL1Request } from './l1-claim';
 
 /**
  * --- V2 batch-payments: defensive submit invariant ---
@@ -246,19 +247,16 @@ export async function recordBatchPresubmit(walletPairing: WalletPairing): Promis
 						logger.info('Batching payments, updating purchase request', {
 							paymentRequestId: request.paymentRequest.id,
 						});
-						await tx.purchaseRequest.update({
-							where: { id: request.paymentRequest.id },
-							data: {
-								...connectPreviousAction(request.paymentRequest.nextActionId),
-								...createNextPurchaseAction(PurchasingAction.FundsLockingInitiated),
-								collateralReturnLovelace: request.overpaidLovelace,
-								SmartContractWallet: { connect: { id: walletId } },
-								buyerReturnAddress: request.paymentRequest.buyerReturnAddress ?? walletPairing.collectionAddress,
-								...connectExistingTransaction(resolvedSharedTxId),
-								TransactionHistory: request.paymentRequest.CurrentTransaction
-									? { connect: { id: request.paymentRequest.CurrentTransaction.id } }
-									: undefined,
-							},
+						await claimSelectedL1Request(tx, request.paymentRequest, {
+							...connectPreviousAction(request.paymentRequest.nextActionId),
+							...createNextPurchaseAction(PurchasingAction.FundsLockingInitiated),
+							collateralReturnLovelace: request.overpaidLovelace,
+							SmartContractWallet: { connect: { id: walletId } },
+							buyerReturnAddress: request.paymentRequest.buyerReturnAddress ?? walletPairing.collectionAddress,
+							...connectExistingTransaction(resolvedSharedTxId),
+							TransactionHistory: request.paymentRequest.CurrentTransaction
+								? { connect: { id: request.paymentRequest.CurrentTransaction.id } }
+								: undefined,
 						});
 					}
 					return resolvedSharedTxId;
@@ -512,7 +510,22 @@ export async function executeSpecificBatchPayment(
 	// defensive guard for the transitional upgrade window (e.g. an in-flight
 	// scheduler tick from before this version landed). Should not occur in
 	// steady state.
-	const sharedTxId = await recordBatchPresubmit(walletPairing);
+	let sharedTxId: string;
+	try {
+		sharedTxId = await recordBatchPresubmit(walletPairing);
+	} catch (presubmitError) {
+		logger.warn('batch-payments pre-submit claim failed; aborting batch before broadcast', {
+			walletId,
+			error: presubmitError instanceof Error ? presubmitError.message : presubmitError,
+		});
+		return {
+			status: 'pre-submit-failed',
+			walletId,
+			sharedTxId: walletPairing.placeholderTransactionId,
+			requestIds: batchedRequests.map((b) => b.paymentRequest.id),
+			error: presubmitError,
+		};
+	}
 
 	logger.info('Batching payments, purchase request initialized');
 

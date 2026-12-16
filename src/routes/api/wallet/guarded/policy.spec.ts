@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, jest } from '@jest/globals';
 import { Network } from '@/generated/prisma/client';
 
-type AsyncFn = (...args: never[]) => Promise<unknown>;
+type AsyncFn = (...args: unknown[]) => Promise<unknown>;
 const mockPrepare = jest.fn<(params: Record<string, unknown>) => Promise<unknown>>();
 const mockLoad = jest.fn<AsyncFn>();
 const mockNoOpenTransfer = jest.fn<AsyncFn>();

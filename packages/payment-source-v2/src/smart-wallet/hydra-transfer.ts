@@ -1,5 +1,6 @@
-import { BlockfrostProvider, MeshTxBuilder, MeshWallet, resolveTxHash, type UTxO } from '@meshsdk/core';
-import { withMeshCostModelLock } from '@/utils/mesh-cost-model-sync';
+import { MeshTxBuilder, MeshWallet, resolveTxHash, type UTxO } from '@meshsdk/core';
+import { getCachedBlockfrostProvider, withMeshCostModelLock } from '@/utils/mesh-cost-model-sync';
+import { asV2Provider } from '../services/provider-cast';
 import { syncMeshCostModelsFromHeadV2, type HeadRawCostModels } from '../utils/mesh-cost-model-sync';
 import type { GuardedWalletParams } from './guarded-wallet';
 import { SmartWalletAction } from './wallet';
@@ -139,7 +140,7 @@ export async function prepareOwnerDeposit(params: {
 }): Promise<{ walletUtxo: UTxO; blueprint: string; scriptHash: string; ownerKeyHash: string }> {
 	const script = loadSmartWalletScript(params.wallet);
 	const walletUtxo = await fetchWalletUtxo(
-		new BlockfrostProvider(params.rpcApiKey),
+		asV2Provider(getCachedBlockfrostProvider(params.rpcApiKey)),
 		script,
 		params.wallet.stateTokenName,
 	);

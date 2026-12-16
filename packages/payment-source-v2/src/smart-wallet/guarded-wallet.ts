@@ -1,5 +1,7 @@
-import { BlockfrostProvider, resolvePaymentKeyHash, type UTxO } from '@meshsdk/core';
+import { resolvePaymentKeyHash, type UTxO } from '@meshsdk/core';
 import { z } from '@masumi/payment-core/zod';
+import { getCachedBlockfrostProvider } from '@/utils/mesh-cost-model-sync';
+import { asV2Provider } from '../services/provider-cast';
 import { assertSafeCosignUrl } from './cosign-client';
 import { assetValueEntries, assetValueGet, lovelaceOf, type WalletDatum } from './wallet';
 import { fetchWalletUtxo, loadSmartWalletScript, readWalletDatum, type SmartWalletScript } from './wallet-lifecycle';
@@ -53,7 +55,11 @@ export async function inspectGuardedWallet(
 	rpcApiKey: string,
 ): Promise<GuardedWalletState> {
 	const script = loadSmartWalletScript(params);
-	const walletUtxo = await fetchWalletUtxo(new BlockfrostProvider(rpcApiKey), script, params.stateTokenName);
+	const walletUtxo = await fetchWalletUtxo(
+		asV2Provider(getCachedBlockfrostProvider(rpcApiKey)),
+		script,
+		params.stateTokenName,
+	);
 	return describeWalletUtxo(script, walletUtxo);
 }
 
@@ -138,10 +144,15 @@ export async function registerGuardedWalletWithExchain(params: {
 	governedAsset: string;
 	/** Whether Exchain checks each purchase's agent against the registry. */
 	registryGate: boolean;
+	/** Owner's Hydra verification keys (raw 32-byte Ed25519 hex) for in-head co-signing (max 16). */
+	hydraParties?: string[];
 	trustedPlaintextHosts?: string[];
 	timeoutMs?: number;
 }): Promise<{ walletId: string; mandateEnglish: string | null; alreadyRegistered: boolean }> {
 	const { wallet } = params;
+	const hydraParties = params.hydraParties
+		? [...new Set(params.hydraParties.map((key) => key.toLowerCase()))]
+		: undefined;
 	const body = {
 		walletAddress: wallet.scriptAddress,
 		stateToken: `${wallet.policyId}.${wallet.stateTokenName}`,
@@ -157,6 +168,7 @@ export async function registerGuardedWalletWithExchain(params: {
 		orgId: params.orgId,
 		nodeId: params.nodeId,
 		registryGate: params.registryGate,
+		...(hydraParties && hydraParties.length > 0 ? { hydraParties } : {}),
 	};
 	let response: Response;
 	try {

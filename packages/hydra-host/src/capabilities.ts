@@ -18,10 +18,14 @@ import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs/promises';
 import { promisify } from 'node:util';
+import type { ReleaseInfo } from './release.js';
+import { nodeEnvironment } from './supervisor/process.js';
 
 const run = promisify(execFile);
 
 export type Capabilities = {
+	/** The project release this image was built from: the version an operator upgrades. */
+	release: ReleaseInfo;
 	hydraVersion: string;
 	/** Raw `--hydra-script-catalogue` output, parsed if it is JSON. */
 	scriptCatalogue: unknown;
@@ -43,9 +47,16 @@ export type Capabilities = {
 	exchangePort: number;
 	/** Public URL reported verbatim from validated Host configuration. */
 	exchangeUrl: string;
+	/**
+	 * This Host opens a node's routes to a token derived for that node. A service
+	 * that sends one needs a Host that says so: an older Host knows only the
+	 * Host-wide token and would refuse it.
+	 */
+	nodeScopedTokens: boolean;
 };
 
 export type CapabilitiesDeps = {
+	release: ReleaseInfo;
 	hydraNodeBin: string;
 	ledgerProtocolParametersFile: string;
 	network: string;
@@ -68,7 +79,7 @@ async function hashFile(filePath: string): Promise<string | null> {
 
 export async function readCapabilities(deps: CapabilitiesDeps): Promise<Capabilities> {
 	// A hung binary must not hang the capabilities request.
-	const exec = deps.exec ?? ((file, args) => run(file, args, { timeout: 5_000 }));
+	const exec = deps.exec ?? ((file, args) => run(file, args, { timeout: 5_000, env: nodeEnvironment() }));
 
 	const probeErrors: string[] = [];
 	const probe = async (args: string[]): Promise<{ stdout: string }> => {
@@ -97,6 +108,7 @@ export async function readCapabilities(deps: CapabilitiesDeps): Promise<Capabili
 	}
 
 	return {
+		release: deps.release,
 		hydraVersion: versionResult.stdout.trim(),
 		scriptCatalogue,
 		probeError: probeErrors.length === 0 ? null : probeErrors.join('; '),
@@ -104,6 +116,7 @@ export async function readCapabilities(deps: CapabilitiesDeps): Promise<Capabili
 		network: deps.network,
 		exchangePort: deps.exchangePort,
 		exchangeUrl: deps.exchangeUrl,
+		nodeScopedTokens: true,
 		nodeSlots: deps.slots(),
 	};
 }

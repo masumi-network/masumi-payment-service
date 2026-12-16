@@ -33,6 +33,8 @@ import {
 	createTxWindow,
 } from '@/services/shared';
 import { getDatumFromBlockchainIdentifier } from '@masumi/payment-source-v1';
+import type { FundsFitMiss } from '@/services/transactions/tx-sync/funds-fit-miss';
+import { settleUnpairedPurchaseRequests } from '@/services/shared/unpaired-purchase-requests';
 
 type PaymentSourceWithWallets = Prisma.PaymentSourceGetPayload<{
 	include: {
@@ -255,7 +257,7 @@ async function executeSpecificBatchPayment(
 	unsignedTx.txBuilder.invalidHereafter(invalidAfter);
 
 	// build()/signTx run BEFORE submitTx and BEFORE intendedTxHash is recorded — a
-	// throw here (insufficient balance, Blockfrost 5xx, serialization) means the tx
+	// throw here (insufficient balance, provider 5xx, serialization) means the tx
 	// was NEVER broadcast. Classify as pre-submit-failed so the aggregator reverts +
 	// unlocks (requeuing transient causes) instead of stranding the wallet.
 	let completeTx: string;
@@ -611,6 +613,7 @@ export async function batchLatestPaymentEntriesV1() {
 					);
 					const paymentRequestsRemaining = [...paymentRequests];
 					const walletPairings = [];
+					const walletFitMisses: FundsFitMiss[] = [];
 
 					let maxBatchSizeReached = false;
 
@@ -738,6 +741,13 @@ export async function batchLatestPaymentEntriesV1() {
 										: paymentAmount.amount;
 								if (walletAmount == null || requiredAmount > walletAmount.quantity) {
 									isFulfilled = false;
+									walletFitMisses.push({
+										walletId: walletData.walletId,
+										purchaseRequestId: paymentRequest.id,
+										unit: paymentAmount.unit,
+										requiredAmount: requiredAmount.toString(),
+										availableAmount: (walletAmount?.quantity ?? 0n).toString(),
+									});
 									break;
 								}
 							}
@@ -784,61 +794,12 @@ export async function batchLatestPaymentEntriesV1() {
 					}
 					//only go into error state if we did not reach max batch size, as otherwise we might have enough funds in other wallets
 					if (paymentRequestsRemaining.length > 0 && maxBatchSizeReached == false) {
-						//count all existing wallets, including ones busy with a pending transaction or locked by
-						//a concurrent run: a busy wallet frees up with its funds intact, so it must suppress the
-						//permanent error state instead of being treated as nonexistent
-						const allWalletCount = await prisma.hotWallet.count({
-							where: {
-								deletedAt: null,
-								type: HotWalletType.Purchasing,
-								PaymentSource: {
-									id: paymentContract.id,
-								},
-							},
+						await settleUnpairedPurchaseRequests({
+							paymentSourceId: paymentContract.id,
+							requests: paymentRequestsRemaining,
+							freeWallets: potentialWallets,
+							walletFitMisses,
 						});
-						//only go into error state if all eligible wallets were evaluated this run, otherwise we might have enough funds in busy wallets
-						for (const paymentRequest of paymentRequestsRemaining) {
-							const eligibleWalletCount = paymentRequest.isLimitedToHotWallets
-								? await prisma.hotWallet.count({
-										where: {
-											deletedAt: null,
-											type: HotWalletType.Purchasing,
-											PaymentSource: { id: paymentContract.id },
-											id: { in: paymentRequest.HotWalletLimit.map((hw) => hw.id) },
-										},
-									})
-								: allWalletCount;
-							const eligiblePotentialCount = paymentRequest.isLimitedToHotWallets
-								? potentialWallets.filter((w) => paymentRequest.HotWalletLimit.some((hw) => hw.id === w.id)).length
-								: potentialWallets.length;
-							if (eligibleWalletCount == eligiblePotentialCount) {
-								logger.warn('No wallets with funds found, going into error state for', {
-									purchaseRequestId: paymentRequest.id,
-									eligibleWalletCount,
-									eligiblePotentialCount,
-								});
-								await prisma.purchaseRequest.update({
-									where: { id: paymentRequest.id },
-									data: {
-										ActionHistory: {
-											connect: {
-												id: paymentRequest.nextActionId,
-											},
-										},
-										NextAction: {
-											create: {
-												requestedAction: PurchasingAction.WaitingForManualAction,
-												errorType: PurchaseErrorType.InsufficientFunds,
-												errorNote:
-													paymentRequest.inputHash == null
-														? 'Purchase request has no input hash and not enough funds in wallets'
-														: 'Not enough funds in wallets',
-											},
-										},
-									},
-								});
-							}
-						}
 					}
 
 					// Release any candidate wallet that ended up WITHOUT a pairing (no
@@ -960,7 +921,7 @@ export async function batchLatestPaymentEntriesV1() {
 							case 'pre-submit-failed': {
 								// Definitive failure with no on-chain effect (or no broadcast
 								// attempted). Safe to revert request state + unlock the wallet. A
-								// transient pre-submit cause (Blockfrost 5xx / transport drop during
+								// transient pre-submit cause (provider 5xx / transport drop during
 								// build) is not a real failure — requeue to FundsLockingRequested so
 								// the next tick re-batches instead of parking an operator ticket.
 								//

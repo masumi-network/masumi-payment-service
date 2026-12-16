@@ -2,6 +2,7 @@ import { adminAuthenticatedEndpointFactory } from '@masumi/payment-core/auth';
 import { CONFIG } from '@masumi/payment-core/config';
 import { z } from '@masumi/payment-core/zod';
 import { prisma } from '@masumi/payment-core/db';
+import { logger } from '@masumi/payment-core/logger';
 import createHttpError from 'http-errors';
 import { HydraHeadStatus, HydraInviteRole, HotWalletType, Network, Prisma } from '@/generated/prisma/client';
 import { getHydraConnectionManager } from '@/services/hydra-connection-manager/hydra-connection-manager.service';
@@ -37,6 +38,7 @@ import { toPrismaJsonValue } from '@/utils/json-value';
 import { getBlockfrostInstance } from '@/utils/blockfrost';
 import { decrypt } from '@/utils/security/encryption';
 import { lookupConfirmedChainTx } from '@/services/shared/chain-tx-lookup';
+import { forgetHeadFailedClosed } from '@/services/hydra-connection-manager/head-auto-disable-recovery';
 
 // --- Shared schemas ---
 
@@ -125,6 +127,9 @@ export const hydraHeadSchema = z
 		initTxHash: z.string().nullable(),
 		closeTxHash: z.string().nullable(),
 		fanoutTxHash: z.string().nullable(),
+		retiredAt: z.string().nullable().describe('When an operator retired this head because it cannot reach Final'),
+		retiredReason: z.string().nullable(),
+		retiredHeadOutputTxHash: z.string().nullable().describe('L1 tx holding the head output at retirement'),
 		Invite: z
 			.object({
 				role: z.nativeEnum(HydraInviteRole),
@@ -386,7 +391,7 @@ export async function verifyPersistedHydraHeadOnChain(
 	}
 	// Anchor resolution is best-effort and immutable once stored: the parent
 	// point of an L1-confirmed InitTx block never changes, so skip the three
-	// Blockfrost round-trips on every later verification (top-up, decommit,
+	// provider round-trips on every later verification (top-up, decommit,
 	// commit all pass through here). A transient failure yields null instead of
 	// throwing — the anchor must never take down a verification that already
 	// proved the InitTx — and the init backfill retries null anchors.
@@ -545,6 +550,20 @@ export async function verifyPriorHydraFanouts(hydraRelationId: string): Promise<
  */
 export async function assertNodeReadyForDeposit(localParticipantId: string): Promise<void> {
 	const node = await readParticipantNodeState(localParticipantId);
+	// The shared status reader stays advisory for the UI. An L1 deposit needs
+	// positive chain-sync evidence because it has an on-chain expiry deadline.
+	if (!node.observationFresh) {
+		throw createHttpError(
+			503,
+			node.reason ?? 'The Hydra Host has not checked this node recently. Retry before depositing.',
+		);
+	}
+	if (node.chainSynced !== true) {
+		throw createHttpError(
+			node.chainSynced === null ? 503 : 409,
+			node.reason ?? 'The Hydra Host has not confirmed this node is caught up with the chain. Retry before depositing.',
+		);
+	}
 	if (!node.isReady) {
 		throw createHttpError(
 			409,
@@ -572,6 +591,8 @@ export const updateHeadPatch = adminAuthenticatedEndpointFactory.build({
 
 type VerifyHeadForEnable = (headId: string) => Promise<{ headIdentifier: string; initTxHash: string }>;
 
+const CONTEST_MONITORED_HEAD_STATUSES: HydraHeadStatus[] = [HydraHeadStatus.Closed, HydraHeadStatus.FanoutPossible];
+
 export async function updateHydraHeadEnabledState(
 	id: string,
 	isEnabled: boolean,
@@ -580,10 +601,32 @@ export async function updateHydraHeadEnabledState(
 ): Promise<HydraHeadRecord> {
 	const existing = await prisma.hydraHead.findUnique({ where: { id } });
 	if (!existing) throw createHttpError(404, 'Hydra head not found');
+	if (existing.retiredAt) throw createHttpError(409, 'A retired Hydra head cannot be enabled or disabled');
+	if (!isEnabled && CONTEST_MONITORED_HEAD_STATUSES.includes(existing.status)) {
+		throw createHttpError(409, 'Cannot disable a Hydra head while its contest must be monitored');
+	}
+	if (isEnabled && existing.isEnabled) {
+		// Already enabled: its InitTx binding still stands. Re-proving it would
+		// mean disabling first, which drops the live session and the counterparty
+		// with it. Only reconcile, which reconnects a head that lost its session.
+		reconcileEnabledHeadInBackground(id);
+		const current = await prisma.hydraHead.findUnique({ where: { id }, include: headInclude });
+		if (!current) throw createHttpError(404, 'Hydra head not found');
+		return current;
+	}
 
+	// The operator's decision now: automatic recovery must not undo it. Dropped
+	// before the write, so a recovery that runs meanwhile finds no mark.
+	if (!isEnabled) forgetHeadFailedClosed(id);
 	const manager = getHydraConnectionManager();
-	const quarantined = await prisma.hydraHead.update({
-		where: { id },
+	// Guarded on retiredAt: a retire that commits after the read above keeps
+	// the anchors its recovery needs.
+	const disabled = await prisma.hydraHead.updateMany({
+		where: {
+			id,
+			retiredAt: null,
+			...(!isEnabled ? { status: { notIn: CONTEST_MONITORED_HEAD_STATUSES } } : {}),
+		},
 		// A disabled head's prior InitTx binding is no longer an admission token.
 		// Re-enable always proves the current head/participants/configuration
 		// again. The chain-replay anchor is derived from that binding, so it is
@@ -591,8 +634,15 @@ export async function updateHydraHeadEnabledState(
 		// block, and a stale anchor would silently defeat --start-chain-from
 		// recovery. The init backfill re-resolves it after re-enable.
 		data: { isEnabled: false, initTxHash: null, initChainSlot: null, initChainHash: null },
-		include: headInclude,
 	});
+	const quarantined = await prisma.hydraHead.findUnique({ where: { id }, include: headInclude });
+	if (!quarantined) throw createHttpError(404, 'Hydra head not found');
+	if (disabled.count !== 1) {
+		throw createHttpError(
+			409,
+			isEnabled ? 'A retired Hydra head cannot be enabled' : 'A retired or contestable Hydra head cannot be disabled',
+		);
+	}
 	await manager.reconcileEnabledState(id);
 	if (!isEnabled) return quarantined;
 
@@ -630,6 +680,7 @@ export async function updateHydraHeadEnabledState(
 		where: {
 			id,
 			isEnabled: false,
+			retiredAt: null,
 			initTxHash: null,
 			updatedAt: quarantined.updatedAt,
 			headIdentifier: quarantined.headIdentifier,
@@ -642,10 +693,32 @@ export async function updateHydraHeadEnabledState(
 		throw createHttpError(409, 'Hydra head configuration or enable state changed during verification');
 	}
 
-	await manager.reconcileEnabledState(id);
+	reconcileEnabledHeadInBackground(id);
 	const head = await prisma.hydraHead.findUnique({ where: { id }, include: headInclude });
 	if (!head) throw createHttpError(404, 'Hydra head not found');
 	return head;
+}
+
+/**
+ * Connect a head whose enable flag is already durable, without holding the
+ * request on it.
+ *
+ * Connecting starts the head's history replay. Awaited here, a head with a long
+ * history kept the request open through it, and the request then failed its
+ * own response query behind the replay — reporting "still disabled" for a head
+ * that was enabled and connecting. A connect that fails here is retried by the
+ * connection manager's sweep of enabled heads, unless the head's fanout handoff
+ * completed: such a head gets no session.
+ */
+function reconcileEnabledHeadInBackground(id: string): void {
+	void getHydraConnectionManager()
+		.reconcileEnabledState(id)
+		.catch((error: unknown) => {
+			logger.warn('[HydraHead] Connecting a re-enabled head failed; the enabled-head sweep retries it', {
+				hydraHeadId: id,
+				error: getErrorMessage(error),
+			});
+		});
 }
 
 // --- Helpers ---

@@ -7,13 +7,17 @@
  * never fires in time to help.
  */
 
+import { isAbsolute } from 'node:path';
 import { type DriftThresholds } from './supervisor/drift.js';
 import { validatePortLayout, type PortLayout } from './registry/ports.js';
+import { readReleaseInfo, type ReleaseInfo } from './release.js';
 
 export type HostConfig = {
 	dataDir: string;
 	hydraNodeBin: string;
 	listenPort: number;
+	/** Private Unix socket used only by the root-run peer firewall helper. */
+	controlSocketPath: string | undefined;
 	/** Public, TLS-backed URL that counterparties use to redeem invites. */
 	publicExchangeUrl: string;
 	/** Trust the last X-Forwarded-For value from the Exchange Plane proxy. */
@@ -64,7 +68,7 @@ export type HostConfig = {
 	/**
 	 * Use an etcd from PATH instead of the copy hydra-node extracts.
 	 *
-	 * True in the image, which bakes a matching etcd. False when running the
+	 * True in the image, which bakes a 3.5.x etcd (3.5.33 or later). False when running the
 	 * Host natively on a machine with no system etcd — notably macOS, where the
 	 * native hydra-node is the only build that executes at all.
 	 */
@@ -77,6 +81,48 @@ export type HostConfig = {
 	 * is. Turn it on only where the monitoring range is firewalled.
 	 */
 	monitoringEnabled: boolean;
+	/**
+	 * Let peers resolve to private, loopback or link-local addresses.
+	 *
+	 * Off by default: a redeemer names its own peer address, and without this
+	 * guard it could point the node at the Host's internal network. Turn it on
+	 * only for deployments whose peers really live on a private network.
+	 */
+	allowPrivatePeers: boolean;
+	/** Require a fresh host-firewall attestation and reject its local exception ports as peer ports. */
+	requirePeerEgressFirewall: boolean;
+	/**
+	 * Hold a released peer port until `hydra-peer-firewall refresh` acknowledges
+	 * a ruleset without its previous peers. See `PortAllocator`.
+	 *
+	 * Off by default, because a Host with no firewall script would never get a
+	 * port back. Turn it on wherever the peer range is public.
+	 */
+	requirePeerFirewallRefresh: boolean;
+	/**
+	 * Let the supervisor repair a stranded snapshot round on its own, by
+	 * side-loading the node's last confirmed snapshot.
+	 *
+	 * Off by default. The side-load discards the round in flight, and if the
+	 * counterparty already confirmed that round, this node ends up a snapshot
+	 * behind it and must adopt the counterparty's snapshot or close the head. The
+	 * counterparty's node binds loopback, so the Host cannot look. With this off the node is left
+	 * running (it can still contest a close) and logged for an operator, who follows
+	 * "Stranded snapshot rounds" in docs/hydra-operations.md.
+	 */
+	allowAutoSideLoad: boolean;
+	/**
+	 * Accept the Host-wide user token on a node's routes (its health and its API
+	 * proxy), where a token derived for that node is what belongs.
+	 *
+	 * On by default, so a payment service that has not moved to node tokens keeps
+	 * working. That token reaches every node on this Host, Close and Fanout
+	 * included, so turn this off once no service presents it; the Host logs the
+	 * first time one does.
+	 */
+	acceptHostWideUserToken: boolean;
+	/** The project release this image was built from. See release.ts. */
+	release: ReleaseInfo;
 };
 
 export class ConfigError extends Error {
@@ -84,6 +130,38 @@ export class ConfigError extends Error {
 		super(message);
 		this.name = 'ConfigError';
 	}
+}
+
+/** Give an operator time to detect and contest a stale Close on mainnet. */
+export const MAINNET_MIN_CONTESTATION_PERIOD_SECONDS = 43_200;
+/**
+ * The payment service's lowest deposit period. A shorter deposit period, or a
+ * shorter activation wait, counts a deposit on L2 before an L1 rollback is
+ * unlikely.
+ */
+export const MAINNET_MIN_DEPOSIT_PERIOD_SECONDS = 300;
+const MAINNET_DEFAULT_CONTESTATION_PERIOD_SECONDS = 5 * 24 * 3600;
+const MAINNET_DEFAULT_DEPOSIT_PERIOD_SECONDS = 1_200;
+
+/** Why these head periods are unsafe on mainnet, or null when they are not. */
+export function mainnetPeriodFloorViolation(periods: {
+	contestationPeriodSeconds: number;
+	depositPeriodSeconds: number;
+	depositActivationSeconds?: number;
+}): string | null {
+	if (periods.contestationPeriodSeconds < MAINNET_MIN_CONTESTATION_PERIOD_SECONDS) {
+		return `mainnet contestation period must be at least ${MAINNET_MIN_CONTESTATION_PERIOD_SECONDS} seconds`;
+	}
+	if (periods.depositPeriodSeconds < MAINNET_MIN_DEPOSIT_PERIOD_SECONDS) {
+		return `mainnet deposit period must be at least ${MAINNET_MIN_DEPOSIT_PERIOD_SECONDS} seconds`;
+	}
+	if (
+		periods.depositActivationSeconds !== undefined &&
+		periods.depositActivationSeconds < MAINNET_MIN_DEPOSIT_PERIOD_SECONDS
+	) {
+		return `mainnet deposit activation must be at least ${MAINNET_MIN_DEPOSIT_PERIOD_SECONDS} seconds`;
+	}
+	return null;
 }
 
 export type EnvSource = { get(key: string): string | undefined };
@@ -122,6 +200,22 @@ function required(env: EnvSource, key: string): string {
 function optional(env: EnvSource, key: string, fallback: string): string {
 	const value = env.get(key)?.trim();
 	return value === undefined || value.length === 0 ? fallback : value;
+}
+
+function controlSocketPath(env: EnvSource): string | undefined {
+	// Empty reads as unset, like every other optional setting.
+	const path = env.get('HYDRA_HOST_CONTROL_SOCKET')?.trim();
+	if (path === undefined || path.length === 0) return undefined;
+	if (!isAbsolute(path)) throw new ConfigError('HYDRA_HOST_CONTROL_SOCKET must be an absolute path');
+	return path;
+}
+
+function strictBoolean(env: EnvSource, key: string, fallback: boolean): boolean {
+	const value = env.get(key)?.trim();
+	if (value === undefined) return fallback;
+	if (value === 'true') return true;
+	if (value === 'false') return false;
+	throw new ConfigError(`${key} must be true or false`);
 }
 
 /**
@@ -231,9 +325,43 @@ export function loadHostConfig(env: EnvSource = processEnv): HostConfig {
 		capacity: integer(env, 'HYDRA_HOST_PEER_PORT_COUNT', 32),
 	};
 	validatePortLayout(ports);
+	const peerEgressFirewallSetting = optional(
+		env,
+		'HYDRA_HOST_REQUIRE_PEER_EGRESS_FIREWALL',
+		env.get('NODE_ENV') === 'production' ? 'true' : 'false',
+	);
+	if (peerEgressFirewallSetting !== 'true' && peerEgressFirewallSetting !== 'false') {
+		throw new ConfigError('HYDRA_HOST_REQUIRE_PEER_EGRESS_FIREWALL must be true or false');
+	}
+	const requirePeerEgressFirewall = peerEgressFirewallSetting === 'true';
+	const allowPrivatePeers = optional(env, 'HYDRA_HOST_ALLOW_PRIVATE_PEERS', 'false') === 'true';
+	if (requirePeerEgressFirewall && allowPrivatePeers) {
+		throw new ConfigError('HYDRA_HOST_ALLOW_PRIVATE_PEERS=true is incompatible with the peer egress firewall');
+	}
 
 	const defaultUnsyncedPeriodSeconds = positiveInteger(env, 'HYDRA_HOST_UNSYNCED_PERIOD_SECONDS', 1800);
-	const defaultDepositPeriodSeconds = positiveInteger(env, 'HYDRA_HOST_DEPOSIT_PERIOD_SECONDS', 300);
+	const defaultDepositPeriodSeconds = positiveInteger(
+		env,
+		'HYDRA_HOST_DEPOSIT_PERIOD_SECONDS',
+		network === 'mainnet' ? MAINNET_DEFAULT_DEPOSIT_PERIOD_SECONDS : 300,
+	);
+	const defaultContestationPeriodSeconds = positiveInteger(
+		env,
+		'HYDRA_HOST_CONTESTATION_PERIOD_SECONDS',
+		network === 'mainnet' ? MAINNET_DEFAULT_CONTESTATION_PERIOD_SECONDS : 220,
+	);
+	const depositActivationSecondsOverride = env.get('HYDRA_HOST_DEPOSIT_ACTIVATION_SECONDS')?.trim()
+		? positiveInteger(env, 'HYDRA_HOST_DEPOSIT_ACTIVATION_SECONDS', defaultDepositPeriodSeconds)
+		: undefined;
+	const periodViolation =
+		network === 'mainnet'
+			? mainnetPeriodFloorViolation({
+					contestationPeriodSeconds: defaultContestationPeriodSeconds,
+					depositPeriodSeconds: defaultDepositPeriodSeconds,
+					depositActivationSeconds: depositActivationSecondsOverride,
+				})
+			: null;
+	if (periodViolation) throw new ConfigError(periodViolation);
 	// An override, not a default. Thresholds are derived per node from that
 	// node's own unsynced period, because that is the value they have to stay
 	// below and it is per node — a host-wide default that suits an 1800s node
@@ -252,6 +380,7 @@ export function loadHostConfig(env: EnvSource = processEnv): HostConfig {
 		dataDir: optional(env, 'HYDRA_HOST_DATA_DIR', '/data'),
 		hydraNodeBin: optional(env, 'HYDRA_NODE_BIN', '/usr/local/bin/hydra-node'),
 		listenPort: tcpPort(env, 'HYDRA_HOST_PORT', 8443),
+		controlSocketPath: controlSocketPath(env),
 		exchangePort: tcpPort(env, 'HYDRA_HOST_EXCHANGE_PORT', 8444),
 		publicExchangeUrl: publicExchangeUrl(env),
 		exchangeTrustProxy: optional(env, 'HYDRA_HOST_EXCHANGE_TRUST_PROXY', 'false') === 'true',
@@ -271,7 +400,7 @@ export function loadHostConfig(env: EnvSource = processEnv): HostConfig {
 		// so the node burns its whole start budget and lands `Failed` with
 		// "failed to stay up after 5 attempts", while the reason it could never
 		// start only ever reached the log.
-		defaultContestationPeriodSeconds: positiveInteger(env, 'HYDRA_HOST_CONTESTATION_PERIOD_SECONDS', 220),
+		defaultContestationPeriodSeconds,
 		defaultDepositPeriodSeconds,
 		defaultUnsyncedPeriodSeconds,
 		// An override, not a default. Unset means the provision request decides,
@@ -281,13 +410,17 @@ export function loadHostConfig(env: EnvSource = processEnv): HostConfig {
 		// payment-service build that omits the field entirely must not silently
 		// break that invariant by pairing a Host-wide activation against whatever
 		// deposit period that request actually asked for.
-		depositActivationSecondsOverride: env.get('HYDRA_HOST_DEPOSIT_ACTIVATION_SECONDS')?.trim()
-			? positiveInteger(env, 'HYDRA_HOST_DEPOSIT_ACTIVATION_SECONDS', defaultDepositPeriodSeconds)
-			: undefined,
+		depositActivationSecondsOverride,
 		escrowTtlSeconds: positiveInteger(env, 'HYDRA_HOST_ESCROW_TTL_SECONDS', 3600),
 		drainTimeoutMs: positiveInteger(env, 'HYDRA_HOST_DRAIN_TIMEOUT_MS', 120_000),
 		useSystemEtcd: optional(env, 'HYDRA_HOST_USE_SYSTEM_ETCD', 'true') !== 'false',
 		monitoringEnabled: optional(env, 'HYDRA_HOST_MONITORING_ENABLED', 'false') === 'true',
+		allowPrivatePeers,
+		requirePeerEgressFirewall,
+		requirePeerFirewallRefresh: strictBoolean(env, 'HYDRA_HOST_REQUIRE_PEER_FIREWALL_REFRESH', true),
+		allowAutoSideLoad: optional(env, 'HYDRA_HOST_AUTO_SIDELOAD', 'false') === 'true',
+		acceptHostWideUserToken: strictBoolean(env, 'HYDRA_HOST_ACCEPT_HOST_WIDE_USER_TOKEN', true),
+		release: readReleaseInfo(env),
 	};
 }
 

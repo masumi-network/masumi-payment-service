@@ -24,7 +24,7 @@ export function assetUnitOf(assetId: string): string {
 	return assetId === LOVELACE_ASSET_ID ? LOVELACE_ASSET_ID : assetId.replace('.', '');
 }
 
-/** ADA and the 6-decimal stablecoins Exchain can govern on `network`. Preprod has no USDCx. */
+/** ADA and the 6-decimal stablecoins Exchain can govern on `network`. Preprod uses tUSDM only. */
 export function governableAssetIds(network: 'preprod' | 'mainnet'): string[] {
 	const units = network === 'mainnet' ? [MAINNET_USDM_UNIT, MAINNET_USDCX_UNIT] : [PREPROD_USDM_UNIT];
 	return [LOVELACE_ASSET_ID, ...units.map(exchainAssetIdOf)];

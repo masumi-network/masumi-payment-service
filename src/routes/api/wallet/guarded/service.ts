@@ -15,6 +15,12 @@ import {
 	type GuardedWalletState,
 } from '@masumi/payment-source-v2/smart-wallet/guarded-wallet';
 import { convertNetwork } from '@/utils/converter/network-convert';
+import {
+	deriveHydraVerificationKeyCborHex,
+	generateHydraSigningKeyEnvelope,
+	hydraVerificationKeyRawHex,
+} from '@/lib/hydra/hydra/keys';
+import { decrypt, encrypt } from '@/utils/security/encryption';
 import { buildHotWalletScopeFilter } from '@/utils/shared/wallet-scope';
 import { assetsView } from './assets-view';
 import type { getGuardedWalletSchemaOutput, postGuardedWalletSchemaInput } from './schemas';
@@ -45,6 +51,14 @@ export function hotWalletBusyError() {
 
 function describeChainError(error: unknown): string {
 	return error instanceof Error ? error.message : String(error);
+}
+
+/** Public view of a GuardedWallet row. Always strips the encrypted Hydra signing key. */
+export function toPublicGuardedWalletRecord<
+	T extends { hydraSigningKeyEncrypted?: string | null; hydraPartyVkey?: string | null },
+>(record: T): Omit<T, 'hydraSigningKeyEncrypted'> & { hydraPartyVkey: string | null } {
+	const { hydraSigningKeyEncrypted: _secret, ...publicFields } = record;
+	return { ...publicFields, hydraPartyVkey: record.hydraPartyVkey ?? null };
 }
 
 export async function attachGuardedWallet(input: AttachInput, scope: Scope) {
@@ -86,6 +100,43 @@ export async function attachGuardedWallet(input: AttachInput, scope: Scope) {
 		);
 	}
 
+	// Reuse the hot wallet's newest Hydra participant signing key if it already has one,
+	// or generate one stable Hydra Ed25519 key pair now. Reusing this key on every future
+	// head keeps the wallet's registered Exchain `hydraParties` valid across heads.
+	const localParticipants = await prisma.hydraLocalParticipant.findMany({
+		where: { walletId: hotWallet.id },
+		select: { HydraSecretKey: { select: { hydraSK: true } } },
+		orderBy: { createdAt: 'desc' },
+		take: 16,
+	});
+	const participantPartyKeys: string[] = [];
+	let stableHydraSigningKeyEnvelope: string | null = null;
+	let stableHydraPartyVkey: string | null = null;
+	for (const participant of localParticipants) {
+		const encryptedSk = participant.HydraSecretKey?.hydraSK;
+		if (typeof encryptedSk !== 'string' || encryptedSk.length === 0) continue;
+		try {
+			const decryptedSk = decrypt(encryptedSk);
+			const rawVkey = hydraVerificationKeyRawHex(deriveHydraVerificationKeyCborHex(decryptedSk));
+			participantPartyKeys.push(rawVkey);
+			if (stableHydraSigningKeyEnvelope === null) {
+				stableHydraSigningKeyEnvelope = decryptedSk;
+				stableHydraPartyVkey = rawVkey;
+			}
+		} catch (error) {
+			logger.warn('Could not derive Hydra party verification key from local participant key', {
+				hotWalletId: hotWallet.id,
+				error,
+			});
+		}
+	}
+	if (stableHydraSigningKeyEnvelope === null || stableHydraPartyVkey === null) {
+		const generated = generateHydraSigningKeyEnvelope();
+		stableHydraSigningKeyEnvelope = generated.signingKeyEnvelope;
+		stableHydraPartyVkey = generated.verificationKeyRawHex;
+	}
+	const hydraSigningKeyEncrypted = encrypt(stableHydraSigningKeyEnvelope);
+
 	let exchainWalletId = input.exchainWalletId ?? null;
 	let mandateEnglish: string | null = null;
 	if (input.register != null) {
@@ -99,6 +150,9 @@ export async function attachGuardedWallet(input: AttachInput, scope: Scope) {
 				`The mandate's daily limit must equal the wallet's on-chain period limit for ${input.governedAsset} (${governedLimit})`,
 			);
 		}
+		const hydraParties = [
+			...new Set([stableHydraPartyVkey, ...(input.register.hydraParties ?? []), ...participantPartyKeys]),
+		].slice(0, 16);
 		try {
 			const registered = await registerGuardedWalletWithExchain({
 				baseUrl: EXCHAIN_COSIGN_URL,
@@ -112,6 +166,7 @@ export async function attachGuardedWallet(input: AttachInput, scope: Scope) {
 				governedAsset: input.governedAsset,
 				// Real purchases name registered agents, so Exchain may check them against the registry.
 				registryGate: true,
+				hydraParties: hydraParties.length > 0 ? hydraParties : undefined,
 			});
 			exchainWalletId = registered.walletId;
 			mandateEnglish = registered.mandateEnglish;
@@ -146,6 +201,8 @@ export async function attachGuardedWallet(input: AttachInput, scope: Scope) {
 								policyId: state.policyId,
 								exchainWalletId,
 								governedAsset: input.governedAsset,
+								hydraPartyVkey: stableHydraPartyVkey,
+								hydraSigningKeyEncrypted,
 							},
 						});
 					},
@@ -153,7 +210,7 @@ export async function attachGuardedWallet(input: AttachInput, scope: Scope) {
 				),
 			{ label: 'guarded-wallet-attach' },
 		);
-		return { ...record, mandateEnglish };
+		return { ...toPublicGuardedWalletRecord(record), mandateEnglish };
 	} catch (error) {
 		if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
 			throw createHttpError(409, 'This hot wallet is already guarded');
@@ -181,7 +238,7 @@ export async function getGuardedWallet(
 			hotWallet.PaymentSource.PaymentSourceConfig.rpcProviderApiKey,
 		);
 		return {
-			guardedWallet: guarded,
+			guardedWallet: toPublicGuardedWalletRecord(guarded),
 			chain: {
 				lovelace: state.lovelace.toString(),
 				periodLimitLovelace: state.periodLimitLovelace.toString(),
@@ -194,7 +251,7 @@ export async function getGuardedWallet(
 			chainError: null,
 		};
 	} catch (error) {
-		return { guardedWallet: guarded, chain: null, chainError: describeChainError(error) };
+		return { guardedWallet: toPublicGuardedWalletRecord(guarded), chain: null, chainError: describeChainError(error) };
 	}
 }
 

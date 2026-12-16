@@ -10,6 +10,7 @@ import { prisma } from '@masumi/payment-core/db';
 import { logger } from '@masumi/payment-core/logger';
 import type { HydraProvider } from '@/lib/hydra';
 import { HydraTransactionRejectedError } from '@/lib/hydra/hydra/errors';
+import { assertL2TxWithinMaxSize } from '@/lib/hydra/hydra/l2-tx-size';
 import { connectPreviousAction, createNextPurchaseAction } from '@/services/shared';
 import { requireHydraValidityUpperSlot } from '@/services/hydra-connection-manager/hydra-transaction-evidence';
 import { lockOpenHydraHeadForL2Reservation } from '../../l2-submission';
@@ -48,6 +49,9 @@ export async function reserveAndSubmitL2Lock(params: {
 	hydraHeadId: string;
 	hydraProvider: HydraProvider;
 	signedTx: string;
+	maxTxSize: number;
+	inputRefs: string[];
+	walletHoldsCollateral: boolean;
 	buyerReturnAddress: string | null;
 	collateralReturnLovelace: bigint;
 	/** The lock spends the hot wallet's guarded smart wallet, co-signed by the quorum. */
@@ -55,10 +59,23 @@ export async function reserveAndSubmitL2Lock(params: {
 	/** Milliseconds the caller spent before this point, logged with the submit timings. */
 	buildTimings: Record<string, number>;
 }): Promise<L2LockAttemptOutcome> {
-	const { request, hotWallet, hydraHeadId, hydraProvider, signedTx, buyerReturnAddress, guardedWallet } = params;
+	const {
+		request,
+		hotWallet,
+		hydraHeadId,
+		hydraProvider,
+		signedTx,
+		maxTxSize,
+		inputRefs,
+		walletHoldsCollateral,
+		buyerReturnAddress,
+		guardedWallet,
+	} = params;
 	if (request.payByTime == null) {
 		throw new Error('Pay by time is null, this is deprecated');
 	}
+	// Before the reservation: a refusal at submit would hold it fail-closed.
+	assertL2TxWithinMaxSize(signedTx, maxTxSize);
 	const intendedTxHash = resolveTxHash(signedTx);
 	const invalidHereafterSlot = requireHydraValidityUpperSlot(signedTx);
 	// Build/sign can take long enough for the original Tick to become stale or
@@ -81,6 +98,8 @@ export async function reserveAndSubmitL2Lock(params: {
 		hydraHeadId,
 		intendedTxHash,
 		invalidHereafterSlot,
+		inputRefs,
+		walletHoldsCollateral,
 		buyerReturnAddress,
 		collateralReturnLovelace: params.collateralReturnLovelace,
 		guardedWallet,
@@ -190,6 +209,8 @@ async function reserveL2LockBeforeSubmit(params: {
 	hydraHeadId: string;
 	intendedTxHash: string;
 	invalidHereafterSlot: bigint;
+	inputRefs: string[];
+	walletHoldsCollateral: boolean;
 	buyerReturnAddress: string | null;
 	collateralReturnLovelace: bigint;
 	trustedHeadTimeMs: number;
@@ -201,6 +222,8 @@ async function reserveL2LockBeforeSubmit(params: {
 		hydraHeadId,
 		intendedTxHash,
 		invalidHereafterSlot,
+		inputRefs,
+		walletHoldsCollateral,
 		buyerReturnAddress,
 		collateralReturnLovelace,
 		trustedHeadTimeMs,
@@ -208,11 +231,12 @@ async function reserveL2LockBeforeSubmit(params: {
 	} = params;
 	return await prisma.$transaction(
 		async (tx) => {
-			await lockOpenHydraHeadForL2Reservation(tx, hydraHeadId);
+			await lockOpenHydraHeadForL2Reservation(tx, hydraHeadId, { walletHoldsCollateral });
 			const l2Transaction = await tx.transaction.create({
 				data: {
 					intendedTxHash,
 					invalidHereafterSlot,
+					l2ReservationInputRefs: inputRefs,
 					status: TransactionStatus.Pending,
 					layer: TransactionLayer.L2,
 					l2ReservationPreviousActionId: request.nextActionId,

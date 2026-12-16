@@ -28,9 +28,7 @@ import { calculateMinUtxo } from '@/utils/min-utxo';
 import {
 	deriveTotalCollateral,
 	getSpendableWalletUtxos,
-	isTxSizeWithinLimit,
 	lovelaceFromUtxo,
-	MAX_SAFE_TX_BYTES,
 	nativeAssetCount,
 	pickBatchCollateral,
 } from '../builders/batch-helpers';
@@ -125,10 +123,13 @@ export function guardedContinuingMinLovelace(params: {
 	return (serialized > buffered ? serialized : buffered) + margin;
 }
 
-/** Raised when the frozen body exceeds MAX_SAFE_TX_BYTES, so a caller can shrink the batch and rebuild. */
+/** Safe unsigned byte ceiling for a guarded lock (leaves headroom for agent + quorum witnesses under 16 KB). */
+const MAX_SAFE_GUARDED_TX_BYTES = 14_000;
+
+/** Raised when the frozen body exceeds the safe size ceiling, so a caller can shrink the batch and rebuild. */
 export class GuardedTxTooLargeError extends Error {
 	constructor(readonly sizeBytes: number) {
-		super(`guarded transaction is ${sizeBytes} bytes, above MAX_SAFE_TX_BYTES (${MAX_SAFE_TX_BYTES})`);
+		super(`guarded transaction is ${sizeBytes} bytes, above MAX_SAFE_GUARDED_TX_BYTES (${MAX_SAFE_GUARDED_TX_BYTES})`);
 		this.name = 'GuardedTxTooLargeError';
 	}
 }
@@ -365,8 +366,21 @@ export async function buildGuardedLockTx(params: BuildGuardedLockParams): Promis
 		built = await buildOnce(true);
 	}
 
-	if (!isTxSizeWithinLimit(built.tx)) {
-		throw new GuardedTxTooLargeError(Math.floor(built.tx.length / 2));
+	const unsignedBytes = Math.floor(built.tx.length / 2);
+	const witnessHeadroom = (1 + requiredSigners.length) * 110;
+	const protocolMaxTxSize =
+		typeof protocolParameters === 'object' &&
+		protocolParameters !== null &&
+		'maxTxSize' in protocolParameters &&
+		typeof protocolParameters.maxTxSize === 'number'
+			? protocolParameters.maxTxSize
+			: null;
+	const maxSafeBytes =
+		protocolMaxTxSize !== null && protocolMaxTxSize > witnessHeadroom
+			? Math.min(MAX_SAFE_GUARDED_TX_BYTES, protocolMaxTxSize - witnessHeadroom)
+			: MAX_SAFE_GUARDED_TX_BYTES;
+	if (unsignedBytes > maxSafeBytes) {
+		throw new GuardedTxTooLargeError(unsignedBytes);
 	}
 
 	return {

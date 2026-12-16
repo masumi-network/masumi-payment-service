@@ -2,10 +2,11 @@ import { randomUUID } from 'node:crypto';
 import { GuardedHydraTransferDirection } from '@/generated/prisma/client';
 import { logger } from '@masumi/payment-core/logger';
 // V2 mesh line: the guarded builder and its signer must never mix with the root (V1) provider or wallet.
-import { BlockfrostProvider, MeshWallet, resolveTxHash } from '@meshsdk/core';
+import { MeshWallet, resolveTxHash } from '@meshsdk/core';
 import { convertNetwork, convertNetworkToId } from '@/utils/converter/network-convert';
 import { decrypt } from '@/utils/security/encryption';
-import { withMeshCostModelLock } from '@/utils/mesh-cost-model-sync';
+import { getCachedBlockfrostProvider, withMeshCostModelLock } from '@/utils/mesh-cost-model-sync';
+import { asV2Provider } from '../../provider-cast';
 import {
 	CosignTransportError,
 	mergeCosignWitnesses,
@@ -127,7 +128,7 @@ export async function executeGuardedBatch(
 	const rpcApiKey = paymentContract.PaymentSourceConfig.rpcProviderApiKey;
 	const hotWallet = paymentContract.HotWallets.find((candidate) => candidate.id === walletId);
 	if (hotWallet == null) return preSubmitFailed(new Error(`hot wallet ${walletId} is not in this payment source`));
-	const provider = new BlockfrostProvider(rpcApiKey);
+	const provider = asV2Provider(getCachedBlockfrostProvider(rpcApiKey));
 	const agent = new MeshWallet({
 		networkId: convertNetworkToId(paymentContract.network),
 		fetcher: provider,

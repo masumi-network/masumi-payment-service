@@ -27,6 +27,10 @@ import { convertNetwork, convertNetworkToId } from '@/utils/converter/network-co
 import { getCachedBlockfrostProvider } from '@/utils/mesh-cost-model-sync';
 import { nodeCardanoAddress } from './node-address';
 import { recentlySentTo } from './service';
+import { getBlockfrostInstance } from '@/utils/blockfrost';
+import { getChainErrorStatus, lookupConfirmedChainTx } from '@/services/shared/chain-tx-lookup';
+import { CONFIG } from '@masumi/payment-core/config';
+import { KEY_RELEASE_MIN_CONFIRMATIONS } from './key-release-depth';
 
 /**
  * Below this, sweeping costs more than it returns.
@@ -36,13 +40,43 @@ import { recentlySentTo } from './service';
  */
 export const MINIMUM_WITHDRAWABLE_LOVELACE = 2_000_000n;
 
+const NODE_UTXO_PAGE_SIZE = 100;
+
+/** Mesh returns an empty inventory on any error, which cannot authorize signer deletion. */
+async function readNodeUtxos(chain: ReturnType<typeof getBlockfrostInstance>, address: string): Promise<UTxO[]> {
+	const utxos: UTxO[] = [];
+	for (let page = 1; ; page += 1) {
+		let outputs: Awaited<ReturnType<typeof chain.addressesUtxos>>;
+		try {
+			outputs = await chain.addressesUtxos(address, { count: NODE_UTXO_PAGE_SIZE, page, order: 'asc' });
+		} catch (error) {
+			// Only the first page can establish an empty address. A later-page 404
+			// cannot discard inputs already found. Empty results still need the
+			// address-history and confirmation checks below before releasing a key.
+			if (page === 1 && getChainErrorStatus(error) === 404) return [];
+			throw error;
+		}
+		for (const output of outputs) {
+			utxos.push({
+				input: { txHash: output.tx_hash, outputIndex: output.output_index },
+				output: { address: output.address, amount: output.amount },
+			});
+		}
+		if (outputs.length < NODE_UTXO_PAGE_SIZE) return utxos;
+	}
+}
+
+/** Depth the latest node address transaction needs before `dust` lets a caller delete the node's key. */
+export { KEY_RELEASE_MIN_CONFIRMATIONS } from './key-release-depth';
+
 /**
  * What happened, in a form a caller can branch on.
  *
  * `reason` is prose for an operator; this is the same answer for code. The
  * distinction that matters is whether the node's key still has anything to
  * protect: releasing a reservation deletes that key, so it may only follow a
- * `dust` or a `no-key` — never an outcome where the balance is unknown, and
+ * `dust`, after the latest address transaction reaches confirmation depth.
+ * Never release a key when the balance is unknown, and
  * not even a `swept`, whose transaction has been submitted but not yet seen
  * on chain.
  */
@@ -59,6 +93,8 @@ export type NodeWithdrawalCode =
 	| 'chain-unreadable'
 	/** Fuel is on its way to this node, so what the chain shows is not the balance. */
 	| 'funding-in-flight'
+	/** The latest address transaction has not reached cleanup confirmation depth. */
+	| 'chain-unsettled'
 	/** No Cardano signing key is stored here, so nothing can move these funds. */
 	| 'no-key';
 
@@ -140,7 +176,7 @@ export async function withdrawNodeFunds(localParticipantId: string): Promise<Nod
 	// What the chain shows is only the whole balance when nothing is on its way.
 	// The funding cycle claims a transfer before it is built, and the worker
 	// submits it whenever the hot wallet next comes free — the wait is minutes,
-	// and a submitted transfer is invisible to Blockfrost for a while longer. A
+	// and a submitted transfer is invisible to the indexer for a while longer. A
 	// sweep during that window reads an empty address, reports `dust`, and the
 	// release that follows deletes the only key that could ever spend the 30 ADA
 	// still in flight. So an in-flight transfer means "come back later", not
@@ -163,7 +199,10 @@ export async function withdrawNodeFunds(localParticipantId: string): Promise<Nod
 
 	let utxos: UTxO[];
 	try {
-		utxos = await provider.fetchAddressUTxOs(address);
+		utxos = await readNodeUtxos(
+			getBlockfrostInstance(network, participant.Wallet.PaymentSource.PaymentSourceConfig.rpcProviderApiKey),
+			address,
+		);
 	} catch (error) {
 		// An address that has never been used is empty, not broken.
 		logger.warn(`hydra: could not read node address ${address}: ${(error as Error).message}`);
@@ -182,7 +221,49 @@ export async function withdrawNodeFunds(localParticipantId: string): Promise<Nod
 		0n,
 	);
 
-	if (balance <= MINIMUM_WITHDRAWABLE_LOVELACE) {
+	const hasNativeAssets = utxos.some((utxo) =>
+		utxo.output.amount.some((asset) => asset.unit !== 'lovelace' && BigInt(asset.quantity) > 0n),
+	);
+	if (balance <= MINIMUM_WITHDRAWABLE_LOVELACE && !hasNativeAssets) {
+		// An empty UTxO set can reflect a sweep in a shallow block. Check the
+		// latest address activity so this survives restarts without a sweep journal.
+		const rpcProviderApiKey = participant.Wallet.PaymentSource.PaymentSourceConfig.rpcProviderApiKey;
+		try {
+			const chain = getBlockfrostInstance(network, rpcProviderApiKey);
+			const history = await chain.addressesTransactions(address, { count: 1, page: 1, order: 'desc' });
+			const latest = history[0];
+			if (latest) {
+				const status = await lookupConfirmedChainTx({
+					network,
+					rpcProviderApiKey,
+					txHash: latest.tx_hash,
+					requiredConfirmations: Math.max(CONFIG.BLOCK_CONFIRMATIONS_THRESHOLD, KEY_RELEASE_MIN_CONFIRMATIONS),
+				});
+				if (status !== 'confirmed-valid') {
+					return {
+						address,
+						balanceLovelace: balance.toString(),
+						txHash: null,
+						reason: 'the latest node address transaction has not been confirmed at the required depth',
+						code: 'chain-unsettled',
+					};
+				}
+			} else if (utxos.length > 0) {
+				throw createHttpError(502, 'node UTxOs exist but address history is empty');
+			}
+		} catch (error) {
+			// Only an unused, empty address can have no history. All other
+			// lookup failures keep the signer for a later cleanup attempt.
+			if (getChainErrorStatus(error) !== 404 || utxos.length > 0) {
+				return {
+					address,
+					balanceLovelace: balance.toString(),
+					txHash: null,
+					reason: 'the node address transaction history could not be verified',
+					code: 'chain-unreadable',
+				};
+			}
+		}
 		return {
 			address,
 			balanceLovelace: balance.toString(),

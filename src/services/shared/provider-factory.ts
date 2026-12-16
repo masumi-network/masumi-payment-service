@@ -1,11 +1,10 @@
-import { BlockFrostAPI } from '@blockfrost/blockfrost-js';
 import { BlockfrostProvider } from '@meshsdk/core';
 import { Network } from '@/generated/prisma/client';
 import { getBlockfrostInstance } from '@/utils/blockfrost';
 import { getCachedBlockfrostProvider, syncMeshCostModelsFromChain } from '@/utils/mesh-cost-model-sync';
 
 type ProviderFactory = {
-	createApiClient: (network: Network, apiKey: string) => BlockFrostAPI;
+	createApiClient: typeof getBlockfrostInstance;
 	createMeshProvider: (apiKey: string) => BlockfrostProvider;
 };
 
