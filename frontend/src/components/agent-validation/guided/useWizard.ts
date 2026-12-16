@@ -33,16 +33,24 @@ export function useWizard(network: NetworkType) {
       setAnswers: (changes: Partial<WizardAnswers>) =>
         setState((current) => updateAnswers(current, changes)),
       record: (step: StepId, checks: ValidationCheck[]) =>
-        setState((current) => recordResult(current, step, checks, new Date().toISOString())),
+        setState((current) => {
+          // A request can finish after the operator has selected another agent.
+          if (step === 'register') {
+            if (current.answers.registryRequestId !== state.answers.registryRequestId)
+              return current;
+          } else if (current.answers !== state.answers) return current;
+          return recordResult(current, step, checks, new Date().toISOString());
+        }),
       acknowledge: (step: StepId) => setState((current) => acknowledgeStep(current, step)),
-      setJob: (job: JobProgress | null) => setState((current) => ({ ...current, job })),
+      setJob: (job: JobProgress | null) =>
+        setState((current) => (current.answers === state.answers ? { ...current, job } : current)),
       goTo: (step: StepId) => setState((current) => ({ ...current, step })),
       restart: () => {
         clearWizard(network);
         setState(createWizardState(network));
       },
     }),
-    [network],
+    [network, state.answers],
   );
 
   return { state, ...actions };

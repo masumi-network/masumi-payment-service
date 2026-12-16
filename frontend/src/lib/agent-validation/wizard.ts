@@ -87,7 +87,21 @@ export function createWizardState(network: NetworkType): WizardState {
 }
 
 export function updateAnswers(state: WizardState, changes: Partial<WizardAnswers>): WizardState {
-  return { ...state, answers: { ...state.answers, ...changes } };
+  const previous = state.answers;
+  const answers = { ...previous, ...changes };
+  const changedTarget =
+    answers.subject !== previous.subject ||
+    answers.goal !== previous.goal ||
+    answers.agentType !== previous.agentType ||
+    answers.apiBaseUrl.trim() !== previous.apiBaseUrl.trim() ||
+    (answers.goal === 'registered' && answers.agentIdentifier !== previous.agentIdentifier);
+  if (!changedTarget) return { ...state, answers };
+
+  // A new registration gets its identifier after the endpoint checks. Only a
+  // switch to another target invalidates the registration and its job.
+  answers.registryRequestId = null;
+  if (answers.goal !== 'registered') answers.agentIdentifier = null;
+  return { ...state, answers, results: {}, job: null };
 }
 
 export function stepsFor(answers: WizardAnswers, network: NetworkType): StepId[] {
