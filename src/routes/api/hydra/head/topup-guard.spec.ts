@@ -12,6 +12,7 @@
 
 import { beforeAll, beforeEach, describe, expect, it, jest } from '@jest/globals';
 import type { Mock } from 'jest-mock';
+import createHttpError from 'http-errors';
 import { HydraHeadStatus } from '@/generated/prisma/client';
 
 type AnyMock = Mock<(...args: any[]) => any>;
@@ -21,12 +22,16 @@ const mockFindTopups = jest.fn() as AnyMock;
 const mockGetHead = jest.fn() as AnyMock;
 const mockAssertReady = jest.fn() as AnyMock;
 const mockExecute = jest.fn() as AnyMock;
+const mockLoggerError = jest.fn() as AnyMock;
 
 jest.unstable_mockModule('@/services/hydra-host/pause', () => ({
+	HOST_LEASE_WAIT_MS: 10_000,
 	assertHydraHeadHostNotPaused: jest.fn(async () => undefined),
 	isHydraHeadOnPausedHost: jest.fn(async () => false),
 	isHydraHeadOnPausedHostLocked: jest.fn(async () => false),
 	HYDRA_HOST_PAUSED_MESSAGE: 'hydra host is paused for maintenance',
+	getHydraHostPauseState: jest.fn(),
+	withHostPauseLease: jest.fn(),
 }));
 
 jest.unstable_mockModule('@masumi/payment-core/auth', () => ({
@@ -38,7 +43,7 @@ jest.unstable_mockModule('@masumi/payment-core/db', () => ({
 }));
 
 jest.unstable_mockModule('@masumi/payment-core/logger', () => ({
-	logger: { info: jest.fn(), warn: jest.fn(), error: jest.fn(), debug: jest.fn() },
+	logger: { info: jest.fn(), warn: jest.fn(), error: mockLoggerError, debug: jest.fn() },
 }));
 
 jest.unstable_mockModule('@/services/hydra-connection-manager/hydra-connection-manager.service', () => ({
@@ -54,9 +59,11 @@ jest.unstable_mockModule('@/services/hydra-topup/recover', () => ({ recoverHydra
 
 let listTopupsGet: { handler: (args: { input: unknown }) => Promise<unknown> };
 let topupHeadPost: { handler: (args: { input: unknown }) => Promise<unknown> };
+let topupInput: { safeParse: (input: unknown) => { success: boolean } };
+let recoverTopupInput: { safeParse: (input: unknown) => { success: boolean } };
 
 beforeAll(async () => {
-	({ topupHeadPost, listTopupsGet } = (await import('./topup')) as never);
+	({ topupHeadPost, listTopupsGet, topupInput, recoverTopupInput } = (await import('./topup')) as never);
 });
 
 beforeEach(() => {
@@ -73,6 +80,51 @@ beforeEach(() => {
 });
 
 const input = { headId: 'head-1', assetFilter: 'all', exactAmount: '50000000' };
+
+describe('recovery retry acknowledgement', () => {
+	it('accepts only an explicit true acknowledgement for an attempted retry', () => {
+		expect(recoverTopupInput.safeParse({ topupId: 'topup-1' }).success).toBe(true);
+		expect(recoverTopupInput.safeParse({ topupId: 'topup-1', acknowledgePendingRecoveryRisk: true }).success).toBe(
+			true,
+		);
+		expect(recoverTopupInput.safeParse({ topupId: 'topup-1', acknowledgePendingRecoveryRisk: false }).success).toBe(
+			false,
+		);
+	});
+});
+
+describe('topup amount limits', () => {
+	const unit = 'ab'.repeat(30);
+
+	// A token amount is held as text, so only the ledger's own limit applies.
+	it.each([
+		['the largest token amount', '18446744073709551615', true],
+		['one more than that', '18446744073709551616', false],
+	])('reads %s', (_label, exactAmount, accepted) => {
+		expect(topupInput.safeParse({ headId: 'head-1', assetUnit: unit, exactAmount }).success).toBe(accepted);
+	});
+
+	// Lovelace lands in a BigInt column, and with no asset named the schema cannot
+	// tell it from a token amount, so the handler holds it to the column's limit.
+	it('refuses an exact lovelace amount the database cannot hold, before starting anything', async () => {
+		await expect(
+			topupHeadPost.handler({ input: { headId: 'head-1', exactAmount: '9223372036854775808' } }),
+		).rejects.toMatchObject({ statusCode: 400 });
+		expect(mockExecute).not.toHaveBeenCalled();
+	});
+
+	it('accepts the largest exact lovelace amount the database holds', async () => {
+		await expect(
+			topupHeadPost.handler({ input: { headId: 'head-1', exactAmount: '9223372036854775807' } }),
+		).resolves.toMatchObject({ accepted: true });
+	});
+
+	it('accepts the same amount of a token, which the database never holds', async () => {
+		await expect(
+			topupHeadPost.handler({ input: { headId: 'head-1', assetUnit: unit, exactAmount: '9223372036854775808' } }),
+		).resolves.toMatchObject({ accepted: true });
+	});
+});
 
 describe('topupHeadPost pre-flight', () => {
 	it('accepts once the head, the session and the node all answer', async () => {
@@ -137,5 +189,60 @@ describe('topup list paging', () => {
 			take: 10,
 			cursor: { id: 'topup-9' },
 		});
+	});
+});
+
+describe('topupHeadPost answers on acceptance', () => {
+	it('R1 answers with the executor refusal when it refuses before accepting', async () => {
+		mockExecute.mockRejectedValue(
+			createHttpError(
+				409,
+				'The wallet for this top-up is busy with another transaction. It is released when that one finishes; try again then',
+			),
+		);
+		await expect(topupHeadPost.handler({ input })).rejects.toMatchObject({
+			statusCode: 409,
+			message: expect.stringContaining('busy'),
+		});
+	});
+
+	// In production an unexposed 5xx answers with only its default message.
+	it('R1b shows the reason of a 5xx refusal before accepting', async () => {
+		mockExecute.mockRejectedValue(createHttpError(502, 'Pre-split failed: insufficient funds for the fee'));
+		await expect(topupHeadPost.handler({ input })).rejects.toMatchObject({
+			statusCode: 502,
+			expose: true,
+			message: 'Pre-split failed: insufficient funds for the fee',
+		});
+	});
+
+	it('R2 does not answer before the executor accepts', async () => {
+		let accept: () => void = () => undefined;
+		mockExecute.mockImplementation((params: { onAccepted: () => void }) => {
+			accept = params.onAccepted;
+			return new Promise(() => undefined); // keeps running after the answer
+		});
+		let answered = false;
+		const answer = topupHeadPost.handler({ input }).then(() => {
+			answered = true;
+		});
+		await new Promise((resolve) => setImmediate(resolve));
+		expect(answered).toBe(false);
+		accept();
+		await answer;
+		expect(answered).toBe(true);
+		expect(mockExecute).toHaveBeenCalledWith(
+			expect.objectContaining({ headId: 'head-1', onAccepted: expect.any(Function) }),
+		);
+	});
+
+	it('R3 still answers accepted when the executor fails after accepting, and logs the failure', async () => {
+		mockExecute.mockImplementation(async (params: { onAccepted: () => void }) => {
+			params.onAccepted();
+			throw new Error('carve did not confirm');
+		});
+		await expect(topupHeadPost.handler({ input })).resolves.toMatchObject({ accepted: true });
+		await new Promise((resolve) => setImmediate(resolve));
+		expect(mockLoggerError).toHaveBeenCalledWith(expect.stringContaining('carve did not confirm'));
 	});
 });

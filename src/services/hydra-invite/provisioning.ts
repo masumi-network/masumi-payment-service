@@ -24,9 +24,23 @@ import {
 	hostNodeUrls,
 	provisionNodeOnHost,
 } from '@/services/hydra-host/client';
-import { assertHostCompatible, selectPlacementHost } from '@/services/hydra-host/placement';
+import { HostIncompatibleError, assertHostCompatible, selectPlacementHost } from '@/services/hydra-host/placement';
 import { expectedHostCapabilitiesForNetwork } from '@/services/hydra-host/compatibility';
+import { HOST_LEASE_WAIT_MS, withHostPauseLease } from '@/services/hydra-host/pause';
 import { deriveNodeCardanoVkey } from './node-keys';
+
+/** The Host's answer when every node slot is in use (`PortExhaustedError`). */
+const HOST_FULL_STATUS = 507;
+/**
+ * The Host's answer while every free slot waits for its peer firewall refresh
+ * (`PeerFirewallPendingError`). A load balancer in front of a Host that is down
+ * answers the same, and both pass on their own.
+ */
+const HOST_UNAVAILABLE_STATUS = 503;
+/** The peer firewall timer runs every 30 seconds, so one retry after that finds a slot. */
+const HOST_UNAVAILABLE_RETRY_AFTER_SECONDS = 30;
+/** The Host's refusal: unsafe L2 ledger params, or an idempotency key reused with different parameters. */
+const HOST_REFUSED_STATUS = 409;
 
 export type HeadPeriods = {
 	contestationPeriodSeconds: number;
@@ -299,7 +313,8 @@ export async function selectHostForNetwork(network: Network): Promise<{
 	ledgerParamsHash: string | null;
 	exchangePort: number | null;
 }> {
-	const hosts = await prisma.hydraHost.findMany({ where: { network } });
+	// Oldest first, so first-fit picks the same Host on every call.
+	const hosts = await prisma.hydraHost.findMany({ where: { network }, orderBy: { createdAt: 'asc' } });
 	const chosen = selectPlacementHost(
 		hosts.map((row) => ({
 			id: row.id,
@@ -346,7 +361,53 @@ export async function reserveNodeForExchange(
 	autoFund = true,
 ): Promise<ReservedNode> {
 	const host = await selectHostForNetwork(network);
+	let reserved: ReservedNode | null = null;
+	const acted = await withHostPauseLease(
+		host.id,
+		async () => {
+			// Read again under the lease: a user token update may have run while this
+			// call waited for it. Status and admin token updates do not take the lease,
+			// so for them this is a point-in-time check, not a fence.
+			const current = await prisma.hydraHost.findUnique({
+				where: { id: host.id },
+				select: { status: true, pausedAt: true, baseUrl: true, allowInsecureHttp: true, encryptedAdminToken: true },
+			});
+			if (!current) throw createHttpError(404, 'the selected hydra host no longer exists');
+			if (current.status !== 'Active') {
+				throw createHttpError(
+					409,
+					'the selected hydra host is no longer active; retry to place the node on another host',
+				);
+			}
+			if (current.pausedAt !== null) {
+				throw createHttpError(409, 'the selected hydra host is paused; resume it before provisioning a node');
+			}
+			if (current.encryptedAdminToken === null) {
+				throw createHttpError(409, 'the selected hydra host has no admin token, so nothing can be provisioned on it');
+			}
+			const currentHost = {
+				...host,
+				baseUrl: current.baseUrl,
+				allowInsecureHttp: current.allowInsecureHttp,
+				adminToken: decrypt(current.encryptedAdminToken),
+			};
+			reserved = await reserveNodeOnSelectedHost(currentHost, network, localHotWalletId, nonce, periods, autoFund);
+		},
+		HOST_LEASE_WAIT_MS,
+	);
+	if (!acted) throw createHttpError(409, 'another Host pause action is running; retry provisioning shortly');
+	if (reserved === null) throw createHttpError(503, 'Hydra node reservation did not complete');
+	return reserved;
+}
 
+async function reserveNodeOnSelectedHost(
+	host: Awaited<ReturnType<typeof selectHostForNetwork>>,
+	network: Network,
+	localHotWalletId: string,
+	nonce: string,
+	periods: HeadPeriods,
+	autoFund: boolean,
+): Promise<ReservedNode> {
 	// Checked before provisioning, not at first use: a head placed on a host
 	// whose ledger differs fails at commit time, far from the cause.
 	//
@@ -379,7 +440,38 @@ export async function reserveNodeForExchange(
 	// script spend, after funds are committed.
 	assertHostCompatible(capabilities, expectedHostCapabilitiesForNetwork(network));
 
-	const provisioned = await provisionNodeOnHost(host.baseUrl, host.adminToken, nonce, periods, transport);
+	// Free slots are left to the Host. It looks up the nonce before it takes a
+	// port, so a replay of a node it already holds still succeeds on a full Host.
+	// A check here, from the reported slot count, refused that replay: a retried
+	// redemption could then never ack the node it had reserved.
+	let provisioned;
+	try {
+		provisioned = await provisionNodeOnHost(host.baseUrl, host.adminToken, nonce, periods, transport);
+	} catch (error) {
+		if (error instanceof HydraHostRequestError && error.status === HOST_FULL_STATUS) {
+			throw new HostIncompatibleError(
+				'the hydra host has no free node slots; drain this host so new heads go to another one, raise ' +
+					`HYDRA_HOST_PEER_PORT_COUNT on it, or free a slot by removing the node of a finalised head (${error.message})`,
+			);
+		}
+		// Transient, and nothing is reserved yet: the Host refuses before it takes a
+		// port or writes a key, and nothing here has written a row. So the caller
+		// can simply retry. Exposed, because the default 5xx handling would hide
+		// the reason in production.
+		if (error instanceof HydraHostRequestError && error.status === HOST_UNAVAILABLE_STATUS) {
+			throw createHttpError(
+				503,
+				`the hydra host cannot provision a node right now; retry in ${HOST_UNAVAILABLE_RETRY_AFTER_SECONDS} seconds (${error.message})`,
+				{ expose: true, headers: { 'Retry-After': String(HOST_UNAVAILABLE_RETRY_AFTER_SECONDS) } },
+			);
+		}
+		// The Host's own refusal, such as unsafe L2 ledger params. An HttpError, so
+		// the operator reads its fix instead of a bare 500.
+		if (error instanceof HydraHostRequestError && error.status === HOST_REFUSED_STATUS) {
+			throw createHttpError(409, `the hydra host at ${host.baseUrl} refused to provision a node: ${error.message}`);
+		}
+		throw error;
+	}
 	const urls = hostNodeUrls(host.baseUrl, provisioned.nodeId, transport);
 
 	// A replayed provision returns no secrets, because the Host discloses them
@@ -387,11 +479,19 @@ export async function reserveNodeForExchange(
 	// node on a previous attempt, and its participant row already exists.
 	const existing = await prisma.hydraLocalParticipant.findFirst({
 		where: { hydraHostId: host.id, hostNodeId: provisioned.nodeId },
-		select: { id: true },
+		select: { id: true, walletId: true },
 	});
 
 	let localParticipantId: string;
 	if (existing !== null) {
+		// Two redemptions of one invite share its nonce, so the second replays the
+		// node the first reserved. When they name different wallets, accepting the
+		// row recorded a redemption for a node bound to the other wallet; head
+		// creation then refused the mismatch with the nonce already spent. Refuse
+		// before the ack, so this attempt leaves nothing behind.
+		if (existing.walletId !== localHotWalletId) {
+			throw createHttpError(409, 'the node reserved for this nonce belongs to a different wallet');
+		}
 		localParticipantId = existing.id;
 	} else if (provisioned.secrets === null) {
 		// No secrets and no prior row: the material exists only on the Host, and

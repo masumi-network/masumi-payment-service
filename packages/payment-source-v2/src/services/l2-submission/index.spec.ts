@@ -50,17 +50,18 @@ describe('executeReservedL2Submission', () => {
 		expect(callbacks.rollback).not.toHaveBeenCalled();
 	});
 
-	it('rolls back only an explicit hydra-node rejection', async () => {
+	it('retains an explicit node rejection because the body may have been accepted earlier', async () => {
 		const callbacks = makeCallbacks();
 		const rejection = new HydraTransactionRejectedError('invalid transaction');
 		callbacks.submit.mockRejectedValue(rejection);
 
 		await expect(executeReservedL2Submission(callbacks)).resolves.toEqual({
-			status: 'definitively-rejected',
+			status: 'ambiguous',
+			phase: 'submit',
 			intendedTxHash,
 			error: rejection,
 		});
-		expect(callbacks.rollback).toHaveBeenCalledWith({ id: 'reservation-1' }, intendedTxHash);
+		expect(callbacks.rollback).not.toHaveBeenCalled();
 		expect(callbacks.finalize).not.toHaveBeenCalled();
 	});
 
@@ -145,7 +146,7 @@ describe('executeReservedL2Submission', () => {
 		expect(callbacks.rollback).not.toHaveBeenCalled();
 	});
 
-	it('retains the reservation when explicit-rejection rollback fails', async () => {
+	it('does not need rollback availability when the node rejects a dispatched body', async () => {
 		const callbacks = makeCallbacks();
 		const rejection = new HydraTransactionRejectedError('invalid transaction');
 		const rollbackError = new Error('database unavailable');
@@ -154,11 +155,11 @@ describe('executeReservedL2Submission', () => {
 
 		await expect(executeReservedL2Submission(callbacks)).resolves.toEqual({
 			status: 'ambiguous',
-			phase: 'rollback',
+			phase: 'submit',
 			intendedTxHash,
-			error: rollbackError,
-			rejectionError: rejection,
+			error: rejection,
 		});
+		expect(callbacks.rollback).not.toHaveBeenCalled();
 		expect(callbacks.finalize).not.toHaveBeenCalled();
 	});
 
@@ -180,6 +181,16 @@ describe('executeReservedL2Submission', () => {
 		};
 
 		await expect(executeReservedL2Submission(callbacks)).rejects.toThrow('missing invalid_hereafter');
+		expect(callbacks.reserve).not.toHaveBeenCalled();
+		expect(callbacks.submit).not.toHaveBeenCalled();
+	});
+
+	// A reservation taken for a body the head then refuses is held as ambiguous,
+	// so an oversized body must stop before it.
+	it('never reserves or submits a body above the shipped L2 maxTxSize', async () => {
+		const callbacks = { ...makeCallbacks(), signedTx: '00'.repeat(15_001) };
+
+		await expect(executeReservedL2Submission(callbacks)).rejects.toThrow('15001 bytes');
 		expect(callbacks.reserve).not.toHaveBeenCalled();
 		expect(callbacks.submit).not.toHaveBeenCalled();
 	});
@@ -235,5 +246,55 @@ describe('lockOpenHydraHeadForL2Reservation', () => {
 		await expect(lockOpenHydraHeadForL2Reservation({ $queryRaw: queryRaw } as never, 'head-1')).rejects.toThrow(
 			'Hydra head head-1 is no longer accepting L2 reservations',
 		);
+	});
+});
+
+describe('lockOpenHydraHeadForL2Reservation collateral drain', () => {
+	const OPEN = { status: HydraHeadStatus.Open, isEnabled: true, isClosing: false, initTxHash: 'a'.repeat(64) };
+
+	function client(collateralDrainedAt: Date | null, withdrawalsInFlight: number) {
+		return {
+			$queryRaw: jest.fn(async () => [{ ...OPEN, collateralDrainedAt }]),
+			hydraDecommit: { count: jest.fn(async () => withdrawalsInFlight) },
+			hydraHead: { update: jest.fn(async (_args: unknown) => ({})) },
+		};
+	}
+
+	it('refuses a new escrow while the drain withdrawal is still in flight', async () => {
+		const tx = client(new Date(), 1);
+
+		await expect(
+			lockOpenHydraHeadForL2Reservation(tx as never, 'head-1', { walletHoldsCollateral: true }),
+		).rejects.toThrow('collateral was withdrawn');
+		expect(tx.hydraHead.update).not.toHaveBeenCalled();
+	});
+
+	it('refuses a new escrow after the drain until collateral is back', async () => {
+		const tx = client(new Date(), 0);
+
+		await expect(
+			lockOpenHydraHeadForL2Reservation(tx as never, 'head-1', { walletHoldsCollateral: false }),
+		).rejects.toThrow('collateral was withdrawn');
+		expect(tx.hydraHead.update).not.toHaveBeenCalled();
+	});
+
+	it('lifts the drain mark and admits once collateral is restored', async () => {
+		const tx = client(new Date(), 0);
+
+		await expect(
+			lockOpenHydraHeadForL2Reservation(tx as never, 'head-1', { walletHoldsCollateral: true }),
+		).resolves.toBeUndefined();
+		expect(tx.hydraHead.update).toHaveBeenCalledWith({
+			where: { id: 'head-1' },
+			data: { collateralDrainedAt: null },
+		});
+	});
+
+	// Settling an escrow that already exists is what the drained head still has
+	// to allow; only admission of a new one is gated.
+	it('does not gate actions on existing escrows', async () => {
+		const tx = client(new Date(), 1);
+
+		await expect(lockOpenHydraHeadForL2Reservation(tx as never, 'head-1')).resolves.toBeUndefined();
 	});
 });

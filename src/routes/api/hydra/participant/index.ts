@@ -2,6 +2,9 @@ import { adminAuthenticatedEndpointFactory } from '@masumi/payment-core/auth';
 import { z } from '@masumi/payment-core/zod';
 import { prisma } from '@masumi/payment-core/db';
 import { withdrawNodeFunds } from '@/services/hydra-node-funding/withdraw';
+import { nodeCardanoAddress } from '@/services/hydra-node-funding/node-address';
+import { captureNodeFundingBaseline, hasUnsettledNodeFunding } from '@/services/hydra-node-funding/transfer-history';
+import { releaseHostNodeOfFinishedHead } from '@/services/hydra-host/release-node';
 import { decrypt } from '@/utils/security/encryption';
 import createHttpError from 'http-errors';
 import { HydraHeadStatus, Prisma } from '@/generated/prisma/client';
@@ -153,13 +156,21 @@ export async function deleteHydraLocalParticipant(id: string): Promise<void> {
 		where: { id },
 		select: {
 			hydraHeadId: true,
+			cardanoVkey: true,
+			Wallet: { select: { PaymentSource: { select: { network: true } } } },
 			HydraHead: { select: { hydraRelationId: true } },
+			hostNodeId: true,
+			HydraHost: { select: { baseUrl: true, encryptedAdminToken: true, allowInsecureHttp: true } },
 		},
 	});
 	if (!deletionPlan) throw createHttpError(404, 'Local participant not found');
 	if ((deletionPlan.hydraHeadId == null) !== (deletionPlan.HydraHead == null)) {
 		throw createHttpError(409, 'Cannot delete: participant head relation is inconsistent');
 	}
+	const funding = await captureNodeFundingBaseline(
+		prisma,
+		nodeCardanoAddress(deletionPlan.cardanoVkey, deletionPlan.Wallet.PaymentSource.network),
+	);
 	// Before quiesce and before the sweep below, both of which take away what a
 	// recovery needs: quiesce disconnects the head, and the sweep empties the key
 	// that pays for the recovery transaction.
@@ -200,6 +211,11 @@ export async function deleteHydraLocalParticipant(id: string): Promise<void> {
 				: `Cannot delete this participant: ${sweep.reason}.${held}`,
 		);
 	}
+
+	// Quiesce has proven the head is finished, so its node can go back to the Host
+	// now that the sweep has emptied it. Before the rows that name it, so a Host
+	// failure keeps them and the delete can be retried.
+	if (deletionPlan.hydraHeadId) await releaseHostNodeOfFinishedHead(deletionPlan);
 
 	await withSerializableSlotRetry(
 		() =>
@@ -292,6 +308,12 @@ export async function deleteHydraLocalParticipant(id: string): Promise<void> {
 						throw createHttpError(409, 'Cannot delete: participant head cleanup is not complete');
 					}
 
+					if (await hasUnsettledNodeFunding(tx, funding)) {
+						throw createHttpError(
+							409,
+							'Cannot delete: node funding changed or remains in flight; retry once it settles',
+						);
+					}
 					const deleted = await tx.hydraLocalParticipant.deleteMany({
 						where: {
 							id,
@@ -589,7 +611,16 @@ export const revealParticipantKeysPost = adminAuthenticatedEndpointFactory.build
 						HydraSecretKey: { select: { hydraSK: true, cardanoSK: true } },
 					},
 				});
-				return participant;
+				// Decrypt before commit so a corrupt ciphertext or wrong encryption key
+				// rolls back the seal. The response stays inside this callback until
+				// the transaction commits successfully.
+				return {
+					id: participant.id,
+					disclosedAt: (participant.keysDisclosedAt ?? new Date()).toISOString(),
+					hydraSigningKey: decrypt(participant.HydraSecretKey.hydraSK),
+					cardanoSigningKey:
+						participant.HydraSecretKey.cardanoSK === null ? null : decrypt(participant.HydraSecretKey.cardanoSK),
+				};
 			},
 			{ isolationLevel: Prisma.TransactionIsolationLevel.Serializable, maxWait: 10_000, timeout: 10_000 },
 		);
@@ -598,13 +629,7 @@ export const revealParticipantKeysPost = adminAuthenticatedEndpointFactory.build
 		// event an operator wants to find in the log afterwards.
 		logger.warn(`Hydra node signing keys disclosed for participant ${disclosed.id}`);
 
-		return {
-			id: disclosed.id,
-			disclosedAt: (disclosed.keysDisclosedAt ?? new Date()).toISOString(),
-			hydraSigningKey: decrypt(disclosed.HydraSecretKey.hydraSK),
-			cardanoSigningKey:
-				disclosed.HydraSecretKey.cardanoSK === null ? null : decrypt(disclosed.HydraSecretKey.cardanoSK),
-		};
+		return disclosed;
 	},
 });
 

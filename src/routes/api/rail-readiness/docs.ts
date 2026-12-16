@@ -23,7 +23,7 @@ const railReadinessExample = {
 							detail: 'Active Web3CardanoV2 source found',
 						},
 						{ id: 'cardano.contract_current', label: 'Current contract', isComplete: true, detail: null },
-						{ id: 'cardano.rpc_provider', label: 'Blockfrost API key', isComplete: true, detail: null },
+						{ id: 'cardano.rpc_provider', label: 'Cardano provider key or marker', isComplete: true, detail: null },
 						{ id: 'cardano.admin_signatures', label: 'Admin wallets', isComplete: true, detail: null },
 						{ id: 'cardano.purchasing_wallet', label: 'Purchasing wallet', isComplete: true, detail: null },
 						{ id: 'cardano.payments_enabled', label: 'Payments enabled', isComplete: true, detail: null },
@@ -38,7 +38,7 @@ const railReadinessExample = {
 					detail: 'Active Web3CardanoV2 source found',
 				},
 				{ id: 'cardano.contract_current', label: 'Current contract', isComplete: true, detail: null },
-				{ id: 'cardano.rpc_provider', label: 'Blockfrost API key', isComplete: true, detail: null },
+				{ id: 'cardano.rpc_provider', label: 'Cardano provider key or marker', isComplete: true, detail: null },
 				{ id: 'cardano.admin_signatures', label: 'Admin wallets', isComplete: true, detail: null },
 				{
 					id: 'cardano.selling_wallet',

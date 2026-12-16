@@ -22,6 +22,7 @@ import { lookup } from 'node:dns/promises';
 import { isIP } from 'node:net';
 import type { NodeRecord } from '../registry/types.js';
 import { isPeerHostname, parsePeerAdvertise } from '../peer-address.js';
+import { isPublicPeerIp } from '../peer-target-policy.js';
 
 export type PeerAllowRule = {
 	nodeId: string;
@@ -41,6 +42,14 @@ export type PeerAllowlist = {
 	rules: PeerAllowRule[];
 	/** Ports in the configured peer range with no node on them. */
 	unusedPorts: number[];
+	/**
+	 * Nodes whose peer port lies outside the configured range, for example after
+	 * an operator narrowed it. They get no rule: the ruleset refuses only the
+	 * range, so it cannot express them, and `index.ts` reports them at boot.
+	 * Skipped rather than thrown, because a throw fails every refresh and leaves
+	 * the loaded ruleset stale for every other node.
+	 */
+	outOfRange: Array<{ nodeId: string; peerPort: number }>;
 };
 
 export type ResolvedPeerAllowRule = PeerAllowRule & {
@@ -54,7 +63,11 @@ export type ResolvedPeerAllowlist = Omit<PeerAllowlist, 'rules'> & {
 	rules: ResolvedPeerAllowRule[];
 };
 
-export type PeerHostnameResolver = (hostname: string) => Promise<ReadonlyArray<{ address: string; family: number }>>;
+export type PeerHostnameResolver = (
+	hostname: string,
+	signal?: AbortSignal,
+	owner?: string,
+) => Promise<ReadonlyArray<{ address: string; family: number }>>;
 
 const defaultResolver: PeerHostnameResolver = async (hostname) => await lookup(hostname, { all: true, verbatim: true });
 
@@ -71,7 +84,16 @@ export function hostOfAdvertise(advertise: string): string {
 }
 
 export function buildPeerAllowlist(records: NodeRecord[], peerRange: { start: number; count: number }): PeerAllowlist {
+	const isInRange = (record: NodeRecord): boolean =>
+		Number.isSafeInteger(record.peerPort) &&
+		record.peerPort >= peerRange.start &&
+		record.peerPort < peerRange.start + peerRange.count;
+	const outOfRange = records
+		.filter((record) => !isInRange(record))
+		.map((record) => ({ nodeId: record.nodeId, peerPort: record.peerPort }));
+
 	const rules = records
+		.filter(isInRange)
 		.map((record) => {
 			const allowedHosts = [...new Set(record.peers.map((peer) => hostOfAdvertise(peer.advertise)))].sort();
 			return {
@@ -91,12 +113,13 @@ export function buildPeerAllowlist(records: NodeRecord[], peerRange: { start: nu
 		}
 	}
 
-	return { rules, unusedPorts };
+	return { rules, unusedPorts, outOfRange };
 }
 
 /** Resolve configured peer names without ever passing those names to nftables. */
 export async function resolvePeerAllowlist(
 	allowlist: PeerAllowlist,
+	allowPrivatePeers: boolean,
 	resolve: PeerHostnameResolver = defaultResolver,
 ): Promise<ResolvedPeerAllowlist> {
 	const rules = await Promise.all(
@@ -105,13 +128,13 @@ export async function resolvePeerAllowlist(
 			const resolutionErrors: Array<{ host: string; reason: string }> = [];
 
 			for (const host of rule.allowedHosts) {
-				if (isIP(host) === 4) {
-					addresses.add(host);
-					continue;
-				}
-
 				try {
-					const results = await resolve(host);
+					const results = isIP(host) === 4 ? [{ address: host, family: 4 }] : await resolve(host);
+					const blocked = allowPrivatePeers ? undefined : results.find(({ address }) => !isPublicPeerIp(address));
+					if (blocked !== undefined) {
+						resolutionErrors.push({ host, reason: `resolves to non-public address ${blocked.address}` });
+						continue;
+					}
 					const ipv4 = results.map((entry) => entry.address).filter((address) => isIP(address) === 4);
 					if (ipv4.length === 0) {
 						resolutionErrors.push({ host, reason: 'did not resolve to an IPv4 address' });
@@ -137,7 +160,7 @@ export async function resolvePeerAllowlist(
 			};
 		}),
 	);
-	return { rules, unusedPorts: allowlist.unusedPorts };
+	return { ...allowlist, rules };
 }
 
 /**

@@ -1,30 +1,30 @@
 import { beforeEach, describe, expect, it, jest } from '@jest/globals';
 
-const mockSupportedPaymentSourceFindUnique = jest.fn() as jest.Mock<any>;
-const mockX402NetworkFindUnique = jest.fn() as jest.Mock<any>;
-const mockTxX402NetworkFindUnique = jest.fn() as jest.Mock<any>;
-const mockX402NetworkUpsert = jest.fn() as jest.Mock<any>;
-const mockX402SettlementFindUnique = jest.fn() as jest.Mock<any>;
-const mockX402SettlementCreate = jest.fn() as jest.Mock<any>;
-const mockX402PaymentAttemptCreate = jest.fn() as jest.Mock<any>;
-const mockX402PaymentAttemptUpdate = jest.fn() as jest.Mock<any>;
-const mockX402PaymentAttemptUpdateMany = jest.fn() as jest.Mock<any>;
-const mockX402PaymentAttemptFindFirst = jest.fn() as jest.Mock<any>;
-const mockX402PaymentAttemptFindUnique = jest.fn() as jest.Mock<any>;
-const mockTxX402PaymentAttemptFindUnique = jest.fn() as jest.Mock<any>;
-const mockX402EvmWalletFindUnique = jest.fn() as jest.Mock<any>;
-const mockX402EvmWalletFindFirst = jest.fn() as jest.Mock<any>;
-const mockX402EvmWalletUpdateMany = jest.fn() as jest.Mock<any>;
-const mockApiKeyFindUnique = jest.fn() as jest.Mock<any>;
-const mockX402EvmWalletCreate = jest.fn() as jest.Mock<any>;
-const mockX402WalletSecretFindUniqueOrThrow = jest.fn() as jest.Mock<any>;
-const mockCounterpartyUpsert = jest.fn() as jest.Mock<any>;
-const mockCounterpartyFindUniqueOrThrow = jest.fn() as jest.Mock<any>;
-const mockExecuteRaw = jest.fn() as jest.Mock<any>;
-const mockQueryRaw = jest.fn() as jest.Mock<any>;
+const mockSupportedPaymentSourceFindUnique = jest.fn() as jest.Mock<(...args: any[]) => any>;
+const mockX402NetworkFindUnique = jest.fn() as jest.Mock<(...args: any[]) => any>;
+const mockTxX402NetworkFindUnique = jest.fn() as jest.Mock<(...args: any[]) => any>;
+const mockX402NetworkUpsert = jest.fn() as jest.Mock<(...args: any[]) => any>;
+const mockX402SettlementFindUnique = jest.fn() as jest.Mock<(...args: any[]) => any>;
+const mockX402SettlementCreate = jest.fn() as jest.Mock<(...args: any[]) => any>;
+const mockX402PaymentAttemptCreate = jest.fn() as jest.Mock<(...args: any[]) => any>;
+const mockX402PaymentAttemptUpdate = jest.fn() as jest.Mock<(...args: any[]) => any>;
+const mockX402PaymentAttemptUpdateMany = jest.fn() as jest.Mock<(...args: any[]) => any>;
+const mockX402PaymentAttemptFindFirst = jest.fn() as jest.Mock<(...args: any[]) => any>;
+const mockX402PaymentAttemptFindUnique = jest.fn() as jest.Mock<(...args: any[]) => any>;
+const mockTxX402PaymentAttemptFindUnique = jest.fn() as jest.Mock<(...args: any[]) => any>;
+const mockX402EvmWalletFindUnique = jest.fn() as jest.Mock<(...args: any[]) => any>;
+const mockX402EvmWalletFindFirst = jest.fn() as jest.Mock<(...args: any[]) => any>;
+const mockX402EvmWalletUpdateMany = jest.fn() as jest.Mock<(...args: any[]) => any>;
+const mockApiKeyFindUnique = jest.fn() as jest.Mock<(...args: any[]) => any>;
+const mockX402EvmWalletCreate = jest.fn() as jest.Mock<(...args: any[]) => any>;
+const mockX402WalletSecretFindUniqueOrThrow = jest.fn() as jest.Mock<(...args: any[]) => any>;
+const mockCounterpartyUpsert = jest.fn() as jest.Mock<(...args: any[]) => any>;
+const mockCounterpartyFindUniqueOrThrow = jest.fn() as jest.Mock<(...args: any[]) => any>;
+const mockExecuteRaw = jest.fn() as jest.Mock<(...args: any[]) => any>;
+const mockQueryRaw = jest.fn() as jest.Mock<(...args: any[]) => any>;
 // On-chain reads for the buy-side balance pre-check (readContract = ERC-20 balanceOf).
-const mockReadContract = jest.fn() as jest.Mock<any>;
-const mockGetBalance = jest.fn() as jest.Mock<any>;
+const mockReadContract = jest.fn() as jest.Mock<(...args: any[]) => any>;
+const mockGetBalance = jest.fn() as jest.Mock<(...args: any[]) => any>;
 
 // Minimal stand-in for Prisma's known-request error so the service's
 // `instanceof Prisma.PrismaClientKnownRequestError` checks behave under the db mock.
@@ -35,21 +35,21 @@ class MockPrismaClientKnownRequestError extends Error {
 		this.code = code;
 	}
 }
-const mockUnitValueUpdateMany = jest.fn() as jest.Mock<any>;
-const mockUnitValueFindMany = jest.fn() as jest.Mock<any>;
-const mockUnitValueFindFirstAfterMiss = jest.fn() as jest.Mock<any>;
-const mockUnitValueCount = jest.fn() as jest.Mock<any>;
-const mockUnitValueDeleteMany = jest.fn() as jest.Mock<any>;
-const mockUnitValueRefundUpdateMany = jest.fn() as jest.Mock<any>;
-const mockUnitValueRefundFindFirst = jest.fn() as jest.Mock<any>;
+const mockUnitValueUpdateMany = jest.fn() as jest.Mock<(...args: any[]) => any>;
+const mockUnitValueFindMany = jest.fn() as jest.Mock<(...args: any[]) => any>;
+const mockUnitValueFindFirstAfterMiss = jest.fn() as jest.Mock<(...args: any[]) => any>;
+const mockUnitValueCount = jest.fn() as jest.Mock<(...args: any[]) => any>;
+const mockUnitValueDeleteMany = jest.fn() as jest.Mock<(...args: any[]) => any>;
+const mockUnitValueRefundUpdateMany = jest.fn() as jest.Mock<(...args: any[]) => any>;
+const mockUnitValueRefundFindFirst = jest.fn() as jest.Mock<(...args: any[]) => any>;
 const CREDIT_ROW_ID = 'credit-row-1';
-const mockTxPaymentAttemptCreate = jest.fn() as jest.Mock<any>;
-const mockPrismaTransaction = jest.fn() as jest.Mock<any>;
-const mockFacilitatorVerify = jest.fn() as jest.Mock<any>;
-const mockFacilitatorSettle = jest.fn() as jest.Mock<any>;
-const mockExtractAndValidatePaymentIdentifier = jest.fn() as jest.Mock<any>;
-const mockEncodePaymentSignatureHeader = jest.fn() as jest.Mock<any>;
-const mockCreatePaymentPayload = jest.fn() as jest.Mock<any>;
+const mockTxPaymentAttemptCreate = jest.fn() as jest.Mock<(...args: any[]) => any>;
+const mockPrismaTransaction = jest.fn() as jest.Mock<(...args: any[]) => any>;
+const mockFacilitatorVerify = jest.fn() as jest.Mock<(...args: any[]) => any>;
+const mockFacilitatorSettle = jest.fn() as jest.Mock<(...args: any[]) => any>;
+const mockExtractAndValidatePaymentIdentifier = jest.fn() as jest.Mock<(...args: any[]) => any>;
+const mockEncodePaymentSignatureHeader = jest.fn() as jest.Mock<(...args: any[]) => any>;
+const mockCreatePaymentPayload = jest.fn() as jest.Mock<(...args: any[]) => any>;
 
 type MockX402Client = {
 	policies: Array<(version: number, requirements: any[]) => any[]>;
@@ -220,6 +220,9 @@ jest.unstable_mockModule('./remote-facilitator', () => ({
 jest.unstable_mockModule('@x402/evm', () => ({
 	toClientEvmSigner: jest.fn(() => ({ signer: 'client-signer' })),
 	toFacilitatorEvmSigner: jest.fn(() => ({ signer: 'facilitator-signer' })),
+	// No default asset table here: EIP-3009 cases below take the domain from the seller's extra.
+	// requirements.spec.ts covers the real table lookup.
+	findDefaultAsset: jest.fn(() => undefined),
 }));
 
 jest.unstable_mockModule('@x402/evm/exact/client', () => ({
@@ -324,7 +327,7 @@ const paymentPayload = {
 	accepted: requirements,
 	payload: {
 		signature: '0xabc',
-		authorization: { nonce: '0x01', value: requirements.amount },
+		permit2Authorization: { nonce: '1', permitted: { amount: requirements.amount } },
 	},
 };
 const typedPaymentPayload = paymentPayload as Parameters<typeof service.settleX402Payment>[0]['paymentPayload'];
@@ -487,10 +490,15 @@ describe('x402 service helpers', () => {
 					findMany: mockUnitValueFindMany,
 					// Only reached after a guarded decrement misses, to tell "row gone"
 					// (409, retryable) from "balance short" (402, terminal).
-					findFirst: mockUnitValueFindFirstAfterMiss,
+					// The refund fallback (ordered) goes to the refund mock, as below.
+					findFirst: (args: any) =>
+						args?.orderBy != null ? mockUnitValueRefundFindFirst(args) : mockUnitValueFindFirstAfterMiss(args),
 					count: mockUnitValueCount,
 					deleteMany: mockUnitValueDeleteMany,
-					updateMany: mockUnitValueUpdateMany,
+					// A failed signing refunds inside a transaction; route the increment to the refund
+					// mock so debit and refund stay distinguishable.
+					updateMany: (args: any) =>
+						args?.data?.amount?.increment != null ? mockUnitValueRefundUpdateMany(args) : mockUnitValueUpdateMany(args),
 				},
 				x402PaymentAttempt: {
 					create: async (args: any) =>
@@ -523,7 +531,7 @@ describe('x402 service helpers', () => {
 		};
 		const second = {
 			payload: {
-				authorization: { value: requirements.amount, nonce: '0x01' },
+				permit2Authorization: { permitted: { amount: requirements.amount }, nonce: '1' },
 				signature: '0xabc',
 			},
 			accepted: {
@@ -805,6 +813,120 @@ describe('x402 service helpers', () => {
 		).resolves.toMatchObject({ attemptId: 'attempt-fixed-runtime' });
 
 		expect(mockFacilitatorVerify).toHaveBeenCalledTimes(1);
+	});
+
+	describe('EIP-3009 payments', () => {
+		const eip3009Accepted = {
+			...requirements,
+			extra: { name: 'USDC', version: '2', decimals: source.decimals },
+		};
+		const eip3009Payload = {
+			...paymentPayload,
+			accepted: eip3009Accepted,
+			payload: { signature: '0xabc', authorization: { nonce: '0x01', value: requirements.amount } },
+		} as Parameters<typeof service.settleX402Payment>[0]['paymentPayload'];
+
+		it('verifies a standard EIP-3009 payment against the seller EIP-712 domain', async () => {
+			mockSupportedPaymentSourceFindUnique.mockResolvedValueOnce({
+				...source,
+				extra: { name: 'USDC', version: '2' },
+			});
+			mockX402PaymentAttemptCreate.mockResolvedValueOnce({ id: 'attempt-eip3009' });
+
+			await expect(
+				service.verifyX402Payment({
+					apiKeyId: 'api-key-1',
+					caip2NetworkLimit: [source.network],
+					supportedPaymentSourceId: source.id,
+					paymentPayload: eip3009Payload,
+				}),
+			).resolves.toMatchObject({ attemptId: 'attempt-eip3009' });
+
+			expect(mockFacilitatorVerify).toHaveBeenCalledWith(eip3009Payload, {
+				...requirements,
+				extra: { name: 'USDC', version: '2', decimals: source.decimals },
+			});
+		});
+
+		it('settles an EIP-3009 payment that names its transfer method', async () => {
+			mockSupportedPaymentSourceFindUnique.mockResolvedValueOnce({
+				...source,
+				extra: { name: 'USDC', version: '2', assetTransferMethod: 'permit2' },
+			});
+			const namedPayload = {
+				...eip3009Payload,
+				accepted: { ...eip3009Accepted, extra: { ...eip3009Accepted.extra, assetTransferMethod: 'eip3009' } },
+			} as Parameters<typeof service.settleX402Payment>[0]['paymentPayload'];
+
+			await expect(
+				service.settleX402Payment({
+					apiKeyId: 'api-key-1',
+					caip2NetworkLimit: [source.network],
+					supportedPaymentSourceId: source.id,
+					paymentPayload: namedPayload,
+				}),
+			).resolves.toMatchObject({ replay: false });
+
+			expect(mockFacilitatorSettle).toHaveBeenCalledWith(namedPayload, {
+				...requirements,
+				extra: { name: 'USDC', version: '2', decimals: source.decimals },
+			});
+		});
+
+		it('refuses EIP-3009 when no EIP-712 domain is known for the asset', async () => {
+			await expect(
+				service.verifyX402Payment({
+					apiKeyId: 'api-key-1',
+					caip2NetworkLimit: [source.network],
+					supportedPaymentSourceId: source.id,
+					paymentPayload: eip3009Payload,
+				}),
+			).rejects.toMatchObject({
+				status: 400,
+				message: 'x402 asset has no known EIP-712 domain for EIP-3009; pay with Permit2',
+			});
+
+			expect(mockFacilitatorVerify).not.toHaveBeenCalled();
+		});
+
+		it('refuses a transfer method other than EIP-3009 or Permit2', async () => {
+			const erc7710Payload = {
+				...paymentPayload,
+				accepted: { ...requirements, extra: { ...requirements.extra, assetTransferMethod: 'erc7710' } },
+			} as Parameters<typeof service.settleX402Payment>[0]['paymentPayload'];
+
+			await expect(
+				service.settleX402Payment({
+					apiKeyId: 'api-key-1',
+					caip2NetworkLimit: [source.network],
+					supportedPaymentSourceId: source.id,
+					paymentPayload: erc7710Payload,
+				}),
+			).rejects.toMatchObject({ status: 400, message: 'Unsupported x402 asset transfer method' });
+
+			expect(mockFacilitatorSettle).not.toHaveBeenCalled();
+		});
+
+		it('refuses a Permit2 authorization that does not declare Permit2', async () => {
+			const undeclaredPermit2Payload = {
+				...paymentPayload,
+				accepted: eip3009Accepted,
+			} as Parameters<typeof service.settleX402Payment>[0]['paymentPayload'];
+
+			await expect(
+				service.settleX402Payment({
+					apiKeyId: 'api-key-1',
+					caip2NetworkLimit: [source.network],
+					supportedPaymentSourceId: source.id,
+					paymentPayload: undeclaredPermit2Payload,
+				}),
+			).rejects.toMatchObject({
+				status: 400,
+				message: 'x402 payment payload does not match its declared asset transfer method',
+			});
+
+			expect(mockFacilitatorSettle).not.toHaveBeenCalled();
+		});
 	});
 
 	it('deduplicates settle replays by canonical payment payload hash bound to the same source', async () => {
@@ -1810,12 +1932,107 @@ describe('x402 service helpers', () => {
 				}),
 			).rejects.toMatchObject({ status: 500, message: 'x402 payment signing failed' });
 
-			expect(mockX402PaymentAttemptUpdate).toHaveBeenCalledWith(
+			expect(mockX402PaymentAttemptUpdateMany).toHaveBeenCalledWith(
 				expect.objectContaining({
-					where: { id: 'attempt-outbound-1' },
+					where: { id: 'attempt-outbound-1', status: 'PaymentRequired' },
 					data: expect.objectContaining({ status: 'Failed', errorReason: 'x402_sign_failed' }),
 				}),
 			);
+		});
+
+		it('does not refund when the attempt already left PaymentRequired', async () => {
+			// The Verified write can commit while the client still sees an error. Then a signed
+			// authorization is out and the outbound settlement check resolves (and refunds) the
+			// attempt from the chain; refunding here as well would refund twice.
+			mockCreatePaymentPayload.mockRejectedValue(new Error('sign boom'));
+			mockX402PaymentAttemptUpdateMany.mockResolvedValue({ count: 0 });
+
+			await expect(
+				service.createX402Payment({
+					apiKeyId: 'api-key-1',
+					caip2NetworkLimit: [source.network],
+					evmWalletId: 'wallet-1',
+					paymentRequired,
+					usageLimited: true,
+				}),
+			).rejects.toMatchObject({ status: 500 });
+
+			expect(mockUnitValueRefundUpdateMany).not.toHaveBeenCalled();
+		});
+
+		it('records the EIP-3009 nonce and expiry the settlement check reads', async () => {
+			mockCreatePaymentPayload.mockResolvedValue({
+				...sdkPaymentPayload,
+				payload: {
+					signature: '0xabc',
+					authorization: { nonce: '0x' + 'AB'.repeat(32), value: requirements.amount, validBefore: '1800000000' },
+				},
+			});
+
+			await service.createX402Payment({
+				apiKeyId: 'api-key-1',
+				caip2NetworkLimit: [source.network],
+				evmWalletId: 'wallet-1',
+				paymentRequired,
+				usageLimited: false,
+			});
+
+			expect(mockX402PaymentAttemptUpdate).toHaveBeenCalledWith(
+				expect.objectContaining({
+					data: expect.objectContaining({
+						status: 'Verified',
+						authorizationMethod: 'eip3009',
+						authorizationNonce: '0x' + 'ab'.repeat(32),
+						authorizationValidBefore: new Date(1_800_000_000_000),
+					}),
+				}),
+			);
+		});
+
+		it('records the Permit2 nonce and deadline the settlement check reads', async () => {
+			mockCreatePaymentPayload.mockResolvedValue({
+				...sdkPaymentPayload,
+				payload: {
+					signature: '0xabc',
+					permit2Authorization: { nonce: '123456789', deadline: '1800000000', from: '0xaaaa' },
+				},
+			});
+
+			await service.createX402Payment({
+				apiKeyId: 'api-key-1',
+				caip2NetworkLimit: [source.network],
+				evmWalletId: 'wallet-1',
+				paymentRequired,
+				usageLimited: false,
+			});
+
+			expect(mockX402PaymentAttemptUpdate).toHaveBeenCalledWith(
+				expect.objectContaining({
+					data: expect.objectContaining({
+						authorizationMethod: 'permit2',
+						authorizationNonce: '123456789',
+						authorizationValidBefore: new Date(1_800_000_000_000),
+					}),
+				}),
+			);
+		});
+
+		it('refuses a forwarded requirement whose timeout exceeds the cap', async () => {
+			// The authorization (and its credit reservation) lives this long; a seller may not
+			// hold a key's credits for years.
+			await expect(
+				service.createX402Payment({
+					apiKeyId: 'api-key-1',
+					caip2NetworkLimit: [source.network],
+					evmWalletId: 'wallet-1',
+					paymentRequired: {
+						...paymentRequired,
+						accepts: [{ ...requirements, maxTimeoutSeconds: 86_401 }],
+					} as Parameters<typeof service.createX402Payment>[0]['paymentRequired'],
+					usageLimited: false,
+				}),
+			).rejects.toMatchObject({ status: 400 });
+			expect(mockCreatePaymentPayload).not.toHaveBeenCalled();
 		});
 
 		it('refunds the debited usage credits when signing throws', async () => {
@@ -1881,10 +2098,9 @@ describe('x402 service helpers', () => {
 			expect(mockUnitValueRefundUpdateMany).toHaveBeenCalledTimes(2);
 		});
 
-		it('still fails the attempt when the credit refund throws', async () => {
-			// The refund must not propagate a transient DB failure: that would skip the
-			// Failed-status update and mask the signing error, leaving the attempt open
-			// with no trace.
+		it('keeps the signing error when the credit refund throws', async () => {
+			// The refund must not propagate a transient DB failure: that would mask the signing
+			// error. Fail and refund share one transaction, so the DB rolls both back together.
 			mockCreatePaymentPayload.mockRejectedValue(new Error('sign boom'));
 			mockUnitValueRefundUpdateMany.mockRejectedValue(new Error('connection reset'));
 
@@ -1899,11 +2115,6 @@ describe('x402 service helpers', () => {
 			).rejects.toMatchObject({ status: 500, message: 'x402 payment signing failed' });
 
 			expect(mockUnitValueRefundUpdateMany).toHaveBeenCalled();
-			expect(mockX402PaymentAttemptUpdate).toHaveBeenCalledWith(
-				expect.objectContaining({
-					data: expect.objectContaining({ status: 'Failed', errorReason: 'x402_sign_failed' }),
-				}),
-			);
 		});
 
 		it('reports a vanished credit row as a retryable 409, not a terminal 402', async () => {

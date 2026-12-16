@@ -39,7 +39,7 @@ export const queryPurchaseRequestSchemaInput = z.object({
 		.optional()
 		.transform((val) => val?.toLowerCase() == 'true')
 		.describe(
-			'When true, only returns purchases that require manual resolution: the next action is WaitingForManualAction or an error was recorded on it',
+			'When true, only returns purchases that require manual resolution: the next action is WaitingForManualAction or an error was recorded on it. Rows acknowledged via acknowledge-manual-action are left out until the action or the error changes',
 		),
 	filterAgentIdentifier: agentIdentifierFilterSchema,
 	searchQuery: searchQuerySchema,
@@ -58,7 +58,7 @@ export const queryPurchaseCountSchemaInput = z.object({
 		.optional()
 		.transform((val) => val?.toLowerCase() == 'true')
 		.describe(
-			'When true, only counts purchases that require manual resolution: the next action is WaitingForManualAction or an error was recorded on it',
+			'When true, only counts purchases that require manual resolution: the next action is WaitingForManualAction or an error was recorded on it. Rows acknowledged via acknowledge-manual-action are left out until the action or the error changes',
 		),
 	filterSmartContractAddress: z
 		.string()
@@ -159,6 +159,13 @@ export const purchaseResponseSchema = z
 				requestedAction: z.nativeEnum(PurchasingAction).describe('Next action required for this purchase'),
 				errorType: z.nativeEnum(PurchaseErrorType).nullable().describe('Type of error that occurred, if any'),
 				errorNote: z.string().nullable().describe('Additional details about the error, if any'),
+				manualActionAcknowledgedAt: z
+					.date()
+					.nullable()
+					.optional()
+					.describe(
+						'When an operator acknowledged this action and hid it from Needs Action. Null if not acknowledged. Omitted by endpoints that do not load it',
+					),
 			})
 			.describe('Next action required for this purchase'),
 		ActionHistory: z

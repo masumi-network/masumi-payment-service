@@ -1,6 +1,10 @@
-import { afterEach, describe, expect, it } from '@jest/globals';
+import { afterEach, describe, expect, it, jest } from '@jest/globals';
 import { spawn, type ChildProcess } from 'node:child_process';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 import { isProcessAlive, isProcessRunningNode, NodeProcessManager } from './process.js';
+import { NODE_LOG_MAX_BYTES } from './node-log.js';
 
 /**
  * Adoption is what makes a host restart survivable: the hydra-nodes keep running
@@ -43,6 +47,7 @@ async function waitUntilGone(pid: number, budgetMs = 5_000): Promise<boolean> {
 }
 
 afterEach(() => {
+	jest.restoreAllMocks();
 	for (const child of spawned.splice(0)) {
 		child.kill('SIGKILL');
 	}
@@ -87,6 +92,26 @@ describe('NodeProcessManager adoption', () => {
 		expect(manager.isRunning('node-1')).toBe(false);
 		expect(await manager.adopt('node-1', child.pid as number, process.execPath, NODE_DIR)).toBe(true);
 		expect(manager.isRunning('node-1')).toBe(true);
+	});
+
+	it('retains a live node when its diagnostic log cannot be rotated', async () => {
+		const nodeDir = await fs.mkdtemp(path.join(os.tmpdir(), 'hydra-host-adopt-log-'));
+		const logDir = path.join(nodeDir, 'logs');
+		await fs.mkdir(logDir);
+		await fs.writeFile(path.join(logDir, 'node.log'), Buffer.alloc(NODE_LOG_MAX_BYTES + 1, 65));
+		const child = spawnIdleProcess(nodeDir);
+		const onLogError = jest.fn();
+		const manager = new NodeProcessManager(onLogError);
+		const diskError = Object.assign(new Error('no space left on device'), { code: 'ENOSPC' });
+		const backupWrite = jest.spyOn(fs, 'writeFile').mockRejectedValueOnce(diskError);
+		try {
+			expect(await manager.adopt('node-1', child.pid as number, process.execPath, nodeDir)).toBe(true);
+			expect(manager.isRunning('node-1')).toBe(true);
+			expect(onLogError).toHaveBeenCalledWith('node-1', diskError);
+		} finally {
+			backupWrite.mockRestore();
+			await fs.rm(nodeDir, { recursive: true, force: true });
+		}
 	});
 
 	it('refuses to adopt a pid that is not running the node binary', async () => {
@@ -163,4 +188,239 @@ describe('NodeProcessManager stop safety', () => {
 		expect(isProcessAlive(pid)).toBe(true);
 		expect(child.killed).toBe(false);
 	});
+});
+
+describe('NodeProcessManager child environment', () => {
+	// The Host holds both bearer tokens in its own environment. A node that
+	// inherits them can leak them through anything that logs its environment.
+	it('starts a node without the Host tokens but with PATH and etcd overrides', async () => {
+		const nodeDir = await fs.mkdtemp(path.join(os.tmpdir(), 'hydra-host-env-'));
+		const injected = {
+			HYDRA_HOST_ADMIN_TOKEN: 'admin-token-that-must-not-leak',
+			HYDRA_HOST_USER_TOKEN: 'user-token-that-must-not-leak',
+			ETCD_INITIAL_CLUSTER_STATE: 'existing',
+			ETCD_VERSION: '3.5.34',
+		};
+		const previous = Object.fromEntries(Object.keys(injected).map((key) => [key, process.env[key]]));
+		Object.assign(process.env, injected);
+		try {
+			const manager = new NodeProcessManager();
+			let onExit: () => void = () => undefined;
+			const exited = new Promise<void>((resolve) => {
+				onExit = resolve;
+			});
+			await manager.start(
+				{
+					nodeId: 'node-1',
+					binary: process.execPath,
+					args: ['-e', 'process.stdout.write(JSON.stringify(process.env))'],
+					nodeDir,
+				},
+				() => onExit(),
+			);
+			await exited;
+
+			const childEnv = JSON.parse(await fs.readFile(path.join(nodeDir, 'logs', 'node.log'), 'utf8')) as Record<
+				string,
+				string
+			>;
+			expect(childEnv.HYDRA_HOST_ADMIN_TOKEN).toBeUndefined();
+			expect(childEnv.HYDRA_HOST_USER_TOKEN).toBeUndefined();
+			expect(childEnv.ETCD_VERSION).toBeUndefined();
+			expect(childEnv.ETCD_INITIAL_CLUSTER_STATE).toBe('existing');
+			expect(childEnv.PATH).toBe(process.env.PATH);
+		} finally {
+			for (const [key, value] of Object.entries(previous)) {
+				if (value === undefined) delete process.env[key];
+				else process.env[key] = value;
+			}
+			await fs.rm(nodeDir, { recursive: true, force: true });
+		}
+	});
+});
+
+describe('NodeProcessManager diagnostic logs', () => {
+	it('rotates an oversized persistent log and keeps the child writing to the live inode', async () => {
+		const nodeDir = await fs.mkdtemp(path.join(os.tmpdir(), 'hydra-host-log-'));
+		const logDir = path.join(nodeDir, 'logs');
+		await fs.mkdir(logDir);
+		await fs.writeFile(path.join(logDir, 'node.log'), Buffer.alloc(NODE_LOG_MAX_BYTES + 1, 65));
+		try {
+			const manager = new NodeProcessManager();
+			let resolveExit!: () => void;
+			const exited = new Promise<void>((resolve) => {
+				resolveExit = resolve;
+			});
+			await manager.start(
+				{ nodeId: 'node-1', binary: process.execPath, args: ['-e', "process.stdout.write('after-rotation')"], nodeDir },
+				() => resolveExit(),
+			);
+			await exited;
+			const active = await fs.readFile(path.join(logDir, 'node.log'), 'utf8');
+			expect(active).toBe('after-rotation');
+			expect((await fs.stat(path.join(logDir, 'node.log.1'))).size).toBe(NODE_LOG_MAX_BYTES);
+		} finally {
+			await fs.rm(nodeDir, { recursive: true, force: true });
+		}
+	});
+
+	it('rotates output from a running child without restarting that child', async () => {
+		const nodeDir = await fs.mkdtemp(path.join(os.tmpdir(), 'hydra-host-live-log-'));
+		try {
+			const manager = new NodeProcessManager();
+			let resolveExit!: () => void;
+			const exited = new Promise<void>((resolve) => {
+				resolveExit = resolve;
+			});
+			const entry = await manager.start(
+				{
+					nodeId: 'node-1',
+					binary: process.execPath,
+					args: [
+						'-e',
+						`process.stdout.write('x'.repeat(${NODE_LOG_MAX_BYTES + 1})); setTimeout(() => process.stdout.write('tail'), 1800)`,
+					],
+					nodeDir,
+				},
+				() => resolveExit(),
+			);
+			await exited;
+			expect(entry.pid).toBeDefined();
+			const logDir = path.join(nodeDir, 'logs');
+			expect((await fs.stat(path.join(logDir, 'node.log'))).size).toBeLessThanOrEqual(NODE_LOG_MAX_BYTES);
+			expect((await fs.stat(path.join(logDir, 'node.log.1'))).size).toBe(NODE_LOG_MAX_BYTES);
+			expect((await fs.readFile(path.join(logDir, 'node.log'), 'utf8')).endsWith('tail')).toBe(true);
+		} finally {
+			await fs.rm(nodeDir, { recursive: true, force: true });
+		}
+	});
+});
+
+describe('failed process stops retain ownership', () => {
+	const PID = 987654;
+	async function adopted() {
+		const manager = new NodeProcessManager();
+		const kill = jest.spyOn(process, 'kill').mockImplementation(() => true);
+		const read = fs.readFile.bind(fs);
+		const command = jest.spyOn(fs, 'readFile').mockImplementation(((
+			file: Parameters<typeof fs.readFile>[0],
+			options: Parameters<typeof fs.readFile>[1],
+		) => {
+			if (file === `/proc/${PID}/cmdline`)
+				return Promise.resolve(`${process.execPath} --persistence-dir ${NODE_DIR}/persistence`);
+			return read(file, options);
+		}) as typeof fs.readFile);
+		expect(await manager.adopt('node-1', PID, process.execPath, NODE_DIR)).toBe(true);
+		return { manager, kill, command };
+	}
+
+	it.each(['SIGTERM', 'SIGKILL'] as const)('retains the adopted entry when %s fails with EPERM', async (denied) => {
+		const { manager, kill } = await adopted();
+		kill.mockImplementation((_pid, signal) => {
+			if (signal === denied) throw Object.assign(new Error('permission denied'), { code: 'EPERM' });
+			return true;
+		});
+		expect(await manager.stop('node-1', 0)).toMatchObject({
+			stopped: false,
+			failureReason: expect.stringContaining('EPERM'),
+		});
+		expect(manager.get('node-1')?.pid).toBe(PID);
+		expect(manager.isRunning('node-1')).toBe(true);
+	});
+
+	it('only drops the adopted entry when a failed signal proves ESRCH', async () => {
+		const { manager, kill } = await adopted();
+		kill.mockImplementation((_pid, signal) => {
+			if (signal === 'SIGTERM') throw Object.assign(new Error('gone'), { code: 'ESRCH' });
+			return true;
+		});
+		expect((await manager.stop('node-1', 0)).stopped).toBe(true);
+		expect(manager.get('node-1')).toBeUndefined();
+	});
+
+	it('retains an adopted entry when identity cannot be read, without signalling an unknown process', async () => {
+		const { manager, kill, command } = await adopted();
+		command.mockResolvedValue('');
+		expect(await manager.revalidateAdopted()).toEqual([]);
+		expect(manager.get('node-1')?.pid).toBe(PID);
+		expect((await manager.stop('node-1', 0)).stopped).toBe(false);
+		expect(kill.mock.calls.every(([, signal]) => signal === 0)).toBe(true);
+	});
+
+	it('does not report unknown liveness errors as process absence', () => {
+		jest.spyOn(process, 'kill').mockImplementation(() => {
+			throw Object.assign(new Error('I/O failure'), { code: 'EIO' });
+		});
+		expect(isProcessAlive(PID)).toBe(true);
+	});
+
+	it('keeps a live owned child after a failed signal emits an error', async () => {
+		const nodeDir = await fs.mkdtemp(path.join(os.tmpdir(), 'hydra-stop-error-'));
+		const manager = new NodeProcessManager();
+		const onExit = jest.fn();
+		const entry = await manager.start(
+			{ nodeId: 'node-1', binary: process.execPath, args: ['-e', 'setInterval(() => {}, 1000)'], nodeDir },
+			onExit,
+		);
+		const child = entry.child!;
+		spawned.push(child);
+		const kill = jest.spyOn(child, 'kill').mockImplementation(() => {
+			child.emit('error', Object.assign(new Error('permission denied'), { code: 'EPERM' }));
+			return false;
+		});
+		try {
+			expect((await manager.stop('node-1', 0)).stopped).toBe(false);
+			expect(manager.isRunning('node-1')).toBe(true);
+			expect(onExit).not.toHaveBeenCalled();
+		} finally {
+			kill.mockRestore();
+			child.kill('SIGKILL');
+			await fs.rm(nodeDir, { recursive: true, force: true });
+		}
+	});
+
+	it('does not treat a successfully delivered signal as proof that the child exited', async () => {
+		const nodeDir = await fs.mkdtemp(path.join(os.tmpdir(), 'hydra-signal-pending-'));
+		const manager = new NodeProcessManager();
+		const entry = await manager.start(
+			{ nodeId: 'node-1', binary: process.execPath, args: ['-e', 'setInterval(() => {}, 1000)'], nodeDir },
+			() => undefined,
+		);
+		spawned.push(entry.child!);
+		try {
+			Object.defineProperty(entry.child!, 'killed', { value: true, configurable: true });
+			expect(manager.isRunning('node-1')).toBe(true);
+		} finally {
+			entry.child!.kill('SIGKILL');
+			await fs.rm(nodeDir, { recursive: true, force: true });
+		}
+	});
+});
+
+it('removes per-stop listeners after repeated denied child signals', async () => {
+	const nodeDir = await fs.mkdtemp(path.join(os.tmpdir(), 'hydra-stop-retry-'));
+	const manager = new NodeProcessManager();
+	const entry = await manager.start(
+		{ nodeId: 'node-1', binary: process.execPath, args: ['-e', 'setInterval(() => {}, 1000)'], nodeDir },
+		() => undefined,
+	);
+	const child = entry.child!;
+	spawned.push(child);
+	const exitListeners = child.listenerCount('exit');
+	const errorListeners = child.listenerCount('error');
+	const kill = jest.spyOn(child, 'kill').mockImplementation(() => {
+		child.emit('error', Object.assign(new Error('permission denied'), { code: 'EPERM' }));
+		return false;
+	});
+	try {
+		for (let attempt = 0; attempt < 12; attempt += 1)
+			expect((await manager.stop('node-1', 30_000)).stopped).toBe(false);
+		expect(child.listenerCount('exit')).toBe(exitListeners);
+		expect(child.listenerCount('error')).toBe(errorListeners);
+		expect(manager.isRunning('node-1')).toBe(true);
+	} finally {
+		kill.mockRestore();
+		child.kill('SIGKILL');
+		await fs.rm(nodeDir, { recursive: true, force: true });
+	}
 });

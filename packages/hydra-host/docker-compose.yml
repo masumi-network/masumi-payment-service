@@ -71,6 +71,11 @@ services:
       # a counterparty — a user token can close a head.
       HYDRA_HOST_ADMIN_TOKEN: ${HYDRA_HOST_ADMIN_TOKEN:?required}
       HYDRA_HOST_USER_TOKEN: ${HYDRA_HOST_USER_TOKEN:?required}
+      # The user token reaches every node on this Host, Close and Fanout included.
+      # A node's routes also open to a token derived for that node, which reaches
+      # only that node. Set this to false once no payment service sends the user
+      # token itself; the Host logs the first time one does.
+      HYDRA_HOST_ACCEPT_HOST_WIDE_USER_TOKEN: ${HYDRA_HOST_ACCEPT_HOST_WIDE_USER_TOKEN-true}
 
       # A path inside the container, not the project id. It is handed to
       # hydra-node as --blockfrost, which reads the file itself.
@@ -96,6 +101,9 @@ services:
 
       HYDRA_HOST_PEER_PORT_START: '5001'
       HYDRA_HOST_PEER_PORT_COUNT: '32'
+      # This local base file never publishes the peer range. The public-peer
+      # override sets this to true and requires a firewall acknowledgement.
+      HYDRA_HOST_REQUIRE_PEER_FIREWALL_REFRESH: 'false'
 
       # Off unless the monitoring range is firewalled. hydra-node offers no way
       # to bind the Prometheus server to loopback, so enabling it publishes head
@@ -104,6 +112,16 @@ services:
       # Peers must resolve to public addresses unless this is true. Set it only
       # when the counterparties' nodes really sit on a private network.
       HYDRA_HOST_ALLOW_PRIVATE_PEERS: ${HYDRA_HOST_ALLOW_PRIVATE_PEERS:-false}
+      # This Compose file is a local bridge-network test rig. Production uses
+      # the host-network UID rule and a fresh host firewall attestation.
+      HYDRA_HOST_REQUIRE_PEER_EGRESS_FIREWALL: 'false'
+      # Off unless you accept the risk. After a crash the Host can side-load a
+      # node's last confirmed snapshot to clear a stranded round, but that
+      # discards the round, and if a counterparty already confirmed it, the node
+      # ends up a snapshot behind and needs an operator. The Host cannot see the
+      # counterparty's node, so by default it leaves the node running and logs it
+      # for an operator (docs/hydra-operations.md, "Stranded snapshot rounds").
+      HYDRA_HOST_AUTO_SIDELOAD: ${HYDRA_HOST_AUTO_SIDELOAD:-false}
 
     volumes:
       # Real block storage, not a network filesystem: this holds a SQLite event

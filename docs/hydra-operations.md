@@ -17,27 +17,34 @@ consequence of one of them:
 
 1. **A head is per counterparty.** It is opened between your wallet and one
    other wallet, and it carries payments between those two only. An agent
-   whose seller wallet is not the head's counterparty settles on L1, and the
-   payment succeeds — it is simply slower and costs a fee.
+   whose seller wallet is not the head's counterparty can use L1 when the
+   purchase uses automatic routing. Normal L1 validation and settlement still
+   apply. A purchase forced to Hydra does not switch to L1.
 2. **Money must be inside the head to be spent there.** Funds are put in when
    the head opens, and added later through a deposit. Neither is instant.
 3. **Opening and closing are L1 transactions.** They take minutes and cost
    fees. A head is worth opening when you expect a stream of payments with the
    same counterparty, not for a single one.
 
-If you take one thing from this page: **Hydra is a speed optimisation with a
-setup cost, and L1 is always the fallback.** Nothing is stuck on L2 that
-cannot come back.
+Hydra has a setup cost. An automatically routed purchase can use L1 before
+the service reserves its L2 inputs. A purchase forced to Hydra waits or fails
+when no usable head exists. Funds already in a head return through a valid
+withdrawal or a completed Close and fanout. An unabsorbed deposit needs
+**Recover**. A token minted in the head and not burned there, or an output
+that L1 cannot carry, can block final fanout (see
+`src/lib/hydra/hydra/l2-mint-tally.ts`). Keep the node running and monitor settlement until the head is
+`Final`; see [Take money out](#5-take-money-out) and
+[stalled fanout](#a-head-that-stays-in-fanoutpossible-or-fanningout).
 
 ## What you need
 
-|                                      |                                                                                                                                                                                                          |
-| ------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **A Hydra Host**                     | Supervises one `hydra-node` process per head. Ships as a container; see [hydra-host-native-mode.md](hydra-host-native-mode.md) for macOS and arm64 Linux, where it runs as a plain Node process instead. |
-| **A public address**                 | Your counterparty's node connects to yours directly. A hostname or IP that resolves from outside, and one open TCP port per head.                                                                        |
-| **A Blockfrost project**             | The node follows the chain through it. Same network as your payment source.                                                                                                                              |
-| **ADA in a purchasing wallet**       | For the funds you put in the head, plus about 30 ADA per head for its node to pay the on-chain fees (topped back up whenever it falls under 15).                                                         |
-| **A counterparty who also runs one** | Both sides need a node. There is no one-sided head.                                                                                                                                                      |
+|                                      |                                                                                                                                                                                                 |
+| ------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **A Hydra Host**                     | Supervises one `hydra-node` process per head. Ships as a container; native mode ([hydra-host-native-mode.md](hydra-host-native-mode.md)) runs it as a plain Node process, for development only. |
+| **A public address**                 | Your counterparty's node connects to yours directly. A hostname or IP that resolves from outside, and one open TCP port per head.                                                               |
+| **A Blockfrost project**             | The node follows the chain through it. Same network as your payment source.                                                                                                                     |
+| **ADA in a purchasing wallet**       | For the funds you put in the head, plus about 30 ADA per head for its node to pay the on-chain fees (topped back up whenever it falls under 15).                                                |
+| **A counterparty who also runs one** | Both sides need a node. There is no one-sided head.                                                                                                                                             |
 
 Both nodes must run the **same `hydra-node` version** (2.4.1 at the time of
 writing; see [hydra-2.4.1-upgrade-runbook.md](hydra-2.4.1-upgrade-runbook.md)
@@ -50,12 +57,16 @@ not open.
 
 ### 1. Start the Host
 
-The image is built from `packages/hydra-host/Dockerfile` and is not published to
-a registry. **In production, run that image under whatever you already use**:
-Kubernetes, Nomad, systemd, your own `docker run`. The compose file next to it
-is for local testing and as a worked example of the settings that matter; it is
-a single unmanaged container with a local volume, which is not what you want
-holding a mainnet head.
+The release workflow builds `packages/hydra-host/Dockerfile` and publishes the
+Host image to GHCR when a GitHub release is published (job
+`hydra_host_publish` in `.github/workflows/ghcr.yml`). The image is
+`ghcr.io/<owner>/<repo>-hydra-host`, lowercased, and it is built for amd64
+only. Check the published package for its tags. Verify the image digest and the release
+commit before deployment. Pin the digest when you run the image under
+Kubernetes, Nomad, systemd, or `docker run`. The compose file next to the
+Dockerfile is for local testing and shows the settings that matter. It is a
+single unmanaged container with a local volume, so it is unsuitable for a
+mainnet head.
 
 For a droplet, which is the target this Host was designed for, follow
 [hydra-host-deploy-droplet.md](hydra-host-deploy-droplet.md). It covers the
@@ -107,6 +118,20 @@ a head. `HYDRA_HOST_PUBLIC_HOST` is a bare hostname or IP with no scheme, port
 or path; the Host refuses to start otherwise, because that value becomes each
 node's advertise identity and must not change for a head's lifetime.
 
+A node's health and its API are opened by a token derived for that node,
+`HMAC-SHA256(key = a Host token, "masumi-hydra-host/node-token/v1:" + nodeId)` in
+hex, so a credential that leaks reaches that node and no other. Either Host
+token works as the key. The user token itself reaches every node on the Host,
+Close and Fanout included, and the Host accepts it on those routes while
+`HYDRA_HOST_ACCEPT_HOST_WIDE_USER_TOKEN` is `true`, which is the default so that
+a service not yet on node tokens keeps working. The Host logs the first time a
+request uses it. Set the variable to `false` once none does. Upgrade the Hosts
+before the payment service: an older Host knows only the Host-wide token. The
+service also sends Init only through the Host's `POST /v1/nodes/{id}/init`. An
+older Host has no such route and answers `404`, so every Init on it fails with
+`503` "Hydra Init was not sent" until the Host is upgraded. Nothing is posted
+on chain in that case.
+
 `HYDRA_HOST_PUBLIC_EXCHANGE_URL` is the full URL that signed invites give to
 counterparties. It must end in `/exchange`. It must use HTTPS unless it points
 to loopback. Set `HYDRA_HOST_EXCHANGE_TRUST_PROXY=true` only when a trusted
@@ -133,8 +158,69 @@ loopback, private, link-local or other non-public address, both on
 invite open. Set `HYDRA_HOST_ALLOW_PRIVATE_PEERS=true` only when the peers really
 run on a private network. The check resolves the name once, and `hydra-node` resolves
 it again on every reconnect, so a counterparty that controls its DNS can rebind
-it later. Block egress from the Host to private, link-local and metadata
-addresses as well.
+it later. VERIFIED (`packages/hydra-host/scripts/hydra-peer-egress:86`): the
+documented host-network deployment blocks new outbound connections from Hydra's
+uid to host-local, private, link-local and metadata addresses. Its local
+exceptions cover only the node API, etcd client and configured DNS ports. See
+[hydra-host-deploy-droplet.md](hydra-host-deploy-droplet.md#outbound-peer-connections)
+for the startup gate and rollout checks.
+
+### Stranded snapshot rounds
+
+A node that is killed mid-round (an out-of-memory kill, a host failure) can come
+back with a snapshot round that never completes, so the head confirms nothing.
+The recovery is to side-load the node's own last confirmed snapshot. That
+discards the round in flight, so it is only safe if the counterparty has not
+already confirmed that round.
+
+If the counterparty has confirmed it, this node is one snapshot behind. Hydra
+refuses a side-load below a node's confirmed number, so the counterparty cannot
+go back. This node has to adopt the counterparty's confirmed snapshot instead.
+Hydra accepts that side-load because every party signed the snapshot, as long as
+its version, pending commit, deposit and decommit match this node's confirmed
+snapshot. Neither the Host nor the payment service does this step. If Hydra
+refuses it, close the head: the counterparty's node contests the close with its
+later snapshot.
+
+Within the protocol, two confirmed numbers are never more than one apart: a node
+signs snapshot n only after it confirmed n - 1, and n confirms only with every
+party's signature. A counterparty one behind is still waiting for this node's
+signature on the snapshot this node confirmed: after this node is reset, its
+operator side-loads this node's confirmed snapshot (resetting it to its own does
+not help). If Hydra refuses that, close the head: this node contests the close
+with its later snapshot. A counterparty further behind has lost or restored its
+node state. It has to adopt this node's confirmed snapshot too, and if Hydra
+refuses that, close the head. Once it reports this node's confirmed number, reset
+this node: it still holds that round and refuses a new request for the same
+number.
+
+To adopt a snapshot, the operator of the node that is ahead sends the full JSON
+from `GET /snapshot` on their node (the snapshot and its signatures, not only the
+number). The other operator posts that JSON to `POST /snapshot` on their own
+node.
+
+Neither the Host nor the payment service can see the counterparty's node (its API
+binds loopback), so neither repairs on its own. The counterparty's operator runs
+`GET /snapshot` on their node and sends you `snapshot.number` (0 if it shows
+`InitialSnapshot`):
+
+- **Host:** `HYDRA_HOST_AUTO_SIDELOAD` is off by default. A stranded node is left
+  running, so it can still contest a close, and the Host logs
+  `needs an operator`. Set it to `true` only if you accept that risk for every
+  node on the Host.
+- **Payment service:** `POST /hydra/head/snapshot-round/reset` requires
+  `peerConfirmedSnapshotNumber`, the number the counterparty's operator sent. Ask
+  for it again just before the reset: the counterparty can still confirm the
+  round if this node's signature reaches it late. The reset is refused if it is
+  ahead of this node's confirmed snapshot or more than one behind it. The admin
+  UI asks for the same number, and again after every attempt.
+
+With the side-load off, the Host also puts the reason, with the time it was
+seen, in the node's `failureReason` (`GET /v1/nodes`). A round the Host holds
+with the side-load on (an unsettled deposit, or a head state it could not read)
+gets the same record. The node stays `Running`, nothing retries the side-load,
+and the next start clears the reason. The payment service's round watch alerts
+on the same stuck round on its own.
 
 The base Compose file also binds the Control Plane and Exchange Plane to
 `127.0.0.1`. Public access requires an explicit deployment configuration.
@@ -142,13 +228,20 @@ The base Compose file also binds the Control Plane and Exchange Plane to
 **The peer plane cannot authenticate its callers**, which is why the base
 compose file does not publish it. It still has to be reachable, because a head
 whose peer port is closed cannot reach its counterparty, so the order matters.
-`GET /v1/peer-allowlist` renders a per-head nftables ruleset.
+`GET /v1/peer-allowlist` reports the allowed peer addresses for each node's peer port.
 [`packages/hydra-host/scripts/hydra-peer-firewall`](../packages/hydra-host/scripts/hydra-peer-firewall)
-applies it on the machine. Run `hydra-peer-firewall baseline` before the Host
+validates them, renders the nftables ruleset itself and applies it on the machine. Run `hydra-peer-firewall baseline` before the Host
 starts, so the whole range is refused and verified. Then run
 `hydra-peer-firewall refresh` on a timer and after every membership change, so
 each peered port opens to its counterparty only. Skipping it leaves 32
 unauthenticated etcd raft ports open to every address the cloud firewall admits.
+Configure the private Unix control socket on both the Host and root helper
+before starting the refresh timer. The helper has no TCP fallback. See the
+socket paths in [hydra-host-deploy-droplet.md](hydra-host-deploy-droplet.md).
+Also set `HYDRA_HOST_REQUIRE_PEER_FIREWALL_REFRESH=true`. The Host then keeps a
+removed node's peer port out of use until `refresh` acknowledges a ruleset
+without that node's peers. Without it, a new node on that port is open to the
+old counterparty until the next successful refresh.
 
 How you open the range depends on how you run the Host:
 
@@ -156,7 +249,7 @@ How you open the range depends on how you run the Host:
 | ---------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | **A droplet, or any plain `docker run`** | Host networking exposes it already, so the cloud firewall and this ruleset are the only things holding it shut. See [hydra-host-deploy-droplet.md](hydra-host-deploy-droplet.md). |
 | **Local testing with compose**           | Add `-f docker-compose.public-peer.yml`, which publishes the range behind `HYDRA_HOST_PEER_FIREWALL_ACK`.                                                                         |
-| **Native mode**                          | There is no override file and no port publication. The ruleset is the whole of it. See [hydra-host-native-mode.md](hydra-host-native-mode.md).                                    |
+| **Native mode**                          | Development only. There is no override file and no port publication. The ruleset is the whole of it. See [hydra-host-native-mode.md](hydra-host-native-mode.md).                  |
 
 `HYDRA_HOST_PEER_FIREWALL_ACK` is a compose convention, not a code gate. Nothing
 in the Host reads it. Set it from `hydra-peer-firewall verify`, which prints a
@@ -181,6 +274,20 @@ Admin UI → **Hydra Heads** → **Connect node**. You need the Host's base URL 
 its admin token. The user token is optional; supply it if you want the service
 restricted to node operation.
 
+The service refuses a base URL that is a private, loopback or link-local
+address, or a name that resolves to one, because connecting a Host makes the
+service call that address. An API key with admin rights can connect a Host, and
+it is not an infrastructure operator, so the exception is yours to make and
+not a flag on the request: list the host in `HYDRA_TRUSTED_PRIVATE_HOSTS` (comma
+separated, the same format as `HYDRA_TRUSTED_PLAINTEXT_HOSTS`) in the service's
+environment. A Host on a private network, and a Host on `127.0.0.1` for local
+testing, both need it. VERIFIED: DNS is checked for each Host request and each
+runtime socket, including reconnects. Connections use only the checked address
+set, while TLS still verifies the original hostname
+(`src/services/hydra-host/transport.ts:38`, `src/services/hydra-host/destination.ts:82`).
+Failed DNS lookups are refused. Existing private Hosts also
+need this setting before the service next connects to them.
+
 The node's hostname lives under **Advanced** and is usually inferred correctly.
 Override it when the Host sits behind a NAT or a load balancer and cannot see
 the address the outside world reaches it on.
@@ -198,21 +305,24 @@ the check fails, and the readings appear under **Details → Version and hashes*
 
 | Variable                                      | Where the value comes from                                                                                                       |
 | --------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
-| `HYDRA_EXPECTED_VERSION`                      | **Details → Version**, copied exactly. Official `hydra-node` builds report `2.4.1-<git sha>`; a bare `2.4.1` does not match one. |
-| `HYDRA_EXPECTED_SCRIPT_CATALOGUE_HASH`        | **Details → Scripts**, via the copy button.                                                                                      |
+| `HYDRA_EXPECTED_VERSION`                      | Reviewed binary version in `src/services/hydra-host/reviewed-catalogue.ts`. It is already the service default.                    |
+| `HYDRA_EXPECTED_SCRIPT_CATALOGUE_HASH`        | Reviewed catalogue hash in the same source file. It is already the service default. Never copy this pin from a Host.              |
 | `HYDRA_EXPECTED_LEDGER_PARAMS_HASH_<NETWORK>` | Already set for preprod. Do not copy this one from the Host: point the Host at the reviewed file instead (below).                |
 
 Restart the service and press **Check** again. The node goes Active.
 
 Two things that look like the same problem and are not:
 
-- **The Scripts fingerprint cannot be computed from the CLI.** It is taken over
-  the parsed catalogue document as this service re-serialises it, so
-  `hydra-node --hydra-script-catalogue | sha256sum` yields a different digest.
-  Copy it from the node details.
+- **The Scripts fingerprint comes from reviewed release code.**
+  `src/services/hydra-host/reviewed-catalogue.ts` records the full catalogue,
+  the source image digest, and its fingerprint. The fingerprint hashes
+  `JSON.stringify` of the parsed CLI document. A direct `sha256sum` of the
+  pretty printed CLI output differs. If a Host reports another value, stop
+  placement and review the image and binary before changing the release record.
 - **A ledger parameters mismatch is a Host misconfiguration, not a pin to
-  update.** The Host must serve the reviewed file that ships in the repository.
-  The image already does: it copies `packages/hydra-host/params` to
+  update.** On preprod, the Host must serve the reviewed file that ships in
+  the repository. For mainnet, see [The four durations](#the-four-durations).
+  The image already does this for preprod: it copies `packages/hydra-host/params` to
   `/opt/hydra/params`, which is where `HYDRA_HOST_LEDGER_PARAMS_FILE` points by
   default, so leave it unset under the container. Set it only in native mode,
   where that directory does not exist — and to an absolute path, because the
@@ -240,9 +350,13 @@ wallets and all four durations. Neither side can change the terms afterwards.
 4. Send them the code. It is a bearer token: whoever redeems it opens the head
    with you.
 
-**They invite you:** paste the code under **New head → Redeem an invite**, pick
-your wallet, and confirm the terms. **The side that redeems is the side that
-opens the head** — there is nothing to click afterwards.
+**They invite you:** paste the code under **New head → Redeem an invite**.
+Get their full wallet address through a separate trusted channel and enter it
+in the preview. VERIFIED: The mint policy is "intentionally permissionless"
+(`smart-contracts/registry-v2/validators/mint.ak:20`). INFERRED: A registry
+name does not identify the wallet owner. Pick your wallet and confirm the terms.
+**The side that redeems is the side that opens the head**. There is nothing to
+click afterwards.
 
 The head appears as _awaiting counterparty_, then _Initializing_, then _Open_.
 Reaching Open takes a few minutes: it is two on-chain transactions and both
@@ -330,12 +444,19 @@ Two things follow from how Hydra works here:
 
 Set once per head, in the invite, and fixed for its life.
 
-Mainnet values are given throughout, but mainnet is not runnable yet: the Host
-refuses to boot without a reviewed ledger parameters file and
-`packages/hydra-host/params/` ships only `preprod.json`. Adding one is a
-reviewed change, not a configuration step —
-`HYDRA_EXPECTED_LEDGER_PARAMS_HASH_MAINNET` has to be set to its hash on this
-side at the same time.
+Mainnet values are given throughout. The repository ships only a preprod
+parameters file, so the Host's default mainnet path has no file. The supported
+way to add mainnet is a reviewed `packages/hydra-host/params/base/mainnet.json`
+and `pnpm --filter @masumi/payment-source-v2 run generate:hydra-params`. The
+image then ships the generated file (see `packages/hydra-host/params/README.md`,
+"Adding a network"). An operator can instead supply a mainnet file through
+`HYDRA_HOST_LEDGER_PARAMS_FILE`, and set its hash in
+`HYDRA_EXPECTED_LEDGER_PARAMS_HASH_MAINNET` on the payment service. At boot
+the Host checks only that the file exists. It also checks that the file's
+`maxTxSize` can be settled. When it cannot, the Host still boots but refuses
+new nodes. The service checks the hash match. None of these checks proves that
+the file was reviewed. Before deployment, review the exact file
+against the target network and record that file and its hash with the release.
 
 |                         | Preprod  | Mainnet | What it does                                                                                                                                                                                                   |
 | ----------------------- | -------- | ------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -357,9 +478,11 @@ close within five days.
 
 ## Day to day
 
-**Payments route themselves.** A purchase between two wallets with an open head
-goes through it; anything else goes to L1. There is no per-payment switch, and
-a head that is not usable is never an error — it is a slower payment.
+**Payments route by the selected layer and available head.** Automatic routing
+tries a usable head first. Before an L2 reservation, a request can use L1 if
+no usable head is available. A purchase forced to Hydra waits while a head
+wallet is busy and fails if no suitable head exists. It does not silently use
+L1. Once L2 inputs are reserved, a failed submission stays held for recovery.
 
 **Watch the node balance.** Each head's node holds about 30 ADA of its own to
 pay for opening, depositing and closing. It is topped up automatically from the
@@ -371,9 +494,30 @@ will show them exactly once before sealing them. Without them you cannot
 recover funds from a head whose service database is gone. The head details
 dialog warns until you do it.
 
-**Closing.** Close from the head's action menu. What is inside the head returns
-to L1 after the dispute window, then fans out, and nothing needs watching in
-between.
+**Signed snapshots are kept outside the node.** Each time the history replay
+verifies that every party signed a snapshot newer than the last one, it stores it in
+`HydraStoredSnapshot`, one row per snapshot number and version. When the replay
+rejects a signed snapshot for how the history reached it (a bad first snapshot
+or a bad transition), it still starts a write for that snapshot. That write is
+best effort: if it fails, the service logs an error and the next replay pass
+tries again. The replay stores no later snapshot, because it stops there. No API or admin page
+shows these rows, so read them with SQL. See
+[hydra-snapshot-evidence.md](hydra-snapshot-evidence.md) for what a row holds.
+If a node loses its own persistence, these rows are the evidence of what the
+head agreed. They do not make a restored node contest by itself: in our
+hydra-node 2.3.0 test, a node restored after storage loss refused a side-load
+of the stored snapshot (`SideLoadSvNumberInvalid`).
+
+**Closing.** Close from the head's action menu. Keep the node online through
+the contestation period so it can contest an old snapshot. This service never
+posts a contest itself. hydra-node posts it, and if that post fails, for
+example for lack of fuel, the node does not try again. The contest watch then
+records a `ContestMissing` head error and sends the
+`HYDRA_HEAD_CONTEST_MISSING` webhook. After the deadline,
+watch fanout until the head reaches `Final`. A stalled `FanoutPossible` or
+`FanningOut` head needs investigation and may need partial fanout. A token
+minted in the head and not burned there, or an output that L1 cannot carry, can
+stop final fanout.
 
 One thing does not come back that way: a deposit the head never absorbed is not
 part of the fanout. It returns only through **Recover**, which needs this
@@ -453,10 +597,12 @@ specific one. If that wallet is held by a transaction that can never complete,
 everything behind it queues.
 
 Look at the head's **Transactions**: a lock that is Pending with no hash and
-does not change is the signature. Reconciliation releases these on its own once
-the head has explicitly refused the transaction and its validity window has
-closed — but a request whose `payByTime` passes while it waits will fail, with
-the reason recorded on it.
+does not change is the signature. A refusal by the head and an expired validity
+window do not release it. Reconciliation releases it only after a verified
+release nudge. Otherwise an admin can release it through the release endpoint.
+See [hydra-l2-reservation-recovery.md](hydra-l2-reservation-recovery.md). A
+request whose `payByTime` passes while it waits fails, with the reason recorded
+on it.
 
 If you see this and it does not clear within an hour, the reservation is
 holding for a reason worth reading: check the head's error list.
@@ -471,6 +617,85 @@ The service leaves those funds out of coin selection during the window, so the
 rest of the head keeps working. If the arriving deposit is the _only_ money in
 the head, there is nothing to work with and payments wait for the fold to
 finish. That is expected; it resolves itself.
+
+### A head that stays in FanoutPossible or FanningOut
+
+A head can close and then never reach `Final`. The usual cause is one output
+that no fanout transaction can carry (ADR 0013, limit 3). Its relation then
+refuses a new head.
+
+1. Read the head on L1 with `POST /hydra/head/chain-check`. If it shows
+   `gone`, the fanout landed: reconciliation adopts it, so wait.
+2. If it shows `closed` and fanout keeps failing, move out what fits. List
+   what the head holds with `GET /hydra/head/partial-fanout?headId=<head id>`,
+   then send every output except the stuck one:
+
+   ```json
+   POST /hydra/head/partial-fanout
+   {
+     "headId": "<head id>",
+     "outputRefs": ["<txHash#index>", "<txHash#index>"]
+   }
+   ```
+
+   The head is then `FanningOut`. From here only `partial-fanout` continues
+   it; a plain fanout is refused. Repeat until only the stuck output is left.
+   The `GET` reply carries `fanoutMode`. Send the next selection only when it
+   is `null` or `AwaitingSelection`: in the other modes the node posts the
+   next step itself, and the endpoint refuses. If the mode stays `AutoDrain`
+   or `DistributingSelection` and `chain-check` shows the same head output
+   tx for several minutes, the step is stuck. Then add
+   `"replaceInProgressSelection": true` to the selection, or add
+   `"acknowledgeFanoutStalled": true` to the retire call. A replacement
+   selection helps only while other outputs are left to move: when only the
+   stuck output remains, any selection is that output again and fails again,
+   so retire instead. A replacement can also report a refusal that belongs to
+   the replaced step. Read `fanoutMode` again before you retry.
+
+3. Retire the head:
+
+   ```json
+   POST /hydra/head/retire
+   {
+     "headId": "<head id>",
+     "reason": "<why the head cannot reach Final>",
+     "acknowledgeStrandedFunds": true
+   }
+   ```
+
+4. Open a new head on the same relation.
+
+Retiring moves no money. What is left in the head stays on L1 behind the head
+script, and the requests that were in the head stay unsettled. The head record
+keeps the head identifier, the L1 tx that holds the head output and the
+remaining UTxO set, so a later recovery has what it needs. A retired head
+cannot be enabled again, and its relation, participants and host cannot be
+deleted.
+
+Do not retire a head while a fanout is in flight. The endpoint refuses when
+the node already reports the head past its stored status, or when the head
+output moves on L1 during the request. It cannot see a fanout that is posted
+but not yet on L1. Wait for a failed fanout to fail before you retire.
+
+The endpoint refuses a head inside its contestation period. It checks the
+stored deadline of a `Closed` head and the deadline the node reports for any
+head, because a contest moves the node's deadline and the stored one can miss
+it. It refuses a `Closed` head with no stored deadline (409), a node deadline
+still in the future (409) and a `Closed` head whose node reports no readable
+deadline (502). In each case, wait until the head is `FanoutPossible`, then
+retire it. That is also the safe choice when a deadline just passed: the node
+can lag the chain, and a contest it has not processed yet still moves the
+deadline. The check also uses this service's clock, which can run ahead of
+the chain.
+
+If the node is down, it refuses too, because it cannot read the remaining UTxO
+set. Add `"acknowledgeRemainingUtxoUnknown": true` to retire without that set.
+The flag also covers a head with no node connection (a disabled head, for
+example), a node that reports the head neither closed nor fanning out, and a
+head state this service cannot read. When the node gives no readable deadline
+in these cases, retire checks only the stored deadline of a `Closed` head and
+cannot see a contest that is still running. The flag never skips a node
+deadline that this service can read.
 
 ### "Transaction is invalid" on a head
 

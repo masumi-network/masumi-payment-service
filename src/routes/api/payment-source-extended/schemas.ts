@@ -39,9 +39,11 @@ export const paymentSourceExtendedOutputSchema = z
 					.string()
 					.optional()
 					.describe(
-						'The RPC provider API key (e.g., Blockfrost project ID). Operator secret: only returned to keys with admin access, omitted for Read/ReadAndPay keys.',
+						'The RPC project ID or network marker. Operator secret: only returned to keys with admin access, omitted for Read/ReadAndPay keys.',
 					),
-				rpcProvider: z.nativeEnum(RPCProvider).describe('The RPC provider type (e.g., Blockfrost)'),
+				rpcProvider: z
+					.nativeEnum(RPCProvider)
+					.describe('Legacy RPC type. The server selects the provider per network.'),
 			})
 			.describe('RPC provider configuration for blockchain interactions'),
 		lastIdentifierChecked: z
@@ -99,7 +101,9 @@ export const paymentSourceExtendedCreateSchemaInput = z
 			rpcProviderApiKey: z
 				.string()
 				.max(250)
-				.describe('The rpc provider (blockfrost) api key to be used for the payment source'),
+				.describe(
+					'Project ID or network marker matching the server configuration, for example preprod:koios or mainnet:iagon.',
+				),
 			rpcProvider: z.nativeEnum(RPCProvider).describe('The rpc provider to be used for the payment source'),
 		}),
 		feeRatePermille: z.coerce
@@ -272,7 +276,9 @@ export const paymentSourceExtendedUpdateSchemaInput = z.object({
 			rpcProviderApiKey: z
 				.string()
 				.max(250)
-				.describe('The rpc provider (blockfrost) api key to be used for the payment source'),
+				.describe(
+					'Project ID or network marker matching the server configuration, for example preprod:koios or mainnet:iagon.',
+				),
 			rpcProvider: z.nativeEnum(RPCProvider).describe('The rpc provider to be used for the payment contract'),
 		})
 		.optional(),

@@ -17,7 +17,7 @@ const PARTICIPANT = { id: 'p1', hostNodeId: 'n1', HydraHost: { baseUrl: 'http://
 
 async function stateFor(health: Record<string, unknown>) {
 	mockFindUnique.mockResolvedValue(PARTICIPANT);
-	mockFetchHealth.mockResolvedValue(health);
+	mockFetchHealth.mockResolvedValue({ observationFresh: true, ...health });
 	return await readParticipantNodeState('p1');
 }
 
@@ -27,6 +27,31 @@ describe('readParticipantNodeState', () => {
 
 		expect(state.isReady).toBe(true);
 		expect(state.reason).toBeNull();
+		expect(mockFetchHealth).toHaveBeenCalledWith(
+			'http://host',
+			'8a37dd52c70efd6d43fa19dedcc2b70e0a983193ea9eb21dfc932a57b2226362',
+			'n1',
+			{ allowInsecureHttp: undefined },
+		);
+	});
+
+	it('does not treat a stale or old-Host health response as ready', async () => {
+		const state = await stateFor({ usable: true, state: 'Running', chainSynced: true, observationFresh: false });
+
+		expect(state).toMatchObject({ isReady: false, chainSynced: true, observationFresh: false });
+		expect(state.reason).toContain('not checked');
+	});
+
+	it('keeps the last unsynced reading for a possibly parked Init', async () => {
+		const state = await stateFor({
+			usable: false,
+			state: 'Running',
+			chainSynced: false,
+			driftSeconds: 90,
+			observationFresh: false,
+		});
+
+		expect(state).toMatchObject({ isReady: false, chainSynced: false, driftSeconds: 90, observationFresh: false });
 	});
 
 	/**
@@ -66,6 +91,18 @@ describe('readParticipantNodeState', () => {
 
 		expect(state.reason).toContain('still catching up');
 		expect(state.reason).not.toContain('behind');
+	});
+
+	// A pending stop or restart makes a Running, synced node unusable. It used to
+	// fall through to "not answering", which sent operators after a healthy node.
+	it.each([
+		[{ desired: 'Stopped' }, 'A stop was requested'],
+		[{ desired: 'Running', restartRequested: true }, 'A restart was requested'],
+	])('names a pending stop or restart instead of a dead API', async (pending, reason) => {
+		const state = await stateFor({ usable: false, state: 'Running', chainSynced: true, driftSeconds: 0, ...pending });
+
+		expect(state.isReady).toBe(false);
+		expect(state.reason).toContain(reason);
 	});
 
 	it('reports a node that is not running at all', async () => {

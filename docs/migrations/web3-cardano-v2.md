@@ -54,7 +54,7 @@ Legacy **Web3CardanoV1** sources are opt-in: set `SEED_V1_LEGACY=true`. When see
 For a normal new installation, configure:
 
 - `PURCHASE_WALLET_PREPROD_MNEMONIC` / `SELLING_WALLET_PREPROD_MNEMONIC` (and mainnet equivalents when mainnet seeding is configured)
-- `BLOCKFROST_API_KEY_PREPROD` (required — see MAS-474 validation)
+- `BLOCKFROST_API_KEY_PREPROD` (required, see [provider seed values](../configuration.md#cardano-provider-selection))
 - `DATABASE_URL`, `ENCRYPTION_KEY`
 
 Blank wallet mnemonics are treated as missing: the seed brews new phrases and prints each generated mnemonic once after the payment source transaction succeeds. Supplied mnemonics are never logged.

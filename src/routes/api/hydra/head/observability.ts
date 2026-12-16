@@ -16,6 +16,8 @@ import { z } from '@masumi/payment-core/zod';
 
 import { getHydraConnectionManager } from '@/services/hydra-connection-manager/hydra-connection-manager.service';
 import { getOwnInHeadBalance } from '@/services/hydra-connection-manager/hydra-head-balance';
+import { CLOSE_NONEXECUTION_CLIENT_INPUT_PREFIX } from '@/services/hydra-close-admission/nonexecution-evidence';
+import { deleteStaleCloseNonexecutionEvidence } from '@/services/hydra-close-admission/stale-evidence';
 import { readParticipantNodeState } from '@/services/hydra-host/node-state';
 import { readHeadParamDrift } from '@/services/hydra-host/param-drift';
 import { countHydraHeadActiveWork, hasActiveWork } from '@/utils/hydra/active-work';
@@ -79,11 +81,11 @@ export const clearHeadErrorsSchemaOutput = z.object({ cleared: z.number() });
 /**
  * Forget a head's errors.
  *
- * They are a log, not state: a failed Init that later succeeded leaves entries
- * behind that describe a problem which no longer exists, and an operator who
- * has read and acted on them has no way to stop the head being flagged. Nothing
- * downstream reads these rows — the head's own status is the source of truth —
- * so clearing them changes what is displayed and nothing else.
+ * Most rows are diagnostic logs that an operator may clear after reading them.
+ * A CloseNonexecution row is different: it is the reaper's durable fallback
+ * proof when writing closeRefusedAt failed. Never delete one through this
+ * endpoint while its admission remains active. Delete stale markers with a
+ * database predicate that checks the current admission in the same statement.
  */
 export const clearHeadErrorsDelete = adminAuthenticatedEndpointFactory.build({
 	method: 'delete',
@@ -94,8 +96,20 @@ export const clearHeadErrorsDelete = adminAuthenticatedEndpointFactory.build({
 		if (!head) {
 			throw createHttpError(404, 'Hydra head not found');
 		}
-		const { count } = await prisma.hydraHeadError.deleteMany({ where: { hydraHeadId: input.headId } });
-		return { cleared: count };
+		const staleCount = await deleteStaleCloseNonexecutionEvidence(input.headId);
+		const { count } = await prisma.hydraHeadError.deleteMany({
+			where: {
+				hydraHeadId: input.headId,
+				// Apply this at deletion time. A read-then-delete check could race with
+				// the fallback proof writer and erase the only release evidence.
+				OR: [
+					{ errorType: { not: HydraErrorType.CommandFailed } },
+					{ clientInput: null },
+					{ clientInput: { not: { startsWith: CLOSE_NONEXECUTION_CLIENT_INPUT_PREFIX } } },
+				],
+			},
+		});
+		return { cleared: staleCount + count };
 	},
 });
 
@@ -109,6 +123,8 @@ export const headConnectionSchemaOutput = z.object({
 	connected: z.boolean(),
 	nodeState: z.string(),
 	isReady: z.boolean(),
+	syncReady: z.boolean().nullable().describe('Whether both sessions and history are verified. Null outside Open.'),
+	syncReason: z.string().nullable(),
 	peerConnected: z
 		.boolean()
 		.nullable()
@@ -242,7 +258,31 @@ export const getHeadConnectionGet = adminAuthenticatedEndpointFactory.build({
 		// node has finished syncing the chain, so it is reported rather than
 		// gated on.
 		const manager = getHydraConnectionManager();
-		const peerLink = manager.getNode(head.id)?.networkConnected ?? null;
+		const mainNode = manager.getNode(head.id);
+		const peerLink = mainNode?.networkConnected ?? null;
+		const syncReady =
+			head.status === HydraHeadStatus.Open
+				? Boolean(
+						mainNode?.hasVerifiedPinnedSessions &&
+						mainNode.confirmedTransactionHistoryReady &&
+						!mainNode.confirmedTransactionHistoryError,
+					)
+				: null;
+		let syncReason: string | null = null;
+		// An Open head cannot serve verified outputs until history replay finishes.
+		// Host health alone hid failed replay and stopped the UI's readiness polling.
+		// Report sync separately so a replay failure does not disable lifecycle controls.
+		if (syncReady === false) {
+			if (!mainNode) {
+				syncReason = 'This service has no active session to the head. Check the head errors if it does not reconnect.';
+			} else if (mainNode.confirmedTransactionHistoryError) {
+				syncReason = 'Transaction history verification failed. Check the head errors for the cause.';
+			} else if (!mainNode.confirmedTransactionHistoryReady) {
+				syncReason = 'This service is still verifying transaction history. Payment sync has not finished.';
+			} else {
+				syncReason = 'The live and history sessions have not both verified this head.';
+			}
+		}
 
 		return {
 			headId: head.id,
@@ -250,6 +290,8 @@ export const getHeadConnectionGet = adminAuthenticatedEndpointFactory.build({
 			nodeState: node.state,
 			isReady: node.isReady,
 			reason: node.reason,
+			syncReady,
+			syncReason,
 			peerConnected: peerLink,
 			paramDrift,
 			l2Blocked,
@@ -265,6 +307,11 @@ export const headBalanceSchemaInput = z.object({
 	headId: z.string().min(1).describe('ID of the HydraHead'),
 });
 
+const inHeadAssetSchema = z.object({
+	unit: z.string().describe('Empty string for ADA/lovelace; otherwise policyId+assetName hex'),
+	quantity: z.string().describe('Aggregate quantity across the local address in-head UTxOs'),
+});
+
 export const headBalanceSchemaOutput = z.object({
 	hydraHeadId: z.string(),
 	address: z.string().describe('The local participant wallet address whose in-head funds are reported'),
@@ -278,14 +325,27 @@ export const headBalanceSchemaOutput = z.object({
 			'Lovelace the head reports holding whose L1 deposit was recovered to the wallet. hydra-node can keep a deposit in its L2 ledger that was never really absorbed, so the balance above reads high by this much and a close would fail on the overhead it implies.',
 		),
 	hasUnbackedUtxos: z.boolean().describe('True when any reported UTxO is unbacked, so the balance is optimistic'),
+	l2MintedUtxoCount: z
+		.number()
+		.describe(
+			'In-head UTxOs at this address that carry a unit with a positive net L2 mint in the head, as far as the signed history replay has checked. It is 0 until the replay has caught up after a connect, and it leaves out token UTxOs from transactions the replay has not reached yet. The service never spends them. A token minted inside the head and still unburned blocks its final fanout.',
+		),
+	l2MintedLovelace: z
+		.string()
+		.describe('Lovelace held by those UTxOs. It is counted in balance, and the service does not spend it.'),
+	l2MintChecked: z
+		.boolean()
+		.describe(
+			'True when the history replay is current, so l2MintedUtxoCount counts every L2-minted UTxO the replay has verified; spendableBalance still counts token UTxOs from transactions it has not reached. False when not connected, right after a connect until the replay completes, and while the replay has failed. While connected and false, no UTxO counts as L2-minted and spendableBalance can read high. Low-balance rules do not turn Healthy on such a reading, and auto top-up waits.',
+		),
 	balance: z
-		.array(
-			z.object({
-				unit: z.string().describe('Empty string for ADA/lovelace; otherwise policyId+assetName hex'),
-				quantity: z.string().describe('Aggregate quantity across the local address in-head UTxOs'),
-			}),
-		)
+		.array(inHeadAssetSchema)
 		.describe("This node's own funds currently inside the head (ADA + native tokens). Excludes the counterparty."),
+	spendableBalance: z
+		.array(inHeadAssetSchema)
+		.describe(
+			'balance without the L2-minted UTxOs counted above. Low-balance rules compare against this. It still counts token UTxOs the replay has not checked yet and UTxOs of a deposit the head has not finished folding in; the service does not spend those until they are checked or folded in.',
+		),
 });
 
 export const getHeadBalanceGet = adminAuthenticatedEndpointFactory.build({

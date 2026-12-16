@@ -22,7 +22,7 @@ import {
 } from '@/services/hydra-topup-reconciliation';
 import { buildHydraCommitFlowDeps } from '@/routes/api/hydra/head/commit-flow-deps';
 import { assertNodeReadyForDeposit, recordHeadError, verifyPersistedHydraHeadOnChain } from '@/routes/api/hydra/head';
-import { carveExactUtxo, HydraPreSplitError } from './pre-split';
+import { CARVE_VALIDITY_MS, carveExactUtxo, HydraPreSplitError } from './pre-split';
 import { canReleaseTopupWallet, isOwnTopupOutstanding, outstandingOwnTopupWhere } from './wallet-release';
 import { claimHotWalletForL1, releaseHotWalletAfterL1 } from '@/utils/db/hot-wallet-lock';
 import {
@@ -30,11 +30,9 @@ import {
 	HYDRA_HOST_PAUSED_MESSAGE,
 	isHydraHeadOnPausedHostLocked,
 } from '@/services/hydra-host/pause';
-import { PREPARING_STALE_AFTER_MS } from './stale';
-
-function errorMessage(error: unknown): string {
-	return error instanceof Error ? error.message : String(error);
-}
+import { blockingHydraTopupMessage, claimBlockingHydraTopup } from './blocking';
+import { lockOpenHydraHeadForDeposit } from '@/utils/hydra/deposit-admission';
+import { describeErrorForOperator } from '@/services/hydra-head-error/operator-message';
 
 export type ExecuteHydraTopupParams = {
 	headId: string;
@@ -46,6 +44,12 @@ export type ExecuteHydraTopupParams = {
 	 * Takes precedence over `filter`/`target`. Adds an L1 confirmation wait.
 	 */
 	exact?: { unit: string; amount: bigint } | null;
+	/**
+	 * Called once, as soon as this top-up has a row and its first L1 transaction
+	 * is built and signed. The endpoint answers then, so a refusal before this
+	 * point reaches the operator in the answer, not only in the head error list.
+	 */
+	onAccepted?: () => void;
 };
 
 export type ExecuteHydraTopupResult = {
@@ -76,6 +80,10 @@ export async function executeHydraTopup(params: ExecuteHydraTopupParams): Promis
 	if (head.status !== HydraHeadStatus.Open) {
 		throw createHttpError(409, `Cannot top up: head status is ${head.status}, expected Open`);
 	}
+	// Early and cheap, before the wallet claim and the chain check. The claim
+	// below refuses this too, but only after both, and an auto-top-up cycle
+	// would pay for them every 30 seconds while the close is in progress.
+	if (head.isClosing) throw createHttpError(409, 'Cannot top up: Hydra head close is in progress');
 	const localParticipant = head.LocalParticipant;
 	if (!localParticipant) throw createHttpError(400, 'Head has no local participant');
 	// Re-checked here because minutes can pass between the route and this point.
@@ -91,6 +99,7 @@ export async function executeHydraTopup(params: ExecuteHydraTopupParams): Promis
 	// Set the moment the carve is signed, before it is submitted — see the
 	// release guard in this function's `finally`.
 	let carveTxHash: string | null = null;
+	let carveConfirmed = false;
 	/**
 	 * Set once this operation's own deposit is confirmed on chain.
 	 *
@@ -103,19 +112,22 @@ export async function executeHydraTopup(params: ExecuteHydraTopupParams): Promis
 	let depositConfirmed = false;
 
 	/**
-	 * Whether this call is holding the wallet, and so whether it may hand it back.
+	 * The token of this call's wallet claim, or null while it holds none.
 	 *
-	 * The claim moved inside the try below, which put it in front of a `finally`
-	 * that releases. Releasing a lock this call never took is not a no-op: the
-	 * release is fenced on the shared `hydra-l1` marker rather than on an
-	 * operation's identity, so it would free whichever Hydra deposit DID claim the
-	 * wallet, mid-carve.
+	 * The release in the `finally` needs it: the lock is fenced on the claim's
+	 * own token, so only the operation that took it can hand it back.
 	 */
-	let holdsWalletLock = false;
+	let walletClaimToken: string | null = null;
 	// After promotion, only the caller that wins the Pending-to-terminal update
 	// may release. Row absence alone can mean the scheduler released already.
 	let walletReleaseTransferred = false;
 	let ownsTerminalTransition = false;
+	let accepted = false;
+	const accept = () => {
+		if (accepted) return;
+		accepted = true;
+		params.onAccepted?.();
+	};
 
 	try {
 		// Inside the try, all four of them. Raised before it, none of these reached
@@ -140,15 +152,20 @@ export async function executeHydraTopup(params: ExecuteHydraTopupParams): Promis
 		// the same UTxO, and the loser's signed transaction would be rejected on
 		// chain. Held across the carve's wait for confirmation too: a UTxO spent
 		// during that wait is just as gone by the time the commit selects it.
-		await claimHotWalletForL1(localParticipant.walletId, 'top-up');
-		holdsWalletLock = true;
+		// The carve's signed upper bound starts before the claim. Even if later
+		// preparation is slow, it expires well before the 30-minute claim lease.
+		const carveValidUntilMs = Date.now() + CARVE_VALIDITY_MS;
+		walletClaimToken = await claimHotWalletForL1(localParticipant.walletId, 'top-up');
 
 		let verifiedHead: Awaited<ReturnType<typeof verifyPersistedHydraHeadOnChain>>;
 		try {
 			verifiedHead = await verifyPersistedHydraHeadOnChain(head.id);
 		} catch (verificationError) {
 			if (createHttpError.isHttpError(verificationError)) throw verificationError;
-			throw createHttpError(502, `Refusing to sign for an unverified Hydra head: ${errorMessage(verificationError)}`);
+			throw createHttpError(
+				502,
+				`Refusing to sign for an unverified Hydra head: ${describeErrorForOperator(verificationError)}`,
+			);
 		}
 
 		const hotWallet = await prisma.hotWallet.findUniqueOrThrow({
@@ -160,41 +177,27 @@ export async function executeHydraTopup(params: ExecuteHydraTopupParams): Promis
 			throw createHttpError(500, 'Payment source has no RPC provider configured for the L1 top-up');
 		}
 
-		// Reconcile any prior pending top-up first; only one Pending deposit per
-		// participant is permitted, so refuse a new one while an earlier could land.
+		// Refuse a new top-up while an earlier deposit can still reach the Head.
 		// Claimed in one serializable transaction rather than checked and then
 		// written. Two requests arriving together would otherwise both find no
 		// active top-up and both start a pre-split against the same wallet, which
 		// is the same shape of race the node funding had.
 		//
-		// Preparing counts as active: it holds a carve that is already on chain.
+		// Confirmed counts as active until the deposit is absorbed or recovered.
+		// Its L1 confirmation alone has not raised the in-head balance yet.
+		// Preparing also counts as active: it can hold a carve on L1.
 		// A row whose process died mid-carve is aged out here too, since nothing
 		// else can resolve one — it has no deposit hash for reconciliation to look
 		// for, and it would otherwise block this head's top-ups for good.
 		const claim = await withSerializableSlotRetry(() =>
 			prisma.$transaction(
 				async (tx) => {
-					const active = await tx.hydraTopup.findFirst({
-						where: {
-							hydraLocalParticipantId: localParticipant.id,
-							status: { in: [HydraTopupStatus.Preparing, HydraTopupStatus.Pending] },
-						},
-						orderBy: { createdAt: 'desc' },
-					});
-
-					if (active !== null) {
-						const isStalePreparation =
-							active.status === HydraTopupStatus.Preparing &&
-							Date.now() - active.createdAt.getTime() > PREPARING_STALE_AFTER_MS;
-						if (!isStalePreparation) {
-							return { claimed: false as const, active };
-						}
-						await tx.hydraTopup.updateMany({
-							where: { id: active.id, status: HydraTopupStatus.Preparing },
-							data: { status: HydraTopupStatus.Failed },
-						});
-						logger.warn(`[HydraAPI] Failed a stale preparing top-up ${active.id} so a new one can start`);
-					}
+					// Under the close admission's row lock, taken first so every deposit
+					// writer locks the head before its top-up row: a close that commits
+					// first is seen here, and one that commits after counts this row.
+					await lockOpenHydraHeadForDeposit(tx, head.id);
+					const active = await claimBlockingHydraTopup(tx, localParticipant.id);
+					if (active !== null) return { claimed: false as const, active };
 
 					// Under FOR SHARE on the Host: a pause that commits first is seen here,
 					// and one that commits after counts this row as in flight.
@@ -214,6 +217,7 @@ export async function executeHydraTopup(params: ExecuteHydraTopupParams): Promis
 									? { [params.exact.unit]: params.exact.amount.toString() }
 									: {},
 							status: HydraTopupStatus.Preparing,
+							walletClaimToken,
 						},
 						select: { id: true },
 					});
@@ -224,12 +228,7 @@ export async function executeHydraTopup(params: ExecuteHydraTopupParams): Promis
 		);
 
 		if (!claim.claimed) {
-			throw createHttpError(
-				409,
-				claim.active.status === HydraTopupStatus.Preparing
-					? 'A prior Hydra top-up is still being prepared on L1'
-					: 'A prior Hydra top-up remains pending independent L1 confirmation',
-			);
+			throw createHttpError(409, blockingHydraTopupMessage(claim.active.status));
 		}
 		preparingTopupId = claim.id;
 
@@ -248,6 +247,21 @@ export async function executeHydraTopup(params: ExecuteHydraTopupParams): Promis
 		let walletUtxos = utxos;
 		let commitUtxos;
 		if (params.exact) {
+			// Decided before the carve, so the operator is told in the answer. Only
+			// what cannot work is refused: fees still decide the rest at the carve.
+			const unit = params.exact.unit.toLowerCase();
+			let held = 0n;
+			for (const utxo of utxos) {
+				for (const asset of utxo.output.amount) {
+					if (asset.unit.toLowerCase() === unit) held += BigInt(asset.quantity);
+				}
+			}
+			if (held < params.exact.amount) {
+				throw createHttpError(
+					400,
+					`The wallet holds ${held} ${params.exact.unit} on L1, less than the ${params.exact.amount} requested`,
+				);
+			}
 			let carved;
 			try {
 				carved = await carveExactUtxo({
@@ -256,17 +270,23 @@ export async function executeHydraTopup(params: ExecuteHydraTopupParams): Promis
 					walletAddress: address,
 					unit: params.exact.unit,
 					amount: params.exact.amount,
+					validUntilMs: carveValidUntilMs,
 					network: hotWallet.PaymentSource.network,
 					rpcProviderApiKey,
 					existingUtxos: utxos,
 					// So the row an operator is watching names the transaction that
 					// took their funds, rather than saying only that something is
 					// happening.
-					onCarveSubmitted: async (splitTxHash) => {
+					onCarveSubmitted: async (splitTxHash, splitInvalidHereafterSlot) => {
+						await prisma.hydraTopup.update({
+							where: { id: claim.id, status: HydraTopupStatus.Preparing },
+							data: { splitTxHash, splitInvalidHereafterSlot },
+						});
 						carveTxHash = splitTxHash;
-						await prisma.hydraTopup.update({ where: { id: claim.id }, data: { splitTxHash } });
+						accept();
 					},
 				});
+				carveConfirmed = true;
 			} catch (error) {
 				if (error instanceof HydraPreSplitError) throw createHttpError(502, `Pre-split failed: ${error.message}`);
 				throw error;
@@ -326,12 +346,16 @@ export async function executeHydraTopup(params: ExecuteHydraTopupParams): Promis
 			}
 			throw flowError;
 		}
+		accept();
 
 		const committedLovelace = validatedDraft.committedValue.get('lovelace') ?? 0n;
 		const committedAssets: Record<string, string> = {};
 		for (const [unit, quantity] of validatedDraft.committedValue) {
 			if (unit !== 'lovelace') committedAssets[unit] = quantity.toString();
 		}
+		// A carve may have waited five minutes for L1 confirmation. Refuse a
+		// stale node before binding this signed deposit to a pending reservation.
+		await assertNodeReadyForDeposit(localParticipant.id);
 
 		let submitResult: unknown;
 		let topupId: string;
@@ -350,6 +374,8 @@ export async function executeHydraTopup(params: ExecuteHydraTopupParams): Promis
 					// Promotion succeeded before this callback. Transfer ownership before
 					// submission can throw or race the scheduled reconciliation.
 					walletReleaseTransferred = true;
+					// A slow reservation can outlive even the second health check.
+					await assertNodeReadyForDeposit(localParticipant.id);
 					return await hydraHead.cardanoTransaction(
 						{ type: HydraTransactionType.TxConwayEra, description: '', cborHex: validatedDraft.signedCommitTx },
 						localParticipant.walletId,
@@ -414,13 +440,13 @@ export async function executeHydraTopup(params: ExecuteHydraTopupParams): Promis
 		await recordHeadError(head.id, head.status, HydraErrorType.CommandFailed, error, 'Topup');
 		throw error;
 	} finally {
-		// `holdsWalletLock` gates the release below. The claim now sits inside the
+		// `walletClaimToken` gates the release below. The claim now sits inside the
 		// try, so this runs for a refusal ahead of it and for a
-		// `claimHotWalletForL1` that threw because someone else holds the wallet —
-		// and the release is fenced on the shared `hydra-l1` marker rather than on
-		// this operation, so releasing there would free whichever deposit does.
+		// `claimHotWalletForL1` that threw because someone else holds the wallet.
+		// The release is fenced on this claim's token, so it would no-op there,
+		// but there is no claim to release either.
 		// Held while a deposit of OURS is still unconfirmed on L1: the call returns
-		// on submission, and the inputs it spends read as unspent from Blockfrost
+		// on submission, and the inputs it spends read as unspent from the indexer
 		// until it lands, so a batcher that took the wallet here would build a
 		// second transaction over the same input. `reconcilePendingHydraTopups`
 		// releases it once the deposit confirms or fails.
@@ -453,15 +479,15 @@ export async function executeHydraTopup(params: ExecuteHydraTopupParams): Promis
 		// — can fail with the carve still on its way. Until it settles, the inputs
 		// it spends read as unspent, so handing the wallet back here let the next
 		// batch tick build over them and lose one of the two to `BadInputsUTxO`.
-		// Nothing tracks a carve after this returns, so the lock is left for the
-		// stale-lock sweep, which frees it half an hour later.
+		// A confirmed carve no longer spends unconfirmed inputs. Otherwise its
+		// signed bound expires before the stale-lock sweep can release the claim.
 		if (
-			holdsWalletLock &&
+			walletClaimToken !== null &&
 			(!walletReleaseTransferred || ownsTerminalTransition) &&
-			canReleaseTopupWallet({ outstandingOwnTopup, carveTxHash, depositConfirmed })
+			canReleaseTopupWallet({ outstandingOwnTopup, carveTxHash, carveConfirmed, depositConfirmed })
 		) {
 			try {
-				await releaseHotWalletAfterL1(localParticipant.walletId);
+				await releaseHotWalletAfterL1(localParticipant.walletId, walletClaimToken);
 			} catch (releaseError: unknown) {
 				// Same reason: the sweep frees a lock nobody released, but nothing
 				// recovers an outcome this `finally` overwrote.

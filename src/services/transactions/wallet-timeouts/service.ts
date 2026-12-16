@@ -519,7 +519,7 @@ export async function updateWalletTransactionHash() {
 								// (registry services write txHash atomically with state=*Initiated only
 								// AFTER submitTx returns). Registry txs carry NO invalidHereafter TTL, so
 								// it can still land at any future slot — the usual reason it is still
-								// unconfirmed past the timeout is Blockfrost indexer lag, not a dead tx.
+								// unconfirmed past the timeout is indexer lag, not a dead tx.
 								// Force-failing it here and letting the operator re-create would
 								// double-mint / double-burn when the original lands. Leave it for registry
 								// tx-sync, which polls *Initiated + txHash until the asset appears, then
@@ -624,7 +624,7 @@ export async function updateWalletTransactionHash() {
 		//      or null. The `lockedAt` AND-guard is crucial: without it, a worker that
 		//      JUST created a PendingTransaction (whose `lastCheckedAt` is seeded to now
 		//      by `createPendingTransaction`) but is still inside its build/sign/submit
-		//      window — possibly >1 min on slow Blockfrost / large batches — would be
+		//      window — possibly >1 min on slow provider responses / large batches — would be
 		//      raced by this cron, which would disconnect the PendingTransaction and
 		//      unlock the wallet while the worker is about to write the txHash. A
 		//      second worker picking the wallet up would then collide on the same
@@ -746,7 +746,7 @@ export async function updateWalletTransactionHash() {
 						// on the next batch.
 						//
 						// Delegate to the funding-reconciliation worker's per-row
-						// logic. It queries Blockfrost using `intendedTxHash`,
+						// logic. It queries the Cardano provider using `intendedTxHash`,
 						// promotes intended → txHash on a hit, and only reverts
 						// (disconnect + clear lock + mark RolledBack) once the TTL
 						// has provably elapsed. wallet-timeouts thus becomes the
@@ -871,14 +871,14 @@ export async function updateWalletTransactionHash() {
 						// Without this, the shared Transaction row keeps `txHash` set and
 						// every dependent PaymentRequest / PurchaseRequest / RegistryRequest
 						// stays in `*Initiated` forever. Mesh's `fetchTxInfo` does not
-						// expose `valid_contract`, so go straight to Blockfrost.
+						// expose `valid_contract`, so go straight to the provider.
 						let validContract: boolean | null = null;
 						try {
 							const blockfrost = getBlockfrostInstance(wallet.PaymentSource.network, blockfrostKey);
 							const txDetails = await blockfrost.txs(txHash);
 							validContract = txDetails.valid_contract;
 						} catch (err) {
-							// Don't disconnect / unlock the wallet on transient Blockfrost
+							// Don't disconnect / unlock the wallet on transient provider
 							// failures: once the PendingTransaction is detached we can no
 							// longer re-poll this tx, so a flake here would permanently
 							// strand dependents on a phase-2-failed tx. Bump `lastCheckedAt`
@@ -887,8 +887,8 @@ export async function updateWalletTransactionHash() {
 							//
 							// Escalation: if the tx is older than WALLET_LOCK_TIMEOUT_INTERVAL
 							// (operator-tunable, typically ~30-60 minutes) AND we still cannot
-							// reach blockfrost, log at ERROR so on-call gets paged. We do NOT
-							// auto-propagate phase-2 failure here — blockfrost being down does
+							// reach the provider, log at ERROR so on-call gets paged. We do NOT
+							// auto-propagate phase-2 failure here — a provider outage does
 							// not imply the tx failed; marking dependents as failed when really
 							// we just couldn't verify would mis-route real funds. Operator
 							// must intervene (verify off-platform, then manually advance state).
@@ -948,7 +948,7 @@ export async function updateWalletTransactionHash() {
 							// the propagation transaction because no propagation runs here.
 							//
 							// Fenced on the transaction we read, for the same reason as the
-							// orphan-lock disconnect above: fetchTxInfo is a Blockfrost round trip,
+							// orphan-lock disconnect above: fetchTxInfo is a provider round trip,
 							// and inside it another poller can settle this same tx and free the
 							// wallet, after which a Hydra L1 deposit can claim it (claimHotWalletForL1
 							// needs only pendingTransactionId: null). An unguarded clear by wallet id

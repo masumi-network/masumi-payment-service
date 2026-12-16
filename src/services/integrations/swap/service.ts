@@ -1,3 +1,6 @@
+import createHttpError from 'http-errors';
+import { koiosConfig } from '@/utils/koios/client';
+import { blockfrostOptions } from '@/utils/blockfrost/endpoint';
 import { Lucid, Blockfrost, C } from 'lucid-cardano';
 import { TxBuilderLucidV3 } from '@sundaeswap/core/lucid';
 import { QueryProviderSundaeSwap } from '@sundaeswap/core';
@@ -7,7 +10,7 @@ import { SundaeUtils } from '@sundaeswap/core/utilities';
 import type { IPoolData } from '@sundaeswap/core';
 import { logger } from '@masumi/payment-core/logger';
 import { BlockFrostAPI } from '@blockfrost/blockfrost-js';
-import { type ProjectableLucidLikeUtxo, walletLowBalanceMonitorService } from '@/services/wallets';
+import { walletLowBalanceMonitorService } from '@/services/wallets';
 
 export interface Token {
 	policyId: string;
@@ -55,7 +58,14 @@ export interface SwapParams {
 }
 
 async function initializeLucid(blockfrostApiKey: string): Promise<Lucid> {
-	return await Lucid.new(new Blockfrost('https://cardano-mainnet.blockfrost.io/api/v0', blockfrostApiKey), 'Mainnet');
+	if (koiosConfig(blockfrostApiKey, 'mainnet') && !process.env.BLOCKFROST_BASE_URL_MAINNET?.trim()) {
+		throw createHttpError(503, 'Lucid swaps require a Blockfrost-compatible Mainnet endpoint');
+	}
+	const options = blockfrostOptions(blockfrostApiKey, 'mainnet');
+	return await Lucid.new(
+		new Blockfrost(options.customBackend ?? 'https://cardano-mainnet.blockfrost.io/api/v0', options.projectId),
+		'Mainnet',
+	);
 }
 
 async function getWalletFromMnemonic(
@@ -220,7 +230,7 @@ export async function swapTokens(params: SwapParams, blockfrostApiKey: string): 
 		await walletLowBalanceMonitorService.evaluateProjectedHotWalletById({
 			hotWalletId: params.walletId,
 			walletAddress: wallet.address,
-			walletUtxos: walletUtxos as ProjectableLucidLikeUtxo[],
+			walletUtxos: walletUtxos,
 			unsignedTx,
 			checkSource: 'submission',
 			currentBalanceMap: currentBalanceMap ?? undefined,
@@ -366,7 +376,7 @@ export async function cancelSwapOrder(params: CancelSwapParams, blockfrostApiKey
 		await walletLowBalanceMonitorService.evaluateProjectedHotWalletById({
 			hotWalletId: params.walletId,
 			walletAddress: wallet.address,
-			walletUtxos: walletUtxos as ProjectableLucidLikeUtxo[],
+			walletUtxos: walletUtxos,
 			unsignedTx: txHex,
 			checkSource: 'submission',
 			currentBalanceMap: currentBalanceMap ?? undefined,

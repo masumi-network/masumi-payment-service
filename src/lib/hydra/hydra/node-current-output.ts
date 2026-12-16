@@ -1,6 +1,18 @@
 import { HydraHeadStatus } from '@/generated/prisma/client';
 import type { VerifiedHydraSnapshot } from './snapshot-verification';
 
+/** A live close ahead of history makes the replayed close unsafe to publish. */
+export function readCurrentClosedSnapshot(
+	verified: boolean,
+	replayedClosed: number | undefined,
+	liveClosed: number | undefined,
+): bigint | undefined {
+	if (!verified || replayedClosed === undefined || (liveClosed !== undefined && liveClosed !== replayedClosed)) {
+		return undefined;
+	}
+	return BigInt(replayedClosed);
+}
+
 export function readVerifiedCurrentOutput(
 	verified: boolean,
 	status: HydraHeadStatus,
@@ -34,4 +46,26 @@ export function isVerifiedPendingCommitOutput(
 		return false;
 	}
 	return snapshot.committedOutputs.has(reference);
+}
+
+/**
+ * The verified snapshot a finalized head fanned out, when it is the one the
+ * caller expects. Null on any other session, status or snapshot number.
+ */
+export function readFinalSnapshot(
+	verified: boolean,
+	status: HydraHeadStatus,
+	snapshot: VerifiedHydraSnapshot | undefined,
+	expectedSnapshotNumber: number,
+): VerifiedHydraSnapshot | null {
+	if (
+		!verified ||
+		status !== HydraHeadStatus.Final ||
+		!Number.isSafeInteger(expectedSnapshotNumber) ||
+		expectedSnapshotNumber < 0 ||
+		snapshot?.number !== expectedSnapshotNumber
+	) {
+		return null;
+	}
+	return snapshot;
 }

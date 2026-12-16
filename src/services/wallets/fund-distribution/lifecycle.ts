@@ -200,7 +200,7 @@ export async function reconcileInFlightRequests(): Promise<void> {
 
 export async function confirmSubmittedRequests(): Promise<void> {
 	// Only confirm requests submitted more than one indexing delay ago.
-	// Transactions submitted in the current cycle will not be indexed by Blockfrost yet —
+	// Transactions submitted in the current cycle will not be indexed by the provider yet —
 	// confirming them immediately would incorrectly mark them as Failed.
 	const confirmableAfter = new Date(Date.now() - CONSTANTS.FUND_DISTRIBUTION_CONFIRMATION_DELAY_MS);
 
@@ -256,7 +256,7 @@ export async function confirmSubmittedRequests(): Promise<void> {
 		const network = fundWallet?.PaymentSource.network;
 		if (!rpcKey || !network) continue;
 
-		// Deduplicate by txHash — batched requests share one hash, so one Blockfrost call covers all
+		// Deduplicate by txHash — batched requests share one hash, so one provider call covers all
 		const byTxHash = new Map<string, typeof requests>();
 		for (const req of requests) {
 			if (!req.txHash) continue;
@@ -371,7 +371,7 @@ export async function confirmSubmittedRequests(): Promise<void> {
 			} else if (chainResult === 'not-found') {
 				// Only mark as Failed after the confirmation timeout has elapsed.
 				// Within the window the requests stay Submitted and will be retried next cycle
-				// (Blockfrost indexing can lag, especially on mainnet).
+				// (Chain indexing can lag, especially on mainnet).
 				const submittedAt = txRequests[0]?.updatedAt.getTime() ?? 0;
 				const timedOut = Date.now() - submittedAt > CONSTANTS.FUND_DISTRIBUTION_TX_CONFIRMATION_TIMEOUT_MS;
 

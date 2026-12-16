@@ -12,7 +12,8 @@
  *  - redemption requires a nonce this Host issued, unspent and unexpired;
  *  - the redeemer's signature must verify against the wallet it names before
  *    the nonce is spent, so a forged or malformed body cannot burn an invite;
- *  - requests are limited per source and in total before any body is read;
+ *  - requests are limited per source and in total; past either limit, only a
+ *    redemption of an open invite is still served;
  *  - bodies are capped and connection timeouts are short.
  *
  * The payment service verifies the same signature again when it adopts the
@@ -22,6 +23,7 @@
 
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { isIP } from 'node:net';
+import { constantTimeEquals } from './auth.js';
 import type { ExchangeStore } from '../registry/exchange-store.js';
 import {
 	isExchangeMaterial,
@@ -30,6 +32,7 @@ import {
 	type ExchangeSignature,
 } from '../registry/exchange-types.js';
 import type { PeerTargetCheck } from '../peer-target-policy.js';
+import { PeerResolverUnavailableError } from '../peer-dns.js';
 import type { SupervisorLogger } from '../supervisor/supervisor.js';
 
 /** Smaller than the control plane's: an invite is a few hundred bytes. */
@@ -38,19 +41,31 @@ const DEFAULT_MAX_IN_FLIGHT = 16;
 const DEFAULT_MAX_BODY_READERS = 32;
 const DEFAULT_MAX_BODY_READERS_PER_SOURCE = 4;
 const DEFAULT_BODY_TIMEOUT_MS = 5_000;
+/** Leave room for getaddrinfo to finish, while freeing Exchange capacity promptly. */
+const DEFAULT_PEER_CHECK_TIMEOUT_MS = 2_000;
+/**
+ * Body deadline for a request past the shared budget. A redemption is a few
+ * hundred bytes and arrives at once, so this costs a real redeemer nothing,
+ * but a slow body past the budget frees its reader five times sooner. Holding
+ * every reader then takes several times more sources.
+ */
+const OVER_BUDGET_BODY_TIMEOUT_MS = 1_000;
 const DEFAULT_REQUESTS_PER_MINUTE = 120;
 
 /**
- * One budget for every source together, spent before any body is read.
+ * One budget for every source together, spent before any body is read. Once it
+ * is spent, a request is still read but served only if it redeems an open
+ * invite, so junk traffic cannot lock the real counterparty out.
  *
  * The per-source limit stops one caller from starving another, but a flood from
  * many addresses passes it: each address stays under its own limit. This cap
  * bounds what the whole plane admits per minute, whatever the address count.
  *
- * Sized from what legitimate traffic can be. A redemption is one POST with no
- * client retry (`postRedemption` in the payment service), and every invite
- * reserves one node slot, 32 by default (`HYDRA_HOST_PEER_PORT_COUNT`). So
- * even every outstanding invite redeemed in the same minute is 32 requests.
+ * Sized from what legitimate traffic can be. A redemption is one POST, retried
+ * at most three times and only on 503 (`attemptRedemption` in the payment
+ * service), and every invite reserves one node slot, 32 by default
+ * (`HYDRA_HOST_PEER_PORT_COUNT`). So even every outstanding invite redeemed in
+ * the same minute is 128 requests at most.
  * Twice the per-source limit leaves that peak a wide margin, and one source
  * at its own limit still leaves half the budget for everyone else.
  */
@@ -65,10 +80,8 @@ const DEFAULT_TOTAL_REQUESTS_PER_MINUTE = 2 * DEFAULT_REQUESTS_PER_MINUTE;
  * holding an IPv6 /64 can present a fresh address per connection, so an
  * uncapped map grows with the flood rather than bounding it.
  *
- * Past the cap, further sources share one bucket. A flood stays limited, and a
- * genuine counterparty arriving during one is throttled rather than refused:
- * redemption is a single POST, and the shared bucket still allows the same
- * per-minute budget.
+ * Past the cap, further sources share one bucket. A flood stays limited, while
+ * an open invite can still be redeemed after that bucket reaches its limit.
  */
 const MAX_TRACKED_SOURCES = 10_000;
 
@@ -90,6 +103,15 @@ const MAX_TRACKED_SOURCES = 10_000;
  * of resetting it.
  */
 const MAX_DISCLOSED_REDEEM_FAILURES = 3;
+/** A maintenance pause lasts minutes, so a redeemer has no reason to retry sooner. */
+const STOPPED_NODE_RETRY_AFTER_SECONDS = 60;
+/**
+ * The code on every 503 this plane sends. Each one comes before the nonce is
+ * touched, and a gateway in front of the plane can send a 503 after a
+ * redemption landed, so the redeemer trusts a 503 only when it carries this
+ * code (`HOST_REFUSAL_CODES` in the payment service's exchange client).
+ */
+const HOST_UNAVAILABLE_CODE = 'host-unavailable';
 
 /** Not a possible `remoteAddress`, so it cannot collide with a real source. */
 export const OVERFLOW_SOURCE = '\u0000overflow';
@@ -186,6 +208,21 @@ export type ExchangeDeps = {
 	 * be configured.
 	 */
 	checkPeerTarget: PeerTargetCheck;
+	/**
+	 * Whether the operator stopped the node this invite reserved, as a pause
+	 * for maintenance does.
+	 *
+	 * Checked before the nonce is spent. A redemption now would configure a node
+	 * the operator expects to stay down, so it is refused as busy and the invite
+	 * stays open for a retry after the node is started again.
+	 */
+	isNodeStopped: (hostNodeId: string) => Promise<boolean>;
+	/**
+	 * Why this Host takes no new heads, or null (`../ledger-params.ts`). A
+	 * redemption always configures a node that has no head yet, so it is refused
+	 * as busy before the nonce is spent, and the invite stays open.
+	 */
+	ledgerParamsRefusal?: string | null;
 	/** Read X-Forwarded-For only when a trusted HTTP proxy is the sole caller. */
 	trustProxy?: boolean;
 	/** Test/deployment tuning. Defaults protect a small single-host process. */
@@ -197,12 +234,55 @@ export type ExchangeDeps = {
 		maxBodyReaders?: number;
 		maxBodyReadersPerSource?: number;
 		bodyTimeoutMs?: number;
+		peerCheckTimeoutMs?: number;
 	};
 };
 
 function send(response: ServerResponse, status: number, body: unknown): void {
 	response.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
 	response.end(JSON.stringify(body ?? null));
+}
+
+type PeerCheckResult =
+	| { kind: 'checked'; rejection: string | null }
+	| { kind: 'timeout' }
+	| { kind: 'closed' }
+	| { kind: 'unavailable' };
+
+async function checkPeerWithDeadline(
+	checkPeerTarget: PeerTargetCheck,
+	advertise: string,
+	owner: string,
+	response: ServerResponse,
+	timeoutMs: number,
+): Promise<PeerCheckResult> {
+	if (response.destroyed) return { kind: 'closed' };
+	const controller = new AbortController();
+	let stop!: (result: PeerCheckResult) => void;
+	const stopped = new Promise<PeerCheckResult>((resolve) => (stop = resolve));
+	const onClose = () => {
+		stop({ kind: 'closed' });
+		controller.abort();
+	};
+	const timer = setTimeout(() => {
+		stop({ kind: 'timeout' });
+		controller.abort();
+	}, timeoutMs);
+	response.once('close', onClose);
+	try {
+		return await Promise.race([
+			Promise.resolve()
+				.then(async () => await checkPeerTarget(advertise, controller.signal, owner))
+				.then((rejection): PeerCheckResult => ({ kind: 'checked', rejection })),
+			stopped,
+		]);
+	} catch (error) {
+		if (error instanceof PeerResolverUnavailableError) return { kind: 'unavailable' };
+		throw error;
+	} finally {
+		clearTimeout(timer);
+		response.off('close', onClose);
+	}
 }
 
 async function readBody(request: IncomingMessage, timeoutMs: number): Promise<unknown> {
@@ -247,7 +327,7 @@ function readRedeemBody(body: unknown): RedeemBody | null {
 }
 
 export function createExchangePlane(deps: ExchangeDeps): Server {
-	const { store, logger, onRedeemed, verifyRedemption, checkPeerTarget } = deps;
+	const { store, logger, onRedeemed, verifyRedemption, checkPeerTarget, isNodeStopped, ledgerParamsRefusal } = deps;
 	const maxInFlight = deps.limits?.maxInFlight ?? DEFAULT_MAX_IN_FLIGHT;
 	const requestsPerMinute = deps.limits?.requestsPerMinute ?? DEFAULT_REQUESTS_PER_MINUTE;
 	const totalRequestsPerMinute = deps.limits?.totalRequestsPerMinute ?? DEFAULT_TOTAL_REQUESTS_PER_MINUTE;
@@ -255,7 +335,9 @@ export function createExchangePlane(deps: ExchangeDeps): Server {
 	const maxBodyReaders = deps.limits?.maxBodyReaders ?? DEFAULT_MAX_BODY_READERS;
 	const maxBodyReadersPerSource = deps.limits?.maxBodyReadersPerSource ?? DEFAULT_MAX_BODY_READERS_PER_SOURCE;
 	const bodyTimeoutMs = deps.limits?.bodyTimeoutMs ?? DEFAULT_BODY_TIMEOUT_MS;
+	const peerCheckTimeoutMs = deps.limits?.peerCheckTimeoutMs ?? DEFAULT_PEER_CHECK_TIMEOUT_MS;
 	let inFlight = 0;
+	const checkingNonces = new Set<string>();
 	let bodyReaders = 0;
 	const bodyReadersBySource = new Map<string, number>();
 	// Per source rather than one shared counter: a single abusive caller must not
@@ -303,16 +385,14 @@ export function createExchangePlane(deps: ExchangeDeps): Server {
 		const source = rateLimitKey(rateLimitSource(remote), requestsInWindow, maxTrackedSources);
 		const seen = (requestsInWindow.get(source) ?? 0) + 1;
 		requestsInWindow.set(source, seen);
-		// Per source first, so requests one source has no budget for never spend
-		// the shared budget: one caller alone cannot exhaust it.
-		if (seen > requestsPerMinute || admittedInWindow >= totalRequestsPerMinute) {
-			response.setHeader('Retry-After', '60');
-			send(response, 429, { error: 'too many requests' });
-			return;
-		}
-		admittedInWindow += 1;
+		// A load balancer can group several clients under one source address.
+		// Past either limit, admit only redemption of an open invite. Body-reader
+		// caps bound that extra work. A source past its own limit does not spend
+		// the shared budget, so one caller cannot exhaust it alone.
+		const overBudget = seen > requestsPerMinute || admittedInWindow >= totalRequestsPerMinute;
+		if (!overBudget) admittedInWindow += 1;
 
-		void handle(request, response, source, pathname).catch((error: unknown) => {
+		void handle(request, response, source, pathname, overBudget).catch((error: unknown) => {
 			// Never echo the message: this is an unauthenticated surface and the
 			// error text can describe internal state.
 			logger.error(`[exchange] ${(error as Error).message}`);
@@ -331,14 +411,19 @@ export function createExchangePlane(deps: ExchangeDeps): Server {
 		response: ServerResponse,
 		source: string,
 		pathname: string,
+		overBudget: boolean,
 	): Promise<void> {
+		if (overBudget && (request.method !== 'POST' || pathname !== '/exchange/redeem')) {
+			refuseOverBudget(response);
+			return;
+		}
 		if (request.method !== 'POST') {
 			send(response, 405, { error: 'method not allowed' });
 			return;
 		}
 
 		if (pathname === '/exchange/redeem') {
-			await handleRedeem(request, response, source);
+			await handleRedeem(request, response, source, overBudget);
 			return;
 		}
 		// Anything else, including every control-plane path, is simply absent
@@ -346,19 +431,32 @@ export function createExchangePlane(deps: ExchangeDeps): Server {
 		send(response, 404, { error: 'not found' });
 	}
 
-	async function handleRedeem(request: IncomingMessage, response: ServerResponse, source: string): Promise<void> {
+	async function handleRedeem(
+		request: IncomingMessage,
+		response: ServerResponse,
+		source: string,
+		overBudget: boolean,
+	): Promise<void> {
 		const sourceReaders = bodyReadersBySource.get(source) ?? 0;
 		if (bodyReaders >= maxBodyReaders || sourceReaders >= maxBodyReadersPerSource) {
 			response.setHeader('Connection', 'close');
 			response.setHeader('Retry-After', '1');
-			send(response, 503, { error: 'exchange is busy' });
+			send(response, 503, { error: 'exchange is busy', code: HOST_UNAVAILABLE_CODE });
 			return;
 		}
 		bodyReaders += 1;
 		bodyReadersBySource.set(source, sourceReaders + 1);
 		let body: RedeemBody | null;
 		try {
-			body = readRedeemBody(await readBody(request, bodyTimeoutMs));
+			body = readRedeemBody(
+				await readBody(request, overBudget ? Math.min(bodyTimeoutMs, OVER_BUDGET_BODY_TIMEOUT_MS) : bodyTimeoutMs),
+			);
+		} catch (error) {
+			// Past the budget every refusal is the same 429, including a body that
+			// is not JSON or is too large; within budget handle()'s catch sends 400.
+			if (!overBudget) throw error;
+			if (!response.destroyed) refuseOverBudget(response);
+			return;
 		} finally {
 			bodyReaders -= 1;
 			const remaining = (bodyReadersBySource.get(source) ?? 1) - 1;
@@ -366,21 +464,33 @@ export function createExchangePlane(deps: ExchangeDeps): Server {
 			else bodyReadersBySource.set(source, remaining);
 		}
 		if (body === null || !isExchangeMaterial(body.redeemer) || !isExchangeSignature(body.signature)) {
-			send(response, 400, { error: 'malformed redemption' });
+			if (overBudget) refuseOverBudget(response);
+			else send(response, 400, { error: 'malformed redemption' });
 			return;
 		}
 
 		if (inFlight >= maxInFlight) {
 			response.setHeader('Retry-After', '1');
-			send(response, 503, { error: 'exchange is busy' });
+			send(response, 503, { error: 'exchange is busy', code: HOST_UNAVAILABLE_CODE });
 			return;
 		}
 		inFlight += 1;
 		try {
+			// Past either budget, only an open invite can reach the costly
+			// signature check. All other nonces receive the same refusal.
+			if (overBudget && !(await isOpenInvite(body.nonce))) {
+				refuseOverBudget(response);
+				return;
+			}
 			// Before the store, not after: a refused signature must leave the nonce
-			// open for the real redeemer. Says nothing about whether the nonce
-			// exists, so it is not counted toward the disclosure budget below.
+			// open for the real redeemer. Within budget, the 401 does not depend
+			// on whether the nonce exists. Past budget, a bad signature receives
+			// the same 429 as an unknown, spent or expired nonce.
 			if (!(await verifyRedemption(body.nonce, body.redeemer, body.signature))) {
+				if (overBudget) {
+					refuseOverBudget(response);
+					return;
+				}
 				logger.warn('[exchange] redemption refused (401 signature does not verify)');
 				send(response, 401, { error: 'signature does not verify' });
 				return;
@@ -392,9 +502,58 @@ export function createExchangePlane(deps: ExchangeDeps): Server {
 			// can dial it.
 			const pending = (await store.listInvites()).find((invite) => invite.nonce === body.nonce);
 			if (pending !== undefined && pending.redeemedAt === null) {
-				const peerRejection = await checkPeerTarget(body.redeemer.advertise);
-				if (peerRejection !== null) {
-					logger.warn(`[exchange] redemption refused (400 ${peerRejection})`);
+				// An expired invite is left to the store, which answers 410. A stop
+				// that lands after this check still holds: peer setup never changes
+				// the desired state, so the node stays down until started.
+				// The reason stays in the log: it names a file path on this Host.
+				if (pending.expiresAt > Date.now() && ledgerParamsRefusal) {
+					logger.warn(`[exchange] redemption refused (503 ${ledgerParamsRefusal})`);
+					response.setHeader('Retry-After', String(STOPPED_NODE_RETRY_AFTER_SECONDS));
+					send(response, 503, { error: 'this host is not taking new heads; retry later', code: HOST_UNAVAILABLE_CODE });
+					return;
+				}
+				if (pending.expiresAt > Date.now() && (await isNodeStopped(pending.hostNodeId))) {
+					logger.warn('[exchange] redemption refused (503 reserved node is stopped)');
+					response.setHeader('Retry-After', String(STOPPED_NODE_RETRY_AFTER_SECONDS));
+					send(response, 503, { error: 'the reserved node is stopped; retry later', code: HOST_UNAVAILABLE_CODE });
+					return;
+				}
+				// One signed invite must not occupy every in-flight slot while its
+				// getaddrinfo call stalls. The underlying lookup remains capped until
+				// it settles, even after this request times out or disconnects.
+				if (checkingNonces.has(body.nonce)) {
+					response.setHeader('Retry-After', '1');
+					send(response, 503, { error: 'exchange is busy', code: HOST_UNAVAILABLE_CODE });
+					return;
+				}
+				checkingNonces.add(body.nonce);
+				let peerCheck: PeerCheckResult;
+				try {
+					peerCheck = await checkPeerWithDeadline(
+						checkPeerTarget,
+						body.redeemer.advertise,
+						body.nonce,
+						response,
+						peerCheckTimeoutMs,
+					);
+				} finally {
+					checkingNonces.delete(body.nonce);
+				}
+				if (peerCheck.kind === 'closed') return;
+				if (peerCheck.kind === 'timeout' || peerCheck.kind === 'unavailable') {
+					logger.warn('[exchange] redemption refused (503 peer address check temporarily unavailable)');
+					response.setHeader('Retry-After', '1');
+					send(response, 503, {
+						error:
+							peerCheck.kind === 'timeout'
+								? 'peer address check timed out; retry later'
+								: 'peer address check temporarily unavailable; retry later',
+						code: HOST_UNAVAILABLE_CODE,
+					});
+					return;
+				}
+				if (peerCheck.rejection !== null) {
+					logger.warn(`[exchange] redemption refused (400 ${peerCheck.rejection})`);
 					send(response, 400, { error: 'peer address is not allowed' });
 					return;
 				}
@@ -410,7 +569,12 @@ export function createExchangePlane(deps: ExchangeDeps): Server {
 					send(response, 404, { error: 'no such invite' });
 					return;
 				}
-				send(response, result.status, { error: result.reason });
+				// The code rides next to the reason, never alone: past the budget above both
+				// are withheld together, so a masked answer still reads as an unknown nonce.
+				send(response, result.status, {
+					error: result.reason,
+					...(result.code === undefined ? {} : { code: result.code }),
+				});
 				return;
 			}
 
@@ -432,4 +596,23 @@ export function createExchangePlane(deps: ExchangeDeps): Server {
 			inFlight -= 1;
 		}
 	}
+
+	/**
+	 * Scans every invite with a constant-time compare and no early exit, so the
+	 * time taken does not depend on where, or whether, the nonce matches.
+	 */
+	async function isOpenInvite(nonce: string): Promise<boolean> {
+		const now = Date.now();
+		let open = false;
+		for (const invite of await store.listInvites()) {
+			const matches = constantTimeEquals(invite.nonce, nonce);
+			open = (matches && invite.redeemedAt === null && invite.expiresAt > now) || open;
+		}
+		return open;
+	}
+}
+
+function refuseOverBudget(response: ServerResponse): void {
+	response.setHeader('Retry-After', '60');
+	send(response, 429, { error: 'too many requests' });
 }

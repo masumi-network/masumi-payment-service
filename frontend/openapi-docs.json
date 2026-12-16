@@ -741,6 +741,12 @@
                                 "type": "string",
                                 "nullable": true,
                                 "description": "SHA256 hash of the result to be submitted (hex string). Null if not applicable"
+                            },
+                            "manualActionAcknowledgedAt": {
+                                "type": "string",
+                                "nullable": true,
+                                "format": "date-time",
+                                "description": "When an operator acknowledged this action and hid it from Needs Action. Null if not acknowledged. Omitted by endpoints that do not load it"
                             }
                         },
                         "required": [
@@ -1459,6 +1465,12 @@
                                 "type": "string",
                                 "nullable": true,
                                 "description": "Additional details about the error, if any"
+                            },
+                            "manualActionAcknowledgedAt": {
+                                "type": "string",
+                                "nullable": true,
+                                "format": "date-time",
+                                "description": "When an operator acknowledged this action and hid it from Needs Action. Null if not acknowledged. Omitted by endpoints that do not load it"
                             }
                         },
                         "required": [
@@ -4857,14 +4869,14 @@
                         "properties": {
                             "rpcProviderApiKey": {
                                 "type": "string",
-                                "description": "The RPC provider API key (e.g., Blockfrost project ID). Operator secret: only returned to keys with admin access, omitted for Read/ReadAndPay keys."
+                                "description": "The RPC project ID or network marker. Operator secret: only returned to keys with admin access, omitted for Read/ReadAndPay keys."
                             },
                             "rpcProvider": {
                                 "type": "string",
                                 "enum": [
                                     "Blockfrost"
                                 ],
-                                "description": "The RPC provider type (e.g., Blockfrost)"
+                                "description": "Legacy RPC type. The server selects the provider per network."
                             }
                         },
                         "required": [
@@ -6439,7 +6451,8 @@
                     },
                     "lastHealthError": {
                         "type": "string",
-                        "nullable": true
+                        "nullable": true,
+                        "description": "Why the last probe failed: one failed check per line. Null when it passed"
                     },
                     "participantCount": {
                         "type": "number"
@@ -6533,6 +6546,7 @@
                                                 "Open",
                                                 "Closed",
                                                 "FanoutPossible",
+                                                "FanningOut",
                                                 "Final"
                                             ]
                                         },
@@ -6730,6 +6744,7 @@
                             "Open",
                             "Closed",
                             "FanoutPossible",
+                            "FanningOut",
                             "Final"
                         ]
                     },
@@ -6788,6 +6803,20 @@
                     "fanoutTxHash": {
                         "type": "string",
                         "nullable": true
+                    },
+                    "retiredAt": {
+                        "type": "string",
+                        "nullable": true,
+                        "description": "When an operator retired this head because it cannot reach Final"
+                    },
+                    "retiredReason": {
+                        "type": "string",
+                        "nullable": true
+                    },
+                    "retiredHeadOutputTxHash": {
+                        "type": "string",
+                        "nullable": true,
+                        "description": "L1 tx holding the head output at retirement"
                     },
                     "Invite": {
                         "type": "object",
@@ -7010,7 +7039,10 @@
                     "reconciliationStalledSince",
                     "initTxHash",
                     "closeTxHash",
-                    "fanoutTxHash"
+                    "fanoutTxHash",
+                    "retiredAt",
+                    "retiredReason",
+                    "retiredHeadOutputTxHash"
                 ]
             },
             "HydraHostPauseState": {
@@ -7132,7 +7164,8 @@
                             "Unknown",
                             "Healthy",
                             "Low"
-                        ]
+                        ],
+                        "description": "Last evaluated state. A Low rule stays Low on a reading the history replay has not checked, so lastKnownAmount can be at or above the threshold while it is Low."
                     },
                     "lastKnownAmount": {
                         "type": "string",
@@ -7232,6 +7265,7 @@
                                     "Open",
                                     "Closed",
                                     "FanoutPossible",
+                                    "FanningOut",
                                     "Final"
                                 ]
                             }
@@ -7576,7 +7610,7 @@
                         "type": "string",
                         "nullable": true,
                         "format": "date-time",
-                        "description": "Set once successfully applied or canonically confirmed rolled back. Rows are retained for audit"
+                        "description": "Set once successfully applied or canonically confirmed rolled back. Resolved rows are deleted after TX_SYNC_QUARANTINE_RETENTION_DAYS (0 keeps them)"
                     },
                     "needsOperator": {
                         "type": "boolean",
@@ -9255,7 +9289,8 @@
                                                 "amount"
                                             ]
                                         },
-                                        "description": "The credits allowed to be used by the API key. Only relevant if usageLimited is true. "
+                                        "default": [],
+                                        "description": "The credits allowed to be used by the API key when usageLimited is true. Omitted defaults to an empty array (read-only keys). Pay-enabled usage-limited keys must supply at least one entry."
                                     },
                                     "NetworkLimit": {
                                         "type": "array",
@@ -9356,9 +9391,6 @@
                                         "description": "Managed EVM wallet IDs to scope this API key to. Only applied when x402WalletScopeEnabled is true; the key also always reaches wallets it created itself."
                                     }
                                 },
-                                "required": [
-                                    "UsageCredits"
-                                ],
                                 "example": {
                                     "usageLimited": "true",
                                     "UsageCredits": [
@@ -10928,10 +10960,10 @@
                     {
                         "schema": {
                             "type": "string",
-                            "description": "When true, only returns payments that require manual resolution: the next action is WaitingForManualAction or an error was recorded on it"
+                            "description": "When true, only returns payments that require manual resolution: the next action is WaitingForManualAction or an error was recorded on it. Rows acknowledged via acknowledge-manual-action are left out until the action or the error changes"
                         },
                         "required": false,
-                        "description": "When true, only returns payments that require manual resolution: the next action is WaitingForManualAction or an error was recorded on it",
+                        "description": "When true, only returns payments that require manual resolution: the next action is WaitingForManualAction or an error was recorded on it. Rows acknowledged via acknowledge-manual-action are left out until the action or the error changes",
                         "name": "filterNeedsManualAction",
                         "in": "query"
                     },
@@ -11462,6 +11494,12 @@
                                                             "type": "string",
                                                             "nullable": true,
                                                             "description": "SHA256 hash of the result to be submitted (hex string). Null if not applicable"
+                                                        },
+                                                        "manualActionAcknowledgedAt": {
+                                                            "type": "string",
+                                                            "nullable": true,
+                                                            "format": "date-time",
+                                                            "description": "When an operator acknowledged this action and hid it from Needs Action. Null if not acknowledged. Omitted by endpoints that do not load it"
                                                         }
                                                     },
                                                     "required": [
@@ -12331,10 +12369,10 @@
                     {
                         "schema": {
                             "type": "string",
-                            "description": "When true, only counts payments that require manual resolution: the next action is WaitingForManualAction or an error was recorded on it"
+                            "description": "When true, only counts payments that require manual resolution: the next action is WaitingForManualAction or an error was recorded on it. Rows acknowledged via acknowledge-manual-action are left out until the action or the error changes"
                         },
                         "required": false,
-                        "description": "When true, only counts payments that require manual resolution: the next action is WaitingForManualAction or an error was recorded on it",
+                        "description": "When true, only counts payments that require manual resolution: the next action is WaitingForManualAction or an error was recorded on it. Rows acknowledged via acknowledge-manual-action are left out until the action or the error changes",
                         "name": "filterNeedsManualAction",
                         "in": "query"
                     },
@@ -12479,10 +12517,10 @@
                     {
                         "schema": {
                             "type": "string",
-                            "description": "When true, only counts purchases that require manual resolution: the next action is WaitingForManualAction or an error was recorded on it"
+                            "description": "When true, only counts purchases that require manual resolution: the next action is WaitingForManualAction or an error was recorded on it. Rows acknowledged via acknowledge-manual-action are left out until the action or the error changes"
                         },
                         "required": false,
-                        "description": "When true, only counts purchases that require manual resolution: the next action is WaitingForManualAction or an error was recorded on it",
+                        "description": "When true, only counts purchases that require manual resolution: the next action is WaitingForManualAction or an error was recorded on it. Rows acknowledged via acknowledge-manual-action are left out until the action or the error changes",
                         "name": "filterNeedsManualAction",
                         "in": "query"
                     },
@@ -13068,6 +13106,12 @@
                                                             "type": "string",
                                                             "nullable": true,
                                                             "description": "SHA256 hash of the result to be submitted (hex string). Null if not applicable"
+                                                        },
+                                                        "manualActionAcknowledgedAt": {
+                                                            "type": "string",
+                                                            "nullable": true,
+                                                            "format": "date-time",
+                                                            "description": "When an operator acknowledged this action and hid it from Needs Action. Null if not acknowledged. Omitted by endpoints that do not load it"
                                                         }
                                                     },
                                                     "required": [
@@ -13717,6 +13761,12 @@
                                                             "type": "string",
                                                             "nullable": true,
                                                             "description": "SHA256 hash of the result to be submitted (hex string). Null if not applicable"
+                                                        },
+                                                        "manualActionAcknowledgedAt": {
+                                                            "type": "string",
+                                                            "nullable": true,
+                                                            "format": "date-time",
+                                                            "description": "When an operator acknowledged this action and hid it from Needs Action. Null if not acknowledged. Omitted by endpoints that do not load it"
                                                         }
                                                     },
                                                     "required": [
@@ -14393,6 +14443,12 @@
                                                             "type": "string",
                                                             "nullable": true,
                                                             "description": "SHA256 hash of the result to be submitted (hex string). Null if not applicable"
+                                                        },
+                                                        "manualActionAcknowledgedAt": {
+                                                            "type": "string",
+                                                            "nullable": true,
+                                                            "format": "date-time",
+                                                            "description": "When an operator acknowledged this action and hid it from Needs Action. Null if not acknowledged. Omitted by endpoints that do not load it"
                                                         }
                                                     },
                                                     "required": [
@@ -15087,6 +15143,12 @@
                                                             "type": "string",
                                                             "nullable": true,
                                                             "description": "Additional details about the error, if any"
+                                                        },
+                                                        "manualActionAcknowledgedAt": {
+                                                            "type": "string",
+                                                            "nullable": true,
+                                                            "format": "date-time",
+                                                            "description": "When an operator acknowledged this action and hid it from Needs Action. Null if not acknowledged. Omitted by endpoints that do not load it"
                                                         }
                                                     },
                                                     "required": [
@@ -17451,10 +17513,10 @@
                     {
                         "schema": {
                             "type": "string",
-                            "description": "When true, only returns purchases that require manual resolution: the next action is WaitingForManualAction or an error was recorded on it"
+                            "description": "When true, only returns purchases that require manual resolution: the next action is WaitingForManualAction or an error was recorded on it. Rows acknowledged via acknowledge-manual-action are left out until the action or the error changes"
                         },
                         "required": false,
-                        "description": "When true, only returns purchases that require manual resolution: the next action is WaitingForManualAction or an error was recorded on it",
+                        "description": "When true, only returns purchases that require manual resolution: the next action is WaitingForManualAction or an error was recorded on it. Rows acknowledged via acknowledge-manual-action are left out until the action or the error changes",
                         "name": "filterNeedsManualAction",
                         "in": "query"
                     },
@@ -17975,6 +18037,12 @@
                                                             "type": "string",
                                                             "nullable": true,
                                                             "description": "Additional details about the error, if any"
+                                                        },
+                                                        "manualActionAcknowledgedAt": {
+                                                            "type": "string",
+                                                            "nullable": true,
+                                                            "format": "date-time",
+                                                            "description": "When an operator acknowledged this action and hid it from Needs Action. Null if not acknowledged. Omitted by endpoints that do not load it"
                                                         }
                                                     },
                                                     "required": [
@@ -18579,6 +18647,12 @@
                                                             "type": "string",
                                                             "nullable": true,
                                                             "description": "Additional details about the error, if any"
+                                                        },
+                                                        "manualActionAcknowledgedAt": {
+                                                            "type": "string",
+                                                            "nullable": true,
+                                                            "format": "date-time",
+                                                            "description": "When an operator acknowledged this action and hid it from Needs Action. Null if not acknowledged. Omitted by endpoints that do not load it"
                                                         }
                                                     },
                                                     "required": [
@@ -19769,6 +19843,12 @@
                                                             "type": "string",
                                                             "nullable": true,
                                                             "description": "Additional details about the error, if any"
+                                                        },
+                                                        "manualActionAcknowledgedAt": {
+                                                            "type": "string",
+                                                            "nullable": true,
+                                                            "format": "date-time",
+                                                            "description": "When an operator acknowledged this action and hid it from Needs Action. Null if not acknowledged. Omitted by endpoints that do not load it"
                                                         }
                                                     },
                                                     "required": [
@@ -20414,6 +20494,12 @@
                                                             "type": "string",
                                                             "nullable": true,
                                                             "description": "Additional details about the error, if any"
+                                                        },
+                                                        "manualActionAcknowledgedAt": {
+                                                            "type": "string",
+                                                            "nullable": true,
+                                                            "format": "date-time",
+                                                            "description": "When an operator acknowledged this action and hid it from Needs Action. Null if not acknowledged. Omitted by endpoints that do not load it"
                                                         }
                                                     },
                                                     "required": [
@@ -24049,11 +24135,25 @@
                         "schema": {
                             "type": "string",
                             "maxLength": 250,
-                            "description": "Used to paginate through the payment sources"
+                            "description": "Used to paginate through the payment sources. Omit whenever filterNetwork changes so pagination restarts for the new filter."
                         },
                         "required": false,
-                        "description": "Used to paginate through the payment sources",
+                        "description": "Used to paginate through the payment sources. Omit whenever filterNetwork changes so pagination restarts for the new filter.",
                         "name": "cursorId",
+                        "in": "query"
+                    },
+                    {
+                        "schema": {
+                            "type": "string",
+                            "enum": [
+                                "Preprod",
+                                "Mainnet"
+                            ],
+                            "description": "When set, return only payment sources on this network. Must be allowed by the API key network limit; omitted keeps all permitted networks. Changing this value requires omitting cursorId on the next request."
+                        },
+                        "required": false,
+                        "description": "When set, return only payment sources on this network. Must be allowed by the API key network limit; omitted keeps all permitted networks. Changing this value requires omitting cursorId on the next request.",
+                        "name": "filterNetwork",
                         "in": "query"
                     }
                 ],
@@ -24305,7 +24405,7 @@
                                             "rpcProviderApiKey": {
                                                 "type": "string",
                                                 "maxLength": 250,
-                                                "description": "The rpc provider (blockfrost) api key to be used for the payment source"
+                                                "description": "Project ID or network marker matching the server configuration, for example preprod:koios or mainnet:iagon."
                                             },
                                             "rpcProvider": {
                                                 "type": "string",
@@ -24577,7 +24677,7 @@
                                             "rpcProviderApiKey": {
                                                 "type": "string",
                                                 "maxLength": 250,
-                                                "description": "The rpc provider (blockfrost) api key to be used for the payment source"
+                                                "description": "Project ID or network marker matching the server configuration, for example preprod:koios or mainnet:iagon."
                                             },
                                             "rpcProvider": {
                                                 "type": "string",
@@ -25135,8 +25235,8 @@
         },
         "/rpc-api-keys": {
             "get": {
-                "description": "Gets rpc api keys, currently only blockfrost is supported (internal)",
-                "summary": "List Blockfrost API keys. (admin access required)",
+                "description": "Lists stored source keys and network markers. Provider credentials configured through environment variables are excluded.",
+                "summary": "List RPC source keys (admin access required)",
                 "tags": [
                     "rpc-api-keys"
                 ],
@@ -25174,7 +25274,7 @@
                 ],
                 "responses": {
                     "200": {
-                        "description": "Blockfrost keys",
+                        "description": "RPC source keys",
                         "content": {
                             "application/json": {
                                 "schema": {
@@ -25213,7 +25313,7 @@
                                                 {
                                                     "network": "Preprod",
                                                     "id": "unique_cuid_v2",
-                                                    "rpcProviderApiKey": "blockfrost_api_key",
+                                                    "rpcProviderApiKey": "preprod:koios",
                                                     "rpcProvider": "Blockfrost",
                                                     "createdAt": "1970-01-20T20:00:36.260Z",
                                                     "updatedAt": "1970-01-20T20:00:36.260Z"
@@ -26649,7 +26749,10 @@
                                                                         "X402_PAYMENT_FAILED",
                                                                         "X402_WALLET_LOW_BALANCE",
                                                                         "HYDRA_HEAD_LOW_BALANCE",
-                                                                        "HYDRA_HEAD_SNAPSHOT_ROUND_STUCK"
+                                                                        "HYDRA_HEAD_SNAPSHOT_ROUND_STUCK",
+                                                                        "HYDRA_HEAD_POST_TX_FAILED",
+                                                                        "HYDRA_HEAD_CONTEST_MISSING",
+                                                                        "HYDRA_HEAD_CONTEST_WATCH_ALERT"
                                                                     ]
                                                                 }
                                                             },
@@ -26828,11 +26931,14 @@
                                                 "X402_PAYMENT_FAILED",
                                                 "X402_WALLET_LOW_BALANCE",
                                                 "HYDRA_HEAD_LOW_BALANCE",
-                                                "HYDRA_HEAD_SNAPSHOT_ROUND_STUCK"
+                                                "HYDRA_HEAD_SNAPSHOT_ROUND_STUCK",
+                                                "HYDRA_HEAD_POST_TX_FAILED",
+                                                "HYDRA_HEAD_CONTEST_MISSING",
+                                                "HYDRA_HEAD_CONTEST_WATCH_ALERT"
                                             ]
                                         },
                                         "minItems": 1,
-                                        "maxItems": 10,
+                                        "maxItems": 16,
                                         "description": "Array of event types to subscribe to"
                                     },
                                     "name": {
@@ -26910,7 +27016,10 @@
                                                             "X402_PAYMENT_FAILED",
                                                             "X402_WALLET_LOW_BALANCE",
                                                             "HYDRA_HEAD_LOW_BALANCE",
-                                                            "HYDRA_HEAD_SNAPSHOT_ROUND_STUCK"
+                                                            "HYDRA_HEAD_SNAPSHOT_ROUND_STUCK",
+                                                            "HYDRA_HEAD_POST_TX_FAILED",
+                                                            "HYDRA_HEAD_CONTEST_MISSING",
+                                                            "HYDRA_HEAD_CONTEST_WATCH_ALERT"
                                                         ]
                                                     }
                                                 },
@@ -27044,11 +27153,14 @@
                                                 "X402_PAYMENT_FAILED",
                                                 "X402_WALLET_LOW_BALANCE",
                                                 "HYDRA_HEAD_LOW_BALANCE",
-                                                "HYDRA_HEAD_SNAPSHOT_ROUND_STUCK"
+                                                "HYDRA_HEAD_SNAPSHOT_ROUND_STUCK",
+                                                "HYDRA_HEAD_POST_TX_FAILED",
+                                                "HYDRA_HEAD_CONTEST_MISSING",
+                                                "HYDRA_HEAD_CONTEST_WATCH_ALERT"
                                             ]
                                         },
                                         "minItems": 1,
-                                        "maxItems": 10,
+                                        "maxItems": 16,
                                         "description": "Array of event types to subscribe to"
                                     },
                                     "name": {
@@ -27124,7 +27236,10 @@
                                                             "X402_PAYMENT_FAILED",
                                                             "X402_WALLET_LOW_BALANCE",
                                                             "HYDRA_HEAD_LOW_BALANCE",
-                                                            "HYDRA_HEAD_SNAPSHOT_ROUND_STUCK"
+                                                            "HYDRA_HEAD_SNAPSHOT_ROUND_STUCK",
+                                                            "HYDRA_HEAD_POST_TX_FAILED",
+                                                            "HYDRA_HEAD_CONTEST_MISSING",
+                                                            "HYDRA_HEAD_CONTEST_WATCH_ALERT"
                                                         ]
                                                     }
                                                 },
@@ -32416,6 +32531,17 @@
                     {
                         "schema": {
                             "type": "string",
+                            "minLength": 1,
+                            "description": "Resume at this invite ID, inclusive"
+                        },
+                        "required": false,
+                        "description": "Resume at this invite ID, inclusive",
+                        "name": "cursorId",
+                        "in": "query"
+                    },
+                    {
+                        "schema": {
+                            "type": "string",
                             "enum": [
                                 "Issued",
                                 "Redeemed",
@@ -32694,7 +32820,7 @@
             },
             "delete": {
                 "summary": "Revoke an unredeemed invite. (admin access required)",
-                "description": "Stops the Host honouring the nonce and releases the node and peer port it reserved. Refused once redeemed: by then the reservation is a running node with a peer, and removing that is closing a head.",
+                "description": "Stops the Host honouring the nonce and releases the node and peer port it reserved. Refused once redeemed: by then the reservation is a running node with a peer, and removing that is closing a head. Set `discardRedemption` to cancel a redemption this service could not adopt; its node is removed unless a head here claims it.",
                 "tags": [
                     "hydra"
                 ],
@@ -32712,6 +32838,10 @@
                                     "id": {
                                         "type": "string",
                                         "minLength": 1
+                                    },
+                                    "discardRedemption": {
+                                        "type": "boolean",
+                                        "description": "Also cancel an invite the counterparty already redeemed but this service could not adopt. Its node is removed unless a head here claims it. For a redemption of someone else’s invite that is stuck here, this abandons it: the node is removed and the issuer is left with a head whose peer never joins."
                                     }
                                 },
                                 "required": [
@@ -32777,7 +32907,10 @@
                         "description": "Unauthorized"
                     },
                     "409": {
-                        "description": "Already redeemed, or not an invite we issued"
+                        "description": "Already redeemed without discardRedemption, adopted meanwhile, or not an invite we issued"
+                    },
+                    "502": {
+                        "description": "Revoked here, but the Host refused to remove the node or forget the redemption"
                     }
                 }
             }
@@ -32922,7 +33055,7 @@
                                                         "entries",
                                                         "lookupError"
                                                     ],
-                                                    "description": "Registry entries held by the issuing wallet, so an operator can recognise who this is"
+                                                    "description": "Unverified, self-declared registry entries held by the issuing wallet"
                                                 }
                                             },
                                             "required": [
@@ -32967,7 +33100,7 @@
         "/hydra/invite/redeem": {
             "post": {
                 "summary": "Redeem a counterparty invite. (admin access required)",
-                "description": "Verifies the issuer's signature, provisions our own node, sends our material to the issuer's Exchange Plane and records the resulting relation and head. Spends a node and a peer port, and tells the counterparty we are ready, so it is deliberate rather than automatic.",
+                "description": "Requires an expected issuer wallet address, verifies the invite signature, provisions our node, sends our material to the issuer's Exchange Plane and records the head. The address comparison checks the operator's claim, not how they obtained it. Redemption spends a node and a peer port.",
                 "tags": [
                     "hydra"
                 ],
@@ -32985,6 +33118,11 @@
                                     "code": {
                                         "type": "string",
                                         "minLength": 1
+                                    },
+                                    "expectedIssuerWalletAddress": {
+                                        "type": "string",
+                                        "minLength": 1,
+                                        "description": "Full issuer wallet address obtained through a separate trusted channel"
                                     },
                                     "hotWalletId": {
                                         "type": "string",
@@ -33009,6 +33147,7 @@
                                 },
                                 "required": [
                                     "code",
+                                    "expectedIssuerWalletAddress",
                                     "hotWalletId"
                                 ],
                                 "example": {}
@@ -33061,6 +33200,9 @@
                                 }
                             }
                         }
+                    },
+                    "400": {
+                        "description": "Expected issuer wallet address is missing or does not match the invite"
                     },
                     "401": {
                         "description": "Unauthorized"
@@ -33430,7 +33572,7 @@
         "/hydra/host/check": {
             "post": {
                 "summary": "Probe a Hydra Host and record its capabilities. (admin access required)",
-                "description": "Asks the Host which hydra-node version, script catalogue and ledger parameters it runs, and records the answer. A failed probe marks the Host Unreachable, which stops new placements without disturbing the heads already on it.",
+                "description": "Asks the Host which hydra-node version, script catalogue and ledger parameters it runs, and records the answer. A failed probe marks the Host Unreachable, which stops new placements without disturbing the heads already on it. Every check runs, and `lastHealthError` holds one failed check per line. A Host with no free node slots still passes: only a new placement needs a free slot.",
                 "tags": [
                     "hydra"
                 ],
@@ -34105,6 +34247,7 @@
                                 "Open",
                                 "Closed",
                                 "FanoutPossible",
+                                "FanningOut",
                                 "Final"
                             ],
                             "description": "Filter by head status"
@@ -34198,7 +34341,7 @@
             },
             "patch": {
                 "summary": "Enable or disable a Hydra head. (admin access required)",
-                "description": "Enabling re-verifies the head/participants/InitTx on L1 before re-admitting it; disabling quarantines it (drops its InitTx admission).",
+                "description": "Enabling re-verifies the head/participants/InitTx on L1 before re-admitting it. Disabling drops its InitTx admission. A Closed or FanoutPossible head cannot be disabled while contest monitoring is required.",
                 "tags": [
                     "hydra"
                 ],
@@ -34272,6 +34415,9 @@
                     },
                     "404": {
                         "description": "Hydra head not found"
+                    },
+                    "409": {
+                        "description": "The head is retired or requires contest monitoring"
                     },
                     "502": {
                         "description": "On-chain verification failed"
@@ -34347,6 +34493,7 @@
                                                         "Open",
                                                         "Closed",
                                                         "FanoutPossible",
+                                                        "FanningOut",
                                                         "Final"
                                                     ]
                                                 }
@@ -34372,6 +34519,9 @@
                             }
                         }
                     },
+                    "400": {
+                        "description": "Invalid input, or the head has no local participant"
+                    },
                     "401": {
                         "description": "Unauthorized"
                     },
@@ -34379,7 +34529,16 @@
                         "description": "Hydra head not found"
                     },
                     "409": {
-                        "description": "Head is not in a state that permits init"
+                        "description": "Head is disabled, is not Idle, has its Hydra Host paused, is opened by the counterparty, or its L2 ledger parameters are invalid or unsafe for fanout on current L1 (maxTxSize above 15000)"
+                    },
+                    "502": {
+                        "description": "The Hydra node could not be reached, or the InitTx could not be verified"
+                    },
+                    "503": {
+                        "description": "The node is behind the chain and did not post Init, current L1 protocol parameters could not be read, or independent L1 evidence is not available yet"
+                    },
+                    "504": {
+                        "description": "The node failed to post the InitTx, Init did not confirm in time, or its outcome waits on the node catching up"
                     }
                 }
             }
@@ -34449,6 +34608,7 @@
                                                         "Open",
                                                         "Closed",
                                                         "FanoutPossible",
+                                                        "FanningOut",
                                                         "Final"
                                                     ]
                                                 }
@@ -34482,6 +34642,9 @@
                     },
                     "409": {
                         "description": "Head is not in a state that permits fanout"
+                    },
+                    "503": {
+                        "description": "The node is behind the chain and did not post the fanout"
                     }
                 }
             }
@@ -34554,6 +34717,7 @@
                                                         "Open",
                                                         "Closed",
                                                         "FanoutPossible",
+                                                        "FanningOut",
                                                         "Final"
                                                     ]
                                                 }
@@ -34801,7 +34965,7 @@
                         }
                     },
                     "400": {
-                        "description": "Head has no local participant, or `exactAmount` is below the minimum a UTxO can hold"
+                        "description": "Head has no local participant, `exactAmount` is below the minimum a UTxO can hold, the wallet holds less than `exactAmount` on L1, or no wallet UTxO matches the filter"
                     },
                     "401": {
                         "description": "Unauthorized"
@@ -34810,10 +34974,19 @@
                         "description": "Hydra head not found"
                     },
                     "409": {
-                        "description": "Head not open, disabled, not yet identified on chain, or its node is still catching up"
+                        "description": "Head not open, disabled, closing, on a paused Hydra Host, not yet identified on chain, or its node is still catching up; the wallet is busy with another transaction; or an earlier top-up is still being prepared, pending, or confirmed but not yet absorbed"
+                    },
+                    "500": {
+                        "description": "Preparing the top-up failed for another reason, such as a payment source without an RPC provider or an L1 read that failed"
                     },
                     "502": {
-                        "description": "No live connection to the head"
+                        "description": "No live connection to the head, the head could not be verified on chain, or the first L1 transaction could not be built"
+                    },
+                    "503": {
+                        "description": "The Hydra Host has not recently confirmed the node's chain state; retry shortly"
+                    },
+                    "504": {
+                        "description": "The node did not answer while the deposit was drafted. Nothing was submitted on L1"
                     }
                 }
             },
@@ -34986,7 +35159,7 @@
         "/hydra/head/withdraw": {
             "post": {
                 "summary": "Withdraw funds from an open head back to L1. (admin access required)",
-                "description": "Incremental decommit out of an already-Open head, without closing it. Withdraws the local participant's in-head funds to their own L1 address. A decommit removes every output of its transaction from the head, so an exact `lovelace` amount is first split off inside the head — free, and about a second — while omitting it withdraws whole UTxOs. One whole UTxO is held back as collateral so the wallet can still spend escrows inside the head — the smallest it holds worth at least 5 ADA, so the amount withheld is often more than that; `drain` takes it too, for winding a head down. Returns as soon as the request is accepted: the head must then sign a snapshot removing the funds before its node posts the L1 payout.",
+                "description": "Incremental decommit out of an already-Open head, without closing it. Withdraws the local participant's in-head funds to their own L1 address. A decommit removes every output of its transaction from the head, so an exact `lovelace` amount is first split off inside the head (free, and about a second), while omitting it withdraws whole UTxOs. One whole UTxO is held back as collateral so the wallet can still spend escrows inside the head: the smallest it holds worth at least 5 ADA, so the amount withheld is often more than that; `drain` takes it too, for winding a head down. Returns once the withdrawal is built, signed and recorded Pending. Every refusal up to there is the answer, with its reason in the message. The head must then sign a snapshot removing the funds before its node posts the L1 payout. A head that does not confirm the split holds the answer for a minute or more before the 504.",
                 "tags": [
                     "hydra"
                 ],
@@ -35087,7 +35260,7 @@
                         }
                     },
                     "400": {
-                        "description": "Asked for lovelace and a native asset in one request, gave only one half of the asset pair, or the head has no local participant"
+                        "description": "Asked for lovelace and a native asset in one request, gave only one half of the asset pair, or the head has no local participant; or the wallet holds nothing eligible, less than was asked for, or too little to leave the remainder an output needs; or the withdrawn output, or carving an asset onto its own output, needs more lovelace than is eligible"
                     },
                     "401": {
                         "description": "Unauthorized"
@@ -35096,10 +35269,22 @@
                         "description": "Hydra head not found"
                     },
                     "409": {
-                        "description": "Head not open, disabled, not yet identified on chain, or its node is still catching up"
+                        "description": "Head not open, disabled, on a paused Hydra Host, not yet identified on chain, or its node is still catching up; its participants, payment sources or network no longer valid, or the head changed during on-chain verification; a withdrawal is already in progress or still settling; `drain` while escrows are still live; or the wallet is busy"
+                    },
+                    "422": {
+                        "description": "The withdrawal transaction would be larger than the head accepts"
+                    },
+                    "500": {
+                        "description": "Preparing the withdrawal failed for another reason, such as the node refusing the in-head split or not answering a read of the in-head funds"
                     },
                     "502": {
-                        "description": "No live connection to the head"
+                        "description": "No live connection to the head, the head could not be verified on chain, the head state could not be read, the head reported invalid ledger parameters, or the in-head split confirmed without the expected output"
+                    },
+                    "503": {
+                        "description": "The Hydra Host has not recently confirmed the node's chain state; retry shortly"
+                    },
+                    "504": {
+                        "description": "The node did not answer the in-head split, or the head did not confirm it in time. Nothing has left the head, but the split may still apply, so the wallet can stay busy until it settles"
                     }
                 }
             },
@@ -35562,7 +35747,7 @@
         "/hydra/head/snapshot-round/reset": {
             "post": {
                 "summary": "Reset a stuck snapshot round. (admin access required)",
-                "description": "Side-loads the node's own latest confirmed snapshot, Hydra's documented recovery for a stuck head. That snapshot is already signed by every party, so nothing new enters the head: the stuck round and its unconfirmed transactions (`droppedTxIds`) are discarded. Refused unless the round in flight still matches `expectedSignature` and has been stuck for ten minutes. If the head still does not move afterwards, the other party's node holds a stuck round too and must be reset on its side.",
+                "description": "Side-loads the node's own latest confirmed snapshot, Hydra's documented recovery for a stuck head. That snapshot is already signed by every party, so nothing new enters the head: the stuck round and its unconfirmed transactions (`droppedTxIds`) are discarded. Refused unless the round in flight still matches `expectedSignature`, has been stuck for ten minutes, and the counterparty has not confirmed a later snapshot than this node nor is more than one behind it (`peerConfirmedSnapshotNumber`, which the counterparty's operator reads off their node: its API is not reachable from here, so this service cannot check it itself). Also refused while the confirmed snapshot holds a deposit that the chain has not settled, because a reset then can stall the head again. If the head still does not move afterwards, the other party's node holds a stuck round too: at the same confirmed snapshot it must be reset on its side, and one snapshot behind it must side-load this node's confirmed snapshot instead (if Hydra refuses that, close the head: this node contests with its later snapshot).",
                 "tags": [
                     "hydra"
                 ],
@@ -35587,15 +35772,22 @@
                                         "minLength": 1,
                                         "maxLength": 200,
                                         "description": "The round signature from GET /hydra/head/snapshot-round. The reset is refused if the round changed."
+                                    },
+                                    "peerConfirmedSnapshotNumber": {
+                                        "type": "integer",
+                                        "minimum": 0,
+                                        "description": "The confirmed snapshot number shown by the counterparty node (GET /snapshot on it, 0 if it shows InitialSnapshot), as its operator reports it. The reset is refused if it is ahead of this node (this node is then behind and resetting does not help) or more than one behind it (within the protocol no counterparty can be)."
                                     }
                                 },
                                 "required": [
                                     "headId",
-                                    "expectedSignature"
+                                    "expectedSignature",
+                                    "peerConfirmedSnapshotNumber"
                                 ],
                                 "example": {
                                     "headId": "cuid_v2_auto_generated",
-                                    "expectedSignature": "SeenSnapshot|314|1"
+                                    "expectedSignature": "SeenSnapshot|314|1",
+                                    "peerConfirmedSnapshotNumber": 313
                                 }
                             }
                         }
@@ -35693,13 +35885,13 @@
                         "description": "Hydra head not found"
                     },
                     "409": {
-                        "description": "Head not open or disabled, no round in flight, the round changed since it was read, it is not stuck long enough, or the confirmed snapshot does not match the verified one"
+                        "description": "Head not open or disabled, no round in flight, the round changed since it was read, it is not stuck long enough, the confirmed snapshot does not match the verified one or holds a deposit that the chain has not settled, or the counterparty number is ahead of this node or more than one behind it"
                     },
                     "502": {
-                        "description": "No live connection to the head, or the node refused the reset or is still stuck"
+                        "description": "No live connection to the head, the node could not be read, or the node refused the reset or is still stuck"
                     },
                     "504": {
-                        "description": "The node did not answer the reset; read the round again before retrying"
+                        "description": "The node did not answer the reset; read the round and ask for the counterparty's snapshot number again before retrying"
                     }
                 }
             }
@@ -35819,7 +36011,7 @@
                                                             },
                                                             "releasable": {
                                                                 "type": "boolean",
-                                                                "description": "Whether an admin may release it now"
+                                                                "description": "Whether an admin may release it now. The release also re-reads the node's snapshot round and UTxO set, and can still refuse."
                                                             },
                                                             "blockedReason": {
                                                                 "type": "string",
@@ -36025,6 +36217,286 @@
                     },
                     "502": {
                         "description": "No live connection to the head"
+                    }
+                }
+            }
+        },
+        "/hydra/head/l2-reservations/stalled-release": {
+            "get": {
+                "summary": "Show the released L2 reservation the head's replay is held on. (admin access required)",
+                "description": "When a reservation was released (on its input proof or by an admin) and its body later confirmed in a snapshot anyway, the head's replay holds on that body with stall reason `replay-apply-retry`. This returns that reservation, or null. `reapplicable` says whether the re-apply endpoint will accept it now.",
+                "tags": [
+                    "hydra"
+                ],
+                "security": [
+                    {
+                        "API-Key": []
+                    }
+                ],
+                "parameters": [
+                    {
+                        "schema": {
+                            "type": "string",
+                            "maxLength": 64,
+                            "description": "The Hydra head to inspect"
+                        },
+                        "required": true,
+                        "description": "The Hydra head to inspect",
+                        "name": "headId",
+                        "in": "query"
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "Stalled release",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "status": {
+                                            "type": "string",
+                                            "enum": [
+                                                "success"
+                                            ]
+                                        },
+                                        "data": {
+                                            "type": "object",
+                                            "properties": {
+                                                "headId": {
+                                                    "type": "string"
+                                                },
+                                                "reservation": {
+                                                    "type": "object",
+                                                    "nullable": true,
+                                                    "properties": {
+                                                        "transactionId": {
+                                                            "type": "string"
+                                                        },
+                                                        "updatedAt": {
+                                                            "type": "string",
+                                                            "description": "Send it back to re-apply; the call is refused if the row changed"
+                                                        },
+                                                        "intendedTxHash": {
+                                                            "type": "string",
+                                                            "description": "Hash of the released body that confirmed in the head"
+                                                        },
+                                                        "releasedBy": {
+                                                            "type": "string",
+                                                            "enum": [
+                                                                "input-proof",
+                                                                "operator",
+                                                                "unspent-inputs"
+                                                            ],
+                                                            "description": "Who released the reservation"
+                                                        },
+                                                        "releasedAt": {
+                                                            "type": "string"
+                                                        },
+                                                        "kind": {
+                                                            "type": "string",
+                                                            "enum": [
+                                                                "initial-lock",
+                                                                "action"
+                                                            ],
+                                                            "description": "An initial lock, or an action on an existing escrow"
+                                                        },
+                                                        "purchaseRequestIds": {
+                                                            "type": "array",
+                                                            "items": {
+                                                                "type": "string"
+                                                            }
+                                                        },
+                                                        "paymentRequestIds": {
+                                                            "type": "array",
+                                                            "items": {
+                                                                "type": "string"
+                                                            }
+                                                        },
+                                                        "reapplicable": {
+                                                            "type": "boolean",
+                                                            "description": "Whether an admin may re-apply it now"
+                                                        },
+                                                        "blockedReason": {
+                                                            "type": "string",
+                                                            "nullable": true,
+                                                            "description": "Why it cannot be re-applied now"
+                                                        }
+                                                    },
+                                                    "required": [
+                                                        "transactionId",
+                                                        "updatedAt",
+                                                        "intendedTxHash",
+                                                        "releasedBy",
+                                                        "releasedAt",
+                                                        "kind",
+                                                        "purchaseRequestIds",
+                                                        "paymentRequestIds",
+                                                        "reapplicable",
+                                                        "blockedReason"
+                                                    ],
+                                                    "description": "Null when replay is not held on a released reservation"
+                                                }
+                                            },
+                                            "required": [
+                                                "headId",
+                                                "reservation"
+                                            ]
+                                        }
+                                    },
+                                    "required": [
+                                        "status",
+                                        "data"
+                                    ],
+                                    "example": {
+                                        "status": "success",
+                                        "data": {
+                                            "headId": "cuid_v2_auto_generated",
+                                            "reservation": {
+                                                "transactionId": "cuid_v2_auto_generated",
+                                                "updatedAt": "1970-01-01T00:00:00.000Z",
+                                                "intendedTxHash": "dc3edee5c3eb0b5b50809ec9fa41fb590818412383da4f03cbf645fb0c1728e7",
+                                                "releasedBy": "operator",
+                                                "releasedAt": "1970-01-01T00:00:00.000Z",
+                                                "kind": "action",
+                                                "purchaseRequestIds": [],
+                                                "paymentRequestIds": [
+                                                    "cuid_v2_auto_generated"
+                                                ],
+                                                "reapplicable": true,
+                                                "blockedReason": null
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized"
+                    },
+                    "404": {
+                        "description": "Hydra head not found"
+                    }
+                }
+            }
+        },
+        "/hydra/head/l2-reservations/reapply": {
+            "post": {
+                "summary": "Re-apply a released L2 reservation whose body confirmed. (admin access required)",
+                "description": "Undoes the release of an action reservation: the row goes back to Pending and each request back to the reservation and its in-flight action, so the head's next replay pass applies the body the normal way. Refused for an initial lock (its purchase went back to locking and may be locked again), and unless replay is held on this body, our node shows it confirmed and spending the escrow output each request points at, each request is still where the release left it, and the row is unchanged since `expectedUpdatedAt`.",
+                "tags": [
+                    "hydra"
+                ],
+                "security": [
+                    {
+                        "API-Key": []
+                    }
+                ],
+                "requestBody": {
+                    "content": {
+                        "application/json": {
+                            "schema": {
+                                "type": "object",
+                                "properties": {
+                                    "headId": {
+                                        "type": "string",
+                                        "maxLength": 64,
+                                        "description": "The Hydra head whose replay is held"
+                                    },
+                                    "transactionId": {
+                                        "type": "string",
+                                        "maxLength": 64,
+                                        "description": "The released reservation to re-apply"
+                                    },
+                                    "expectedUpdatedAt": {
+                                        "type": "string",
+                                        "format": "date-time",
+                                        "description": "updatedAt from GET /hydra/head/l2-reservations/stalled-release"
+                                    }
+                                },
+                                "required": [
+                                    "headId",
+                                    "transactionId",
+                                    "expectedUpdatedAt"
+                                ],
+                                "example": {
+                                    "headId": "cuid_v2_auto_generated",
+                                    "transactionId": "cuid_v2_auto_generated",
+                                    "expectedUpdatedAt": "1970-01-01T00:00:00.000Z"
+                                }
+                            }
+                        }
+                    }
+                },
+                "responses": {
+                    "200": {
+                        "description": "Reservation re-applied",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "status": {
+                                            "type": "string",
+                                            "enum": [
+                                                "success"
+                                            ]
+                                        },
+                                        "data": {
+                                            "type": "object",
+                                            "properties": {
+                                                "transactionId": {
+                                                    "type": "string"
+                                                },
+                                                "purchaseRequestIds": {
+                                                    "type": "array",
+                                                    "items": {
+                                                        "type": "string"
+                                                    },
+                                                    "description": "Purchases put back on the reservation"
+                                                },
+                                                "paymentRequestIds": {
+                                                    "type": "array",
+                                                    "items": {
+                                                        "type": "string"
+                                                    },
+                                                    "description": "Payments put back on the reservation"
+                                                }
+                                            },
+                                            "required": [
+                                                "transactionId",
+                                                "purchaseRequestIds",
+                                                "paymentRequestIds"
+                                            ]
+                                        }
+                                    },
+                                    "required": [
+                                        "status",
+                                        "data"
+                                    ],
+                                    "example": {
+                                        "status": "success",
+                                        "data": {
+                                            "transactionId": "cuid_v2_auto_generated",
+                                            "purchaseRequestIds": [],
+                                            "paymentRequestIds": [
+                                                "cuid_v2_auto_generated"
+                                            ]
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized"
+                    },
+                    "404": {
+                        "description": "Hydra head not found"
+                    },
+                    "409": {
+                        "description": "Replay is not held on this released reservation, the row changed, it is an initial lock, or a check on the node or the requests failed"
                     }
                 }
             }
@@ -36364,6 +36836,18 @@
                                                     "type": "boolean",
                                                     "description": "True when any reported UTxO is unbacked, so the balance is optimistic"
                                                 },
+                                                "l2MintedUtxoCount": {
+                                                    "type": "number",
+                                                    "description": "In-head UTxOs at this address that carry a unit with a positive net L2 mint in the head, as far as the signed history replay has checked. It is 0 until the replay has caught up after a connect, and it leaves out token UTxOs from transactions the replay has not reached yet. The service never spends them. A token minted inside the head and still unburned blocks its final fanout."
+                                                },
+                                                "l2MintedLovelace": {
+                                                    "type": "string",
+                                                    "description": "Lovelace held by those UTxOs. It is counted in balance, and the service does not spend it."
+                                                },
+                                                "l2MintChecked": {
+                                                    "type": "boolean",
+                                                    "description": "True when the history replay is current, so l2MintedUtxoCount counts every L2-minted UTxO the replay has verified; spendableBalance still counts token UTxOs from transactions it has not reached. False when not connected, right after a connect until the replay completes, and while the replay has failed. While connected and false, no UTxO counts as L2-minted and spendableBalance can read high. Low-balance rules do not turn Healthy on such a reading, and auto top-up waits."
+                                                },
                                                 "balance": {
                                                     "type": "array",
                                                     "items": {
@@ -36384,6 +36868,27 @@
                                                         ]
                                                     },
                                                     "description": "This node's own funds currently inside the head (ADA + native tokens). Excludes the counterparty."
+                                                },
+                                                "spendableBalance": {
+                                                    "type": "array",
+                                                    "items": {
+                                                        "type": "object",
+                                                        "properties": {
+                                                            "unit": {
+                                                                "type": "string",
+                                                                "description": "Empty string for ADA/lovelace; otherwise policyId+assetName hex"
+                                                            },
+                                                            "quantity": {
+                                                                "type": "string",
+                                                                "description": "Aggregate quantity across the local address in-head UTxOs"
+                                                            }
+                                                        },
+                                                        "required": [
+                                                            "unit",
+                                                            "quantity"
+                                                        ]
+                                                    },
+                                                    "description": "balance without the L2-minted UTxOs counted above. Low-balance rules compare against this. It still counts token UTxOs the replay has not checked yet and UTxOs of a deposit the head has not finished folding in; the service does not spend those until they are checked or folded in."
                                                 }
                                             },
                                             "required": [
@@ -36393,7 +36898,11 @@
                                                 "utxoCount",
                                                 "unbackedLovelace",
                                                 "hasUnbackedUtxos",
-                                                "balance"
+                                                "l2MintedUtxoCount",
+                                                "l2MintedLovelace",
+                                                "l2MintChecked",
+                                                "balance",
+                                                "spendableBalance"
                                             ]
                                         }
                                     },
@@ -36410,7 +36919,16 @@
                                             "utxoCount": 1,
                                             "unbackedLovelace": "0",
                                             "hasUnbackedUtxos": false,
+                                            "l2MintedUtxoCount": 0,
+                                            "l2MintedLovelace": "0",
+                                            "l2MintChecked": true,
                                             "balance": [
+                                                {
+                                                    "unit": "",
+                                                    "quantity": "10000000"
+                                                }
+                                            ],
+                                            "spendableBalance": [
                                                 {
                                                     "unit": "",
                                                     "quantity": "10000000"
@@ -36615,7 +37133,7 @@
         "/hydra/head/topup/recover": {
             "post": {
                 "summary": "Recover a deposit the head never absorbed. (admin access required)",
-                "description": "A hydra-node only considers a deposit while it is inside its window, so a deposit can confirm on L1 and never reach the head. This asks the node to return it to the wallet it came from; it is refused before the deposit deadline has passed.",
+                "description": "A hydra-node only considers a deposit while it is inside its window, so a deposit can confirm on L1 and never reach the head. This asks the node to return it to the wallet it came from; it is refused before the deposit deadline has passed. After a prior attempt, the operator must inspect wallet, L1, and mempool and set acknowledgePendingRecoveryRisk. The server checks fresh L1 and node state, but cannot prove the earlier recovery is absent from the mempool.",
                 "tags": [
                     "hydra"
                 ],
@@ -36634,6 +37152,13 @@
                                         "type": "string",
                                         "minLength": 1,
                                         "description": "The deposit to recover"
+                                    },
+                                    "acknowledgePendingRecoveryRisk": {
+                                        "type": "boolean",
+                                        "enum": [
+                                            true
+                                        ],
+                                        "description": "Operator confirms wallet, L1, and mempool checks and accepts that a prior recovery may still be pending. Required to retry an earlier attempt."
                                     }
                                 },
                                 "required": [
@@ -36668,7 +37193,8 @@
                                                     "nullable": true
                                                 },
                                                 "requested": {
-                                                    "type": "boolean"
+                                                    "type": "boolean",
+                                                    "description": "True when recovery was requested or its dispatch outcome is unknown"
                                                 },
                                                 "reason": {
                                                     "type": "string",
@@ -36762,6 +37288,15 @@
                                                 "isReady": {
                                                     "type": "boolean"
                                                 },
+                                                "syncReady": {
+                                                    "type": "boolean",
+                                                    "nullable": true,
+                                                    "description": "Whether both sessions and history are verified. Null outside Open."
+                                                },
+                                                "syncReason": {
+                                                    "type": "string",
+                                                    "nullable": true
+                                                },
                                                 "peerConnected": {
                                                     "type": "boolean",
                                                     "nullable": true,
@@ -36816,6 +37351,8 @@
                                                 "connected",
                                                 "nodeState",
                                                 "isReady",
+                                                "syncReady",
+                                                "syncReason",
                                                 "peerConnected",
                                                 "reason",
                                                 "paramDrift",
@@ -36931,7 +37468,9 @@
                                                                     "CommandFailed",
                                                                     "PostTxOnChainFailed",
                                                                     "TxInvalid",
-                                                                    "InvalidInput"
+                                                                    "InvalidInput",
+                                                                    "ContestMissing",
+                                                                    "ContestWatchAlert"
                                                                 ]
                                                             },
                                                             "errorMessage": {
@@ -36948,6 +37487,7 @@
                                                                     "Open",
                                                                     "Closed",
                                                                     "FanoutPossible",
+                                                                    "FanningOut",
                                                                     "Final"
                                                                 ]
                                                             },
@@ -37006,7 +37546,7 @@
             },
             "delete": {
                 "summary": "Clear the recorded errors for a head. (admin access required)",
-                "description": "Acknowledges the errors recorded against a head. It changes nothing about the head itself — it only clears what the operator has already read.",
+                "description": "Acknowledges diagnostic errors recorded against a head. Close nonexecution proof rows remain while recovery needs them, then the reaper removes them. The head status and close admission do not change.",
                 "tags": [
                     "hydra"
                 ],
@@ -37596,7 +38136,7 @@
             },
             "post": {
                 "summary": "Create or update a Hydra in-head low-balance rule. (admin access required)",
-                "description": "Upserts a rule (keyed by participant + asset) that alerts when the participant's own in-head balance for the asset falls below the threshold, and optionally auto-tops-up from its assigned funding wallet.",
+                "description": "Upserts a rule (keyed by participant + asset) that alerts when the participant's own spendable in-head balance for the asset falls below the threshold, and optionally auto-tops-up from its assigned funding wallet.",
                 "tags": [
                     "hydra"
                 ],
@@ -37613,7 +38153,7 @@
                                 "properties": {
                                     "hydraLocalParticipantId": {
                                         "type": "string",
-                                        "description": "Local participant whose in-head balance to monitor"
+                                        "description": "Local participant whose spendable in-head balance to monitor"
                                     },
                                     "assetUnit": {
                                         "type": "string",
@@ -37622,7 +38162,7 @@
                                     "thresholdAmount": {
                                         "type": "string",
                                         "pattern": "^\\d+$",
-                                        "description": "Alert when the in-head balance falls below this"
+                                        "description": "Alert when the spendable in-head balance falls below this"
                                     },
                                     "enabled": {
                                         "type": "boolean",
@@ -37631,7 +38171,7 @@
                                     "topupEnabled": {
                                         "type": "boolean",
                                         "default": false,
-                                        "description": "Auto top-up from the assigned funding wallet when low"
+                                        "description": "Auto top-up from the assigned funding wallet when low. Skipped while the history replay is not current, and for a unit with a positive net L2 mint in the head."
                                     },
                                     "topupAmount": {
                                         "type": "string",
@@ -38417,6 +38957,429 @@
                 }
             }
         },
+        "/hydra/head/retire": {
+            "post": {
+                "summary": "Retire a Hydra head that cannot reach Final. (admin access required)",
+                "description": "Marks a closed head that fanout cannot finish as retired and frees its relation for a new head. Moves no funds: whatever is left stays on L1 behind the head script. Allowed for FanoutPossible and FanningOut heads, and for Closed heads after the contestation deadline, when L1 shows the head closed. Stores the reason, the L1 tx that holds the head output and the remaining UTxO set for a later recovery. Cannot be undone through the API.",
+                "tags": [
+                    "hydra"
+                ],
+                "security": [
+                    {
+                        "API-Key": []
+                    }
+                ],
+                "requestBody": {
+                    "content": {
+                        "application/json": {
+                            "schema": {
+                                "type": "object",
+                                "properties": {
+                                    "headId": {
+                                        "type": "string",
+                                        "minLength": 1,
+                                        "description": "ID of the HydraHead"
+                                    },
+                                    "reason": {
+                                        "type": "string",
+                                        "minLength": 10,
+                                        "maxLength": 1000,
+                                        "description": "Why the head cannot reach Final. Stored with the head for a later recovery."
+                                    },
+                                    "acknowledgeStrandedFunds": {
+                                        "type": "boolean",
+                                        "enum": [
+                                            true
+                                        ]
+                                    },
+                                    "acknowledgeRemainingUtxoUnknown": {
+                                        "type": "boolean"
+                                    },
+                                    "acknowledgeFanoutStalled": {
+                                        "type": "boolean"
+                                    }
+                                },
+                                "required": [
+                                    "headId",
+                                    "reason",
+                                    "acknowledgeStrandedFunds"
+                                ],
+                                "example": {
+                                    "headId": "cuid_v2_auto_generated",
+                                    "reason": "An output above the fanout size limit blocks the final fanout step",
+                                    "acknowledgeStrandedFunds": true
+                                }
+                            }
+                        }
+                    }
+                },
+                "responses": {
+                    "200": {
+                        "description": "Head retired",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "status": {
+                                            "type": "string",
+                                            "enum": [
+                                                "success"
+                                            ]
+                                        },
+                                        "data": {
+                                            "type": "object",
+                                            "properties": {
+                                                "headId": {
+                                                    "type": "string"
+                                                },
+                                                "status": {
+                                                    "type": "string",
+                                                    "enum": [
+                                                        "Disconnected",
+                                                        "Connected",
+                                                        "Connecting",
+                                                        "Idle",
+                                                        "Initializing",
+                                                        "Open",
+                                                        "Closed",
+                                                        "FanoutPossible",
+                                                        "FanningOut",
+                                                        "Final"
+                                                    ]
+                                                },
+                                                "retiredAt": {
+                                                    "type": "string"
+                                                },
+                                                "retiredHeadOutputTxHash": {
+                                                    "type": "string"
+                                                },
+                                                "remainingUtxoCount": {
+                                                    "type": "number",
+                                                    "nullable": true
+                                                }
+                                            },
+                                            "required": [
+                                                "headId",
+                                                "status",
+                                                "retiredAt",
+                                                "retiredHeadOutputTxHash",
+                                                "remainingUtxoCount"
+                                            ]
+                                        }
+                                    },
+                                    "required": [
+                                        "status",
+                                        "data"
+                                    ],
+                                    "example": {
+                                        "status": "success",
+                                        "data": {
+                                            "headId": "cuid_v2_auto_generated",
+                                            "status": "FanoutPossible",
+                                            "retiredAt": "2026-10-21T12:00:00.000Z",
+                                            "retiredHeadOutputTxHash": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+                                            "remainingUtxoCount": 1
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    "400": {
+                        "description": "Invalid input, or the stranded funds were not acknowledged"
+                    },
+                    "401": {
+                        "description": "Unauthorized"
+                    },
+                    "404": {
+                        "description": "Hydra head not found"
+                    },
+                    "409": {
+                        "description": "Already retired, status not retirable, contestation still running, L1 shows the head open or fanned out, the node is still settling the head (pass acknowledgeFanoutStalled for a stuck drain) or does not hold it as closed, or the head changed meanwhile"
+                    },
+                    "502": {
+                        "description": "The head state could not be read on chain, the node returned an unreadable head state, or the node reported no readable contestation deadline for a Closed head"
+                    },
+                    "503": {
+                        "description": "Independent L1 evidence or the remaining UTxO set is not available yet"
+                    }
+                }
+            }
+        },
+        "/hydra/head/partial-fanout": {
+            "get": {
+                "summary": "List what a closed Hydra head can still fan out. (admin access required)",
+                "description": "Lists the in-head outputs a partial fanout can select now, read from the node head state: the set the node checks a selection against. fanoutMode says whether the node waits for a selection. Read-only.",
+                "tags": [
+                    "hydra"
+                ],
+                "security": [
+                    {
+                        "API-Key": []
+                    }
+                ],
+                "parameters": [
+                    {
+                        "schema": {
+                            "type": "string",
+                            "minLength": 1,
+                            "description": "ID of the HydraHead"
+                        },
+                        "required": true,
+                        "description": "ID of the HydraHead",
+                        "name": "headId",
+                        "in": "query"
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "Outputs left to fan out",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "status": {
+                                            "type": "string",
+                                            "enum": [
+                                                "success"
+                                            ]
+                                        },
+                                        "data": {
+                                            "type": "object",
+                                            "properties": {
+                                                "headId": {
+                                                    "type": "string"
+                                                },
+                                                "status": {
+                                                    "type": "string",
+                                                    "enum": [
+                                                        "Disconnected",
+                                                        "Connected",
+                                                        "Connecting",
+                                                        "Idle",
+                                                        "Initializing",
+                                                        "Open",
+                                                        "Closed",
+                                                        "FanoutPossible",
+                                                        "FanningOut",
+                                                        "Final"
+                                                    ]
+                                                },
+                                                "fanoutMode": {
+                                                    "type": "string",
+                                                    "nullable": true,
+                                                    "enum": [
+                                                        "AutoDrain",
+                                                        "DistributingSelection",
+                                                        "AwaitingSelection",
+                                                        null
+                                                    ],
+                                                    "description": "Null before the first step. A selection is accepted only before it or in AwaitingSelection."
+                                                },
+                                                "outputs": {
+                                                    "type": "array",
+                                                    "items": {
+                                                        "type": "object",
+                                                        "properties": {
+                                                            "reference": {
+                                                                "type": "string"
+                                                            },
+                                                            "address": {
+                                                                "type": "string"
+                                                            },
+                                                            "lovelace": {
+                                                                "type": "string"
+                                                            }
+                                                        },
+                                                        "required": [
+                                                            "reference",
+                                                            "address",
+                                                            "lovelace"
+                                                        ]
+                                                    }
+                                                }
+                                            },
+                                            "required": [
+                                                "headId",
+                                                "status",
+                                                "fanoutMode",
+                                                "outputs"
+                                            ]
+                                        }
+                                    },
+                                    "required": [
+                                        "status",
+                                        "data"
+                                    ],
+                                    "example": {
+                                        "status": "success",
+                                        "data": {
+                                            "headId": "cuid_v2_auto_generated",
+                                            "status": "FanningOut",
+                                            "fanoutMode": "AwaitingSelection",
+                                            "outputs": [
+                                                {
+                                                    "reference": "abababababababababababababababababababababababababababababababab#0",
+                                                    "address": "addr_test1vz...",
+                                                    "lovelace": "2000000"
+                                                }
+                                            ]
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized"
+                    },
+                    "404": {
+                        "description": "Hydra head not found"
+                    },
+                    "409": {
+                        "description": "Status not FanoutPossible or FanningOut, or the node does not hold the head as closed"
+                    },
+                    "502": {
+                        "description": "No connection to the head, or the node returned an unreadable head state"
+                    }
+                }
+            },
+            "post": {
+                "summary": "Fan out part of a closed Hydra head. (admin access required)",
+                "description": "Asks the node to fan out the selected in-head outputs in one or more L1 steps. Allowed for FanoutPossible and FanningOut heads. Selecting everything that remains ends in the final step and Final. Once a step lands the head is FanningOut, and only this endpoint can continue the fanout. Use it to move every output that fits out of a head that one oversized output keeps from reaching Final, then retire the head.",
+                "tags": [
+                    "hydra"
+                ],
+                "security": [
+                    {
+                        "API-Key": []
+                    }
+                ],
+                "requestBody": {
+                    "content": {
+                        "application/json": {
+                            "schema": {
+                                "type": "object",
+                                "properties": {
+                                    "headId": {
+                                        "type": "string",
+                                        "minLength": 1,
+                                        "description": "ID of the HydraHead"
+                                    },
+                                    "outputRefs": {
+                                        "type": "array",
+                                        "items": {
+                                            "type": "string",
+                                            "pattern": "^[0-9a-fA-F]{64}#\\d{1,10}$"
+                                        },
+                                        "minItems": 1,
+                                        "maxItems": 4095,
+                                        "description": "In-head references (txHash#index) of the outputs to fan out in this step"
+                                    },
+                                    "replaceInProgressSelection": {
+                                        "type": "boolean",
+                                        "description": "Send the selection even while the node fans out on its own; it replaces the selection in progress."
+                                    }
+                                },
+                                "required": [
+                                    "headId",
+                                    "outputRefs"
+                                ],
+                                "example": {
+                                    "headId": "cuid_v2_auto_generated",
+                                    "outputRefs": [
+                                        "abababababababababababababababababababababababababababababababab#0"
+                                    ]
+                                }
+                            }
+                        }
+                    }
+                },
+                "responses": {
+                    "200": {
+                        "description": "Partial fanout step result",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "status": {
+                                            "type": "string",
+                                            "enum": [
+                                                "success"
+                                            ]
+                                        },
+                                        "data": {
+                                            "type": "object",
+                                            "properties": {
+                                                "headId": {
+                                                    "type": "string"
+                                                },
+                                                "status": {
+                                                    "type": "string",
+                                                    "enum": [
+                                                        "Disconnected",
+                                                        "Connected",
+                                                        "Connecting",
+                                                        "Idle",
+                                                        "Initializing",
+                                                        "Open",
+                                                        "Closed",
+                                                        "FanoutPossible",
+                                                        "FanningOut",
+                                                        "Final"
+                                                    ]
+                                                },
+                                                "selectedCount": {
+                                                    "type": "number"
+                                                }
+                                            },
+                                            "required": [
+                                                "headId",
+                                                "status",
+                                                "selectedCount"
+                                            ]
+                                        }
+                                    },
+                                    "required": [
+                                        "status",
+                                        "data"
+                                    ],
+                                    "example": {
+                                        "status": "success",
+                                        "data": {
+                                            "headId": "cuid_v2_auto_generated",
+                                            "status": "FanningOut",
+                                            "selectedCount": 1
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    "400": {
+                        "description": "Invalid input"
+                    },
+                    "401": {
+                        "description": "Unauthorized"
+                    },
+                    "404": {
+                        "description": "Hydra head not found"
+                    },
+                    "409": {
+                        "description": "Head disabled, status not FanoutPossible or FanningOut, an output is not in the head, or the node is still fanning out on its own and replaceInProgressSelection is not set, or a fanout command for the head is already in progress"
+                    },
+                    "502": {
+                        "description": "No connection to the head, or the node returned an unreadable head state"
+                    },
+                    "503": {
+                        "description": "The node is behind the chain and did not post the step"
+                    }
+                }
+            }
+        },
         "/rail-readiness": {
             "get": {
                 "description": "Reports whether each payment rail is actually configured well enough to take payments, so setup UIs do not have to re-derive it from several list endpoints. Each rail returns isReady plus the individual checks behind it, each with a stable id the admin UI maps its setup steps onto. CardanoV2 also returns per-policy/contract PurchaseSources so read-auth consumers can gate outbound purchases against the exact source; these identifiers are public on-chain values. isReady covers blocking checks only: for x402 that means an enabled chain with a usable RPC URL and exactly one facilitator mode configured (a row with both a facilitator wallet and a facilitator URL fails at settle time), while the purchasing wallet is reported but optional. Only configuration presence is exposed — no keys or private wallet data.",
@@ -38495,7 +39458,7 @@
                                                                 },
                                                                 {
                                                                     "id": "cardano.rpc_provider",
-                                                                    "label": "Blockfrost API key",
+                                                                    "label": "Cardano provider key or marker",
                                                                     "isComplete": true,
                                                                     "detail": null
                                                                 },
@@ -38535,7 +39498,7 @@
                                                         },
                                                         {
                                                             "id": "cardano.rpc_provider",
-                                                            "label": "Blockfrost API key",
+                                                            "label": "Cardano provider key or marker",
                                                             "isComplete": true,
                                                             "detail": null
                                                         },
@@ -47258,6 +48221,331 @@
                                 }
                             }
                         }
+                    },
+                    "401": {
+                        "description": "Unauthorized"
+                    }
+                }
+            }
+        },
+        "/security-status": {
+            "get": {
+                "summary": "Report insecure service configuration.",
+                "description": "Reports whether ENCRYPTION_KEY is the public value from .env.example. The service still starts with that key, but anyone with a copy of the database can then decrypt every stored secret. The service has no tool to re-encrypt secrets: a new key on an existing database makes the stored secrets unreadable and every API key invalid. For production, start a new database with a private key. Admin access is required.",
+                "tags": [
+                    "health"
+                ],
+                "security": [
+                    {
+                        "API-Key": []
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "Security status",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "status": {
+                                            "type": "string",
+                                            "enum": [
+                                                "success"
+                                            ]
+                                        },
+                                        "data": {
+                                            "type": "object",
+                                            "properties": {
+                                                "isEncryptionKeyPublic": {
+                                                    "type": "boolean",
+                                                    "description": "True when ENCRYPTION_KEY is the public .env.example value. A database copy then exposes every secret."
+                                                }
+                                            },
+                                            "required": [
+                                                "isEncryptionKeyPublic"
+                                            ]
+                                        }
+                                    },
+                                    "required": [
+                                        "status",
+                                        "data"
+                                    ],
+                                    "example": {
+                                        "status": "success",
+                                        "data": {
+                                            "isEncryptionKeyPublic": false
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized"
+                    }
+                }
+            }
+        },
+        "/payment/acknowledge-manual-action": {
+            "post": {
+                "description": "Hides payment requests from Needs Action (filterNeedsManualAction). Only the acknowledgement is stored: NextAction, error fields, transactions and on-chain state do not change. The acknowledgement is cleared when the requested action or the error changes, so a new error shows up again. Each request names the nextActionLastChangedAt the caller read: a request that changed since then is skipped, so an error the caller has not seen is not hidden. Requests that are not in Needs Action, changed since they were read, not found, or outside the caller's scope are skipped. Only the creating key or an admin key can acknowledge a request.",
+                "summary": "Acknowledge payment requests in Needs Action (PAY access required)",
+                "tags": [
+                    "error-state-recovery"
+                ],
+                "security": [
+                    {
+                        "API-Key": []
+                    }
+                ],
+                "requestBody": {
+                    "description": "Requests to acknowledge",
+                    "content": {
+                        "application/json": {
+                            "schema": {
+                                "type": "object",
+                                "properties": {
+                                    "network": {
+                                        "type": "string",
+                                        "enum": [
+                                            "Preprod",
+                                            "Mainnet"
+                                        ],
+                                        "description": "The network the requests were made on"
+                                    },
+                                    "requests": {
+                                        "type": "array",
+                                        "items": {
+                                            "type": "object",
+                                            "properties": {
+                                                "blockchainIdentifier": {
+                                                    "type": "string",
+                                                    "minLength": 1,
+                                                    "maxLength": 8000,
+                                                    "description": "The blockchain identifier of the request"
+                                                },
+                                                "nextActionLastChangedAt": {
+                                                    "anyOf": [
+                                                        {
+                                                            "type": "string",
+                                                            "format": "date"
+                                                        },
+                                                        {
+                                                            "type": "string",
+                                                            "format": "date-time"
+                                                        },
+                                                        {
+                                                            "type": "string",
+                                                            "format": "date-time"
+                                                        }
+                                                    ],
+                                                    "description": "nextActionLastChangedAt as the caller last read it. A request whose action or error changed since then is skipped, so an error the caller has not seen stays in Needs Action."
+                                                }
+                                            },
+                                            "required": [
+                                                "blockchainIdentifier",
+                                                "nextActionLastChangedAt"
+                                            ]
+                                        },
+                                        "minItems": 1,
+                                        "maxItems": 100,
+                                        "description": "The requests to acknowledge"
+                                    }
+                                },
+                                "required": [
+                                    "network",
+                                    "requests"
+                                ],
+                                "example": {
+                                    "network": "Preprod",
+                                    "requests": [
+                                        {
+                                            "blockchainIdentifier": "blockchain_identifier",
+                                            "nextActionLastChangedAt": "2024-04-20T18:04:20.000Z"
+                                        }
+                                    ]
+                                }
+                            }
+                        }
+                    }
+                },
+                "responses": {
+                    "200": {
+                        "description": "Acknowledged count",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "status": {
+                                            "type": "string",
+                                            "enum": [
+                                                "success"
+                                            ]
+                                        },
+                                        "data": {
+                                            "type": "object",
+                                            "properties": {
+                                                "acknowledgedCount": {
+                                                    "type": "number",
+                                                    "description": "Requests that were in Needs Action and are now acknowledged. Others in the list are skipped."
+                                                }
+                                            },
+                                            "required": [
+                                                "acknowledgedCount"
+                                            ]
+                                        }
+                                    },
+                                    "required": [
+                                        "status",
+                                        "data"
+                                    ],
+                                    "example": {
+                                        "status": "success",
+                                        "data": {
+                                            "acknowledgedCount": 1
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request (invalid input)"
+                    },
+                    "401": {
+                        "description": "Unauthorized"
+                    }
+                }
+            }
+        },
+        "/purchase/acknowledge-manual-action": {
+            "post": {
+                "description": "Hides purchase requests from Needs Action (filterNeedsManualAction). Only the acknowledgement is stored: NextAction, error fields, transactions and on-chain state do not change. The acknowledgement is cleared when the requested action or the error changes, so a new error shows up again. Each request names the nextActionLastChangedAt the caller read: a request that changed since then is skipped, so an error the caller has not seen is not hidden. Requests that are not in Needs Action, changed since they were read, not found, or outside the caller's scope are skipped. Only the creating key or an admin key can acknowledge a request.",
+                "summary": "Acknowledge purchase requests in Needs Action (PAY access required)",
+                "tags": [
+                    "error-state-recovery"
+                ],
+                "security": [
+                    {
+                        "API-Key": []
+                    }
+                ],
+                "requestBody": {
+                    "description": "Requests to acknowledge",
+                    "content": {
+                        "application/json": {
+                            "schema": {
+                                "type": "object",
+                                "properties": {
+                                    "network": {
+                                        "type": "string",
+                                        "enum": [
+                                            "Preprod",
+                                            "Mainnet"
+                                        ],
+                                        "description": "The network the requests were made on"
+                                    },
+                                    "requests": {
+                                        "type": "array",
+                                        "items": {
+                                            "type": "object",
+                                            "properties": {
+                                                "blockchainIdentifier": {
+                                                    "type": "string",
+                                                    "minLength": 1,
+                                                    "maxLength": 8000,
+                                                    "description": "The blockchain identifier of the request"
+                                                },
+                                                "nextActionLastChangedAt": {
+                                                    "anyOf": [
+                                                        {
+                                                            "type": "string",
+                                                            "format": "date"
+                                                        },
+                                                        {
+                                                            "type": "string",
+                                                            "format": "date-time"
+                                                        },
+                                                        {
+                                                            "type": "string",
+                                                            "format": "date-time"
+                                                        }
+                                                    ],
+                                                    "description": "nextActionLastChangedAt as the caller last read it. A request whose action or error changed since then is skipped, so an error the caller has not seen stays in Needs Action."
+                                                }
+                                            },
+                                            "required": [
+                                                "blockchainIdentifier",
+                                                "nextActionLastChangedAt"
+                                            ]
+                                        },
+                                        "minItems": 1,
+                                        "maxItems": 100,
+                                        "description": "The requests to acknowledge"
+                                    }
+                                },
+                                "required": [
+                                    "network",
+                                    "requests"
+                                ],
+                                "example": {
+                                    "network": "Preprod",
+                                    "requests": [
+                                        {
+                                            "blockchainIdentifier": "blockchain_identifier",
+                                            "nextActionLastChangedAt": "2024-04-20T18:04:20.000Z"
+                                        }
+                                    ]
+                                }
+                            }
+                        }
+                    }
+                },
+                "responses": {
+                    "200": {
+                        "description": "Acknowledged count",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "status": {
+                                            "type": "string",
+                                            "enum": [
+                                                "success"
+                                            ]
+                                        },
+                                        "data": {
+                                            "type": "object",
+                                            "properties": {
+                                                "acknowledgedCount": {
+                                                    "type": "number",
+                                                    "description": "Requests that were in Needs Action and are now acknowledged. Others in the list are skipped."
+                                                }
+                                            },
+                                            "required": [
+                                                "acknowledgedCount"
+                                            ]
+                                        }
+                                    },
+                                    "required": [
+                                        "status",
+                                        "data"
+                                    ],
+                                    "example": {
+                                        "status": "success",
+                                        "data": {
+                                            "acknowledgedCount": 1
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request (invalid input)"
                     },
                     "401": {
                         "description": "Unauthorized"

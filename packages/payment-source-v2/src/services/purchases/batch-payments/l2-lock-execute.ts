@@ -40,7 +40,10 @@ import { resolveHydraL2WindowOptions } from '@/utils/hydra/l2-slot-context';
 import { requireHydraValidityUpperSlot } from '@/services/hydra-connection-manager/hydra-transaction-evidence';
 import { calculateMinUtxo, DUMMY_RESULT_HASH } from '@/utils/min-utxo';
 import { lockOpenHydraHeadForL2Reservation } from '../../l2-submission';
+import { COLLATERAL_RESERVE_LOVELACE } from '../../wallet-collateral/ensure-collateral-ready';
+import { pickCollateralUtxo } from '@/utils/utxo';
 import { HydraTransactionRejectedError } from '@/lib/hydra/hydra/errors';
+import { assertL2TxWithinMaxSize } from '@/lib/hydra/hydra/l2-tx-size';
 
 type PaymentSourceWithL2Relations = Prisma.PaymentSourceGetPayload<{
 	include: {
@@ -208,7 +211,7 @@ export async function executeL2Lock(
 	// deposit has to wait, and that falls out of selection below.
 	const pendingIncrementRefs = hydraProvider.getPendingIncrementUtxoRefs?.() ?? new Set<string>();
 	const tFetchUtxos = Date.now();
-	const allWalletUtxos = await wallet.getUtxos();
+	const allWalletUtxos = hydraProvider.spendableUTxOs(await wallet.getUtxos());
 	const fetchUtxosMs = Date.now() - tFetchUtxos;
 	const walletUtxos = allWalletUtxos.filter(
 		(utxo) => !pendingIncrementRefs.has(`${utxo.input.txHash}#${utxo.input.outputIndex}`.toLowerCase()),
@@ -276,6 +279,8 @@ export async function executeL2Lock(
 	const tSign = Date.now();
 	const signedTx = await wallet.signTx(completeTx);
 	const signMs = Date.now() - tSign;
+	// Before the reservation: a refusal at submit would hold it fail-closed.
+	assertL2TxWithinMaxSize(signedTx, protocolParameters.maxTxSize);
 	const intendedTxHash = resolveTxHash(signedTx);
 	const invalidHereafterSlot = requireHydraValidityUpperSlot(signedTx);
 	// Build/sign can take long enough for the original Tick to become stale or
@@ -302,6 +307,7 @@ export async function executeL2Lock(
 		buyerReturnAddress,
 		collateralReturnLovelace: valuePlan.collateralReturnLovelace,
 		trustedHeadTimeMs: reservationHeadTimeMs,
+		walletHoldsCollateral: pickCollateralUtxo(walletUtxos, COLLATERAL_RESERVE_LOVELACE) != null,
 	});
 
 	const reserveMs = Date.now() - tReserve;
@@ -413,6 +419,7 @@ async function reserveL2LockBeforeSubmit(params: {
 	buyerReturnAddress: string | null;
 	collateralReturnLovelace: bigint;
 	trustedHeadTimeMs: number;
+	walletHoldsCollateral: boolean;
 }): Promise<L2LockReservation> {
 	const {
 		request,
@@ -424,10 +431,11 @@ async function reserveL2LockBeforeSubmit(params: {
 		buyerReturnAddress,
 		collateralReturnLovelace,
 		trustedHeadTimeMs,
+		walletHoldsCollateral,
 	} = params;
 	return await prisma.$transaction(
 		async (tx) => {
-			await lockOpenHydraHeadForL2Reservation(tx, hydraHeadId);
+			await lockOpenHydraHeadForL2Reservation(tx, hydraHeadId, { walletHoldsCollateral });
 			const l2Transaction = await tx.transaction.create({
 				data: {
 					intendedTxHash,

@@ -4,6 +4,7 @@ import { retryOnSerializationConflict } from '@masumi/payment-core/db-retry';
 import { logger } from '@masumi/payment-core/logger';
 import {
 	PaymentAction,
+	HydraDecommitStatus,
 	HydraHeadStatus,
 	Prisma,
 	PurchasingAction,
@@ -11,6 +12,7 @@ import {
 	TransactionStatus,
 } from '@/generated/prisma/client';
 import { HydraTransactionRejectedError, HydraTransportError } from '@/lib/hydra/hydra/errors';
+import { assertL2TxWithinMaxSize } from '@/lib/hydra/hydra/l2-tx-size';
 import {
 	requireHydraInputRefs,
 	requireHydraValidityUpperSlot,
@@ -18,6 +20,9 @@ import {
 import { isHydraHeadOnPausedHostLocked } from '@/services/hydra-host/pause';
 import { connectPreviousAction, createNextPaymentAction, createNextPurchaseAction } from '@/services/shared';
 import { LOOKUP_DEFERRED_PREFIX } from '../lookup-defer';
+import { PENDING_STALE_AFTER_MS, PREPARING_STALE_AFTER_MS } from '@/services/hydra-decommit/stale';
+
+const MAX_L2_REJECTION_REASON_LENGTH = 500;
 
 export type ReservedL2SubmissionOutcome =
 	| { status: 'accepted'; intendedTxHash: string; txHash: string }
@@ -27,8 +32,13 @@ export type ReservedL2SubmissionOutcome =
 			phase: 'submit' | 'hash-mismatch' | 'rollback';
 			intendedTxHash: string;
 			error: unknown;
-			rejectionError?: HydraTransactionRejectedError | HydraTransportError;
+			rejectionError?: HydraTransportError;
 	  }
+	/**
+	 * @deprecated Compatibility discriminator for the six existing action callers.
+	 * executeReservedL2Submission never emits it. A node rejection returns
+	 * `ambiguous`; legacy checks must not authorize release on TxInvalid.
+	 */
 	| { status: 'definitively-rejected'; intendedTxHash: string; error: HydraTransactionRejectedError }
 	/**
 	 * The command never left this process, so there is no transaction to
@@ -45,16 +55,29 @@ export type ReservedL2SubmissionOutcome =
  * The row lock closes the race where a scheduler built against an Open head,
  * the head reached Final, and the scheduler then persisted a new reservation
  * immediately before the reconciler disconnected its evidence sockets.
+ *
+ * A new escrow (`newEscrow`) is also refused while the head's collateral is
+ * drained. A collateral withdrawal marks the head under this same lock, so an
+ * escrow admitted afterwards could not be settled until collateral returns.
+ * The mark is lifted here, once no withdrawal is in flight and the wallet holds
+ * collateral again; until then the request waits rather than locking funds.
  */
 export async function lockOpenHydraHeadForL2Reservation(
 	tx: Prisma.TransactionClient,
 	hydraHeadId: string,
+	newEscrow?: { walletHoldsCollateral: boolean },
 ): Promise<void> {
 	const heads = await tx.$queryRaw<
-		Array<{ status: HydraHeadStatus; isEnabled: boolean; isClosing: boolean; initTxHash: string | null }>
+		Array<{
+			status: HydraHeadStatus;
+			isEnabled: boolean;
+			isClosing: boolean;
+			initTxHash: string | null;
+			collateralDrainedAt: Date | null;
+		}>
 	>(
 		Prisma.sql`
-			SELECT "status", "isEnabled", "isClosing", "initTxHash"
+			SELECT "status", "isEnabled", "isClosing", "initTxHash", "collateralDrainedAt"
 			FROM "HydraHead"
 			WHERE "id" = ${hydraHeadId}
 			FOR UPDATE
@@ -80,6 +103,35 @@ export async function lockOpenHydraHeadForL2Reservation(
 	if (await isHydraHeadOnPausedHostLocked(tx, hydraHeadId)) {
 		throw new Error(`${LOOKUP_DEFERRED_PREFIX} Hydra head ${hydraHeadId} is on a paused hydra host`);
 	}
+	if (newEscrow == null || head.collateralDrainedAt == null) return;
+
+	// A withdrawal the head has not yet taken out of its snapshot leaves the
+	// drained inputs visible there, so the wallet's collateral only counts as
+	// restored once none is in flight. Approved is past that point: the head
+	// already removed the value. Rows past the withdrawal claim's own age limits
+	// are abandoned, and must not hold new escrows off forever.
+	const now = Date.now();
+	const withdrawalInFlight = await tx.hydraDecommit.count({
+		where: {
+			hydraHeadId,
+			OR: [
+				{
+					status: HydraDecommitStatus.Preparing,
+					createdAt: { gt: new Date(now - PREPARING_STALE_AFTER_MS) },
+				},
+				{
+					status: HydraDecommitStatus.Pending,
+					updatedAt: { gt: new Date(now - PENDING_STALE_AFTER_MS) },
+				},
+			],
+		},
+	});
+	if (withdrawalInFlight > 0 || !newEscrow.walletHoldsCollateral) {
+		throw new Error(
+			`${LOOKUP_DEFERRED_PREFIX} Hydra head ${hydraHeadId} collateral was withdrawn; new escrows wait until it is restored`,
+		);
+	}
+	await tx.hydraHead.update({ where: { id: hydraHeadId }, data: { collateralDrainedAt: null } });
 }
 
 type ReservedL2SubmissionCallbacks<TReservation> = {
@@ -96,14 +148,15 @@ type ReservedL2SubmissionCallbacks<TReservation> = {
 /**
  * Submit an L2 transaction without ever losing ownership of an ambiguous body.
  *
- * The durable reservation always precedes NewTx. Only hydra-node's explicit,
- * transaction-specific rejection permits rollback; every transport/protocol or
- * post-accept database failure leaves the reservation Pending for confirmed-CBOR
- * reconciliation.
+ * The durable reservation always precedes NewTx. Only a command that never
+ * reached the transport permits immediate rollback. A node rejection cannot
+ * exclude earlier acceptance of the same body, so it retains the reservation
+ * for confirmed-CBOR reconciliation or explicit recovery.
  */
 export async function executeReservedL2Submission<TReservation>(
 	callbacks: ReservedL2SubmissionCallbacks<TReservation>,
 ): Promise<ReservedL2SubmissionOutcome> {
+	assertL2TxWithinMaxSize(callbacks.signedTx);
 	const intendedTxHash = (callbacks.resolveIntendedTxHash ?? ((tx) => String(resolveTxHash(tx))))(callbacks.signedTx);
 	const invalidHereafterSlot = (callbacks.resolveValidityUpperSlot ?? requireHydraValidityUpperSlot)(
 		callbacks.signedTx,
@@ -116,13 +169,9 @@ export async function executeReservedL2Submission<TReservation>(
 	try {
 		txHash = await callbacks.submit(callbacks.signedTx);
 	} catch (error) {
-		// Two errors permit rollback, for opposite reasons. A rejection is the head
-		// judging this exact body and refusing it. A transport error is the
-		// command never reaching the socket at all: the class is raised only while
-		// `wasQueued` is false — the provider was withdrawn, or the transport
-		// closed or timed out before any byte was handed over — and its own
-		// contract says retrying is safe. Everything else, including
-		// `HydraTransportAmbiguousError`, stays held for reconciliation.
+		// A transport error means the command never reached the socket. The class
+		// is raised only while `wasQueued` is false, so retrying is safe. All other
+		// errors stay held for reconciliation. TxInvalid can follow earlier acceptance.
 		//
 		// Treating a never-sent command as ambiguous was not a harmless excess of
 		// caution: nothing reconciles a transaction that does not exist. The
@@ -130,12 +179,10 @@ export async function executeReservedL2Submission<TReservation>(
 		// stayed in its `*Initiated` action, and the head's final handoff refused
 		// to complete for every request in that head, because it counts pending L2
 		// transactions and this one could never reach zero.
-		if (error instanceof HydraTransactionRejectedError || error instanceof HydraTransportError) {
+		if (error instanceof HydraTransportError) {
 			try {
 				await callbacks.rollback(reservation, intendedTxHash);
-				return error instanceof HydraTransportError
-					? { status: 'not-dispatched', intendedTxHash, error }
-					: { status: 'definitively-rejected', intendedTxHash, error };
+				return { status: 'not-dispatched', intendedTxHash, error };
 			} catch (rollbackError) {
 				return {
 					status: 'ambiguous',
@@ -247,10 +294,14 @@ export async function submitReservedL2Action(
 	if (!(params.walletLockedAt instanceof Date) || !Number.isFinite(params.walletLockedAt.getTime())) {
 		throw new Error(`L2 wallet ${params.walletId} has no valid scheduler lease for ${params.operation}`);
 	}
+	let reservedTransactionId: string | undefined;
 	const outcome = await executeReservedL2Submission<L2ActionReservation>({
 		signedTx: params.signedTx,
-		reserve: async (intendedTxHash, invalidHereafterSlot, inputRefs) =>
-			await reserveL2Action(params, intendedTxHash, invalidHereafterSlot, inputRefs),
+		reserve: async (intendedTxHash, invalidHereafterSlot, inputRefs) => {
+			const reservation = await reserveL2Action(params, intendedTxHash, invalidHereafterSlot, inputRefs);
+			reservedTransactionId = reservation.transactionId;
+			return reservation;
+		},
 		submit: params.submitTx,
 		finalize: async (reservation, txHash, intendedTxHash) =>
 			await finalizeL2Action(params, reservation, txHash, intendedTxHash),
@@ -264,10 +315,36 @@ export async function submitReservedL2Action(
 		hydraHeadId: params.hydraHeadId,
 		intendedTxHash: outcome.intendedTxHash,
 	};
+	if (
+		outcome.status === 'ambiguous' &&
+		outcome.error instanceof HydraTransactionRejectedError &&
+		reservedTransactionId !== undefined
+	) {
+		try {
+			// Diagnostic only. Persist it for reviewed recovery after a restart;
+			// a rejection never authorizes release or overwrites confirmation.
+			await prisma.transaction.updateMany({
+				where: {
+					id: reservedTransactionId,
+					intendedTxHash: outcome.intendedTxHash,
+					hydraHeadId: params.hydraHeadId,
+					status: TransactionStatus.Pending,
+					l2RejectedByHeadAt: null,
+				},
+				data: {
+					l2RejectedByHeadAt: new Date(),
+					l2RejectedByHeadReason: outcome.error.message.slice(0, MAX_L2_REJECTION_REASON_LENGTH),
+				},
+			});
+		} catch (error) {
+			logger.warn('L2 rejection diagnostic could not be persisted; reservation retained', { ...context, error });
+		}
+	}
 	if (outcome.status === 'accepted') {
 		logger.info('L2 action submitted to head', { ...context, txHash: outcome.txHash });
 	} else if (outcome.status === 'definitively-rejected') {
-		logger.warn('L2 action explicitly rejected; matching reservation rolled back', {
+		// Compatibility only. The current executor never returns this status.
+		logger.warn('Legacy L2 definitive-rejection outcome', {
 			...context,
 			error: outcome.error,
 		});
@@ -418,6 +495,10 @@ async function rollbackL2Action(
 						data: { status: TransactionStatus.RolledBack },
 					});
 
+					// A completed rollback returns to the exact Requested action this
+					// caller read. A fresh action id would make its exhaustion marker
+					// stale immediately. Keep the attempted Initiated action in history;
+					// every later reservation still gets its own distinct Initiated id.
 					if (params.requestKind === 'payment') {
 						await tx.paymentRequest.update({
 							where: {
@@ -427,8 +508,13 @@ async function rollbackL2Action(
 								layer: TransactionLayer.L2,
 							},
 							data: {
-								...connectPreviousAction(reservation.initiatedActionId),
-								...createNextPaymentAction(params.retryAction, params.retryActionData),
+								ActionHistory: {
+									disconnect: { id: params.nextActionId },
+									connect: { id: reservation.initiatedActionId },
+								},
+								NextAction: {
+									connect: { id: params.nextActionId, requestedAction: params.retryAction, ...params.retryActionData },
+								},
 								CurrentTransaction: { connect: { id: params.previousTransactionId } },
 								TransactionHistory: {
 									disconnect: { id: params.previousTransactionId },
@@ -445,8 +531,13 @@ async function rollbackL2Action(
 								layer: TransactionLayer.L2,
 							},
 							data: {
-								...connectPreviousAction(reservation.initiatedActionId),
-								...createNextPurchaseAction(params.retryAction, params.retryActionData),
+								ActionHistory: {
+									disconnect: { id: params.nextActionId },
+									connect: { id: reservation.initiatedActionId },
+								},
+								NextAction: {
+									connect: { id: params.nextActionId, requestedAction: params.retryAction, ...params.retryActionData },
+								},
 								CurrentTransaction: { connect: { id: params.previousTransactionId } },
 								TransactionHistory: {
 									disconnect: { id: params.previousTransactionId },
