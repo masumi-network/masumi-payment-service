@@ -5749,6 +5749,9 @@ export const X402WalletSchema = {
         updatedAt: {
             type: 'string',
             format: 'date-time'
+        },
+        guardedWallet: {
+            $ref: '#/components/schemas/X402GuardedWallet'
         }
     },
     required: [
@@ -5761,6 +5764,82 @@ export const X402WalletSchema = {
         'createdById',
         'createdAt',
         'updatedAt'
+    ]
+} as const;
+
+export const X402GuardedWalletSchema = {
+    type: 'object',
+    nullable: true,
+    properties: {
+        id: {
+            type: 'string'
+        },
+        createdAt: {
+            type: 'string',
+            format: 'date-time'
+        },
+        updatedAt: {
+            type: 'string',
+            format: 'date-time'
+        },
+        evmWalletId: {
+            type: 'string'
+        },
+        exchainWalletId: {
+            type: 'string',
+            pattern: '^wal_[0-9A-HJKMNP-TV-Z]{26}$'
+        },
+        safeAddress: {
+            type: 'string',
+            pattern: '^0x[a-fA-F0-9]{40}$'
+        },
+        ownerAddress: {
+            type: 'string',
+            pattern: '^0x[a-fA-F0-9]{40}$'
+        },
+        owners: {
+            type: 'array',
+            items: {
+                type: 'string',
+                pattern: '^0x[a-fA-F0-9]{40}$'
+            }
+        },
+        shadow: {
+            type: 'boolean'
+        },
+        governedAssets: {
+            type: 'array',
+            items: {
+                type: 'string',
+                pattern: '^eip155:[0-9]+\\/erc20:0x[0-9a-f]{40}$'
+            }
+        },
+        constitutionId: {
+            type: 'string'
+        },
+        mandateEnglish: {
+            type: 'string'
+        },
+        saltNonce: {
+            type: 'string',
+            nullable: true,
+            pattern: '^0x[a-fA-F0-9]{64}$'
+        }
+    },
+    required: [
+        'id',
+        'createdAt',
+        'updatedAt',
+        'evmWalletId',
+        'exchainWalletId',
+        'safeAddress',
+        'ownerAddress',
+        'owners',
+        'shadow',
+        'governedAssets',
+        'constitutionId',
+        'mandateEnglish',
+        'saltNonce'
     ]
 } as const;
 
@@ -6075,6 +6154,224 @@ export const X402LowBalanceRuleSchema = {
         'lastAlertedAt',
         'createdAt',
         'updatedAt'
+    ]
+} as const;
+
+export const X402ExchainSignersSchema = {
+    type: 'object',
+    properties: {
+        network: {
+            type: 'string',
+            enum: [
+                'preprod',
+                'mainnet'
+            ]
+        },
+        chainId: {
+            type: 'integer',
+            minimum: 0,
+            exclusiveMinimum: true
+        },
+        chainIds: {
+            type: 'array',
+            items: {
+                type: 'integer',
+                minimum: 0,
+                exclusiveMinimum: true
+            }
+        },
+        signers: {
+            type: 'array',
+            items: {
+                type: 'object',
+                properties: {
+                    address: {
+                        type: 'string',
+                        pattern: '^0x[a-fA-F0-9]{40}$'
+                    },
+                    member: {
+                        type: 'string'
+                    },
+                    pcr0: {
+                        type: 'string'
+                    }
+                },
+                required: [
+                    'address'
+                ]
+            }
+        },
+        safe: {
+            type: 'object',
+            properties: {
+                version: {
+                    type: 'string'
+                },
+                singleton: {
+                    type: 'string',
+                    pattern: '^0x[a-fA-F0-9]{40}$'
+                },
+                proxyFactory: {
+                    type: 'string',
+                    pattern: '^0x[a-fA-F0-9]{40}$'
+                },
+                fallbackHandler: {
+                    type: 'string',
+                    pattern: '^0x[a-fA-F0-9]{40}$'
+                },
+                multiSendCallOnly: {
+                    type: 'string',
+                    pattern: '^0x[a-fA-F0-9]{40}$'
+                },
+                permit2: {
+                    type: 'string',
+                    pattern: '^0x[a-fA-F0-9]{40}$'
+                }
+            },
+            required: [
+                'version',
+                'singleton',
+                'proxyFactory',
+                'fallbackHandler',
+                'multiSendCallOnly',
+                'permit2'
+            ]
+        }
+    },
+    required: [
+        'network',
+        'chainId',
+        'signers',
+        'safe'
+    ]
+} as const;
+
+export const X402GuardedFeesSchema = {
+    type: 'object',
+    properties: {
+        walletId: {
+            type: 'string',
+            pattern: '^wal_[0-9A-HJKMNP-TV-Z]{26}$'
+        },
+        charged: {
+            type: 'boolean'
+        },
+        bps: {
+            type: 'integer'
+        },
+        settleAt: {
+            type: 'string',
+            pattern: '^\\d+$'
+        },
+        payTo: {
+            type: 'string',
+            pattern: '^0x[a-fA-F0-9]{40}$'
+        },
+        accrued: {
+            type: 'string',
+            pattern: '^\\d+$'
+        },
+        pending: {
+            type: 'string',
+            pattern: '^\\d+$'
+        },
+        paid: {
+            type: 'string',
+            pattern: '^\\d+$'
+        },
+        due: {
+            type: 'string',
+            pattern: '^\\d+$'
+        },
+        settlements: {
+            type: 'array',
+            items: {
+                type: 'object',
+                properties: {
+                    nonce: {
+                        type: 'string',
+                        pattern: '^0x[a-fA-F0-9]{64}$'
+                    },
+                    amount: {
+                        type: 'string',
+                        pattern: '^\\d+$'
+                    },
+                    validBefore: {
+                        type: 'integer'
+                    },
+                    safeTxHash: {
+                        type: 'string',
+                        pattern: '^0x[a-fA-F0-9]{64}$'
+                    },
+                    status: {
+                        type: 'string',
+                        enum: [
+                            'pending',
+                            'paid',
+                            'void'
+                        ]
+                    }
+                },
+                required: [
+                    'nonce',
+                    'amount',
+                    'status'
+                ]
+            }
+        },
+        assets: {
+            type: 'array',
+            items: {
+                type: 'object',
+                properties: {
+                    asset: {
+                        type: 'string'
+                    },
+                    symbol: {
+                        type: 'string'
+                    },
+                    decimals: {
+                        type: 'integer'
+                    },
+                    accrued: {
+                        type: 'string',
+                        pattern: '^\\d+$'
+                    },
+                    pending: {
+                        type: 'string',
+                        pattern: '^\\d+$'
+                    },
+                    paid: {
+                        type: 'string',
+                        pattern: '^\\d+$'
+                    },
+                    due: {
+                        type: 'string',
+                        pattern: '^\\d+$'
+                    }
+                },
+                required: [
+                    'asset',
+                    'symbol',
+                    'decimals',
+                    'accrued',
+                    'pending',
+                    'paid',
+                    'due'
+                ]
+            }
+        }
+    },
+    required: [
+        'walletId',
+        'charged',
+        'bps',
+        'settleAt',
+        'accrued',
+        'pending',
+        'paid',
+        'due',
+        'settlements'
     ]
 } as const;
 

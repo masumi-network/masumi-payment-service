@@ -6,6 +6,7 @@ import {
 	X402PaymentDirection,
 	X402PaymentStatus,
 } from '@/generated/prisma/client';
+import { x402GuardedWalletSchema } from './guarded-schemas';
 
 export const caip2Eip155Schema = z
 	.string()
@@ -183,6 +184,7 @@ export const walletSchemaOutput = z
 			),
 		createdAt: z.date(),
 		updatedAt: z.date(),
+		guardedWallet: x402GuardedWalletSchema.nullable().optional(),
 	})
 	.openapi('X402Wallet');
 

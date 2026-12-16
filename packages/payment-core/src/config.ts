@@ -273,6 +273,24 @@ if (checkFundTransferConfirmationInterval < 5)
 const lowBalanceDefaultRulesMainnet = parseLowBalanceDefaultRules('LOW_BALANCE_DEFAULT_RULES_MAINNET');
 const lowBalanceDefaultRulesPreprod = parseLowBalanceDefaultRules('LOW_BALANCE_DEFAULT_RULES_PREPROD');
 
+function parseExchainOrigin(name: string, rawValue: string | undefined): string | null {
+	const value = rawValue?.trim();
+	if (!value) return null;
+	let url: URL;
+	try {
+		url = new URL(value);
+	} catch {
+		throw new Error(`${name} must be a valid http(s) URL`);
+	}
+	if (url.protocol !== 'https:' && url.protocol !== 'http:') {
+		throw new Error(`${name} must use http or https`);
+	}
+	if (url.username || url.password) {
+		throw new Error(`${name} must not contain credentials`);
+	}
+	return url.origin;
+}
+
 export const CONFIG = {
 	PORT: process.env.PORT ?? '3001',
 	DATABASE_URL: process.env.DATABASE_URL,
@@ -315,6 +333,11 @@ export const CONFIG = {
 	LOW_BALANCE_DEFAULT_RULES_PREPROD: lowBalanceDefaultRulesPreprod,
 	CHECK_FUND_TRANSFER_INTERVAL: checkFundTransferInterval,
 	CHECK_FUND_TRANSFER_CONFIRMATION_INTERVAL: checkFundTransferConfirmationInterval,
+	// Node-scoped bearer token for Exchain's API. Backend only: it must never reach a browser.
+	EXCHAIN_NODE_TOKEN: process.env.EXCHAIN_COSIGN_API_KEY?.trim() || null,
+	EXCHAIN_COSIGN_URL: parseExchainOrigin('EXCHAIN_COSIGN_URL', process.env.EXCHAIN_COSIGN_URL),
+	EXCHAIN_NODE_ID: process.env.EXCHAIN_NODE_ID?.trim() || null,
+	EXCHAIN_ORG_ID: process.env.EXCHAIN_ORG_ID?.trim() || null,
 	// Prisma span filtering: only export outlier (slow) queries and cap volume
 	OTEL_PRISMA_OUTLIER_THRESHOLD_MS: parseNumberEnv(
 		'OTEL_PRISMA_OUTLIER_THRESHOLD_MS',

@@ -195,6 +195,14 @@ import {
 	x402WalletsCountGet,
 } from './x402';
 import {
+	detachX402GuardedWalletDelete,
+	getX402ExchainSignersGet,
+	getX402GuardedWalletFeesGet,
+	getX402GuardedWalletGet,
+	registerX402GuardedWalletPost,
+	settleX402GuardedWalletFeesPost,
+} from './x402/guarded';
+import {
 	reportExportZipEndpointPost,
 	reportFacetsEndpointGet,
 	reportSummaryEndpointPost,
@@ -433,6 +441,20 @@ export const apiRouter: Routing = {
 				},
 				delete: {
 					post: deleteX402WalletPost,
+				},
+				guarded: {
+					get: getX402GuardedWalletGet,
+					post: registerX402GuardedWalletPost,
+					delete: detachX402GuardedWalletDelete,
+					fees: {
+						get: getX402GuardedWalletFeesGet,
+						post: settleX402GuardedWalletFeesPost,
+					},
+				},
+			},
+			exchain: {
+				signers: {
+					get: getX402ExchainSignersGet,
 				},
 			},
 			networks: {

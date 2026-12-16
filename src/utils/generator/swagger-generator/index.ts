@@ -10,6 +10,7 @@ import { registerRegistrySupportPaths } from './registrars/registry-support';
 import { registerRegistryInboxSupportPaths } from '@/routes/api/registry-inbox/docs';
 import { registerMonitoringPaths } from '@/routes/api/monitoring/docs';
 import { registerX402Paths } from '@/routes/api/x402/docs';
+import { registerX402GuardedPaths } from '@/routes/api/x402/guarded-docs';
 import { registerX402ManagementPaths } from '@/routes/api/x402/management-docs';
 import { registerFundWalletPaths } from '@/routes/api/fund-wallet/docs';
 import { registerFundDistributionPaths } from '@/routes/api/fund-distribution/docs';
@@ -45,6 +46,7 @@ export function generateOpenAPI() {
 	registerMonitoringPaths({ registry, apiKeyAuth });
 	registerX402Paths({ registry, apiKeyAuth });
 	registerX402ManagementPaths({ registry, apiKeyAuth });
+	registerX402GuardedPaths({ registry, apiKeyAuth });
 	registerFundWalletPaths({ registry, apiKeyAuth });
 	registerFundDistributionPaths({ registry, apiKeyAuth });
 	registerHydraPaths({ registry, apiKeyAuth });
