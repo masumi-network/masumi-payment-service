@@ -5748,6 +5748,9 @@
                     "updatedAt": {
                         "type": "string",
                         "format": "date-time"
+                    },
+                    "guardedWallet": {
+                        "$ref": "#/components/schemas/X402GuardedWallet"
                     }
                 },
                 "required": [
@@ -5760,6 +5763,81 @@
                     "createdById",
                     "createdAt",
                     "updatedAt"
+                ]
+            },
+            "X402GuardedWallet": {
+                "type": "object",
+                "nullable": true,
+                "properties": {
+                    "id": {
+                        "type": "string"
+                    },
+                    "createdAt": {
+                        "type": "string",
+                        "format": "date-time"
+                    },
+                    "updatedAt": {
+                        "type": "string",
+                        "format": "date-time"
+                    },
+                    "evmWalletId": {
+                        "type": "string"
+                    },
+                    "exchainWalletId": {
+                        "type": "string",
+                        "pattern": "^wal_[0-9A-HJKMNP-TV-Z]{26}$"
+                    },
+                    "safeAddress": {
+                        "type": "string",
+                        "pattern": "^0x[a-fA-F0-9]{40}$"
+                    },
+                    "ownerAddress": {
+                        "type": "string",
+                        "pattern": "^0x[a-fA-F0-9]{40}$"
+                    },
+                    "owners": {
+                        "type": "array",
+                        "items": {
+                            "type": "string",
+                            "pattern": "^0x[a-fA-F0-9]{40}$"
+                        }
+                    },
+                    "shadow": {
+                        "type": "boolean"
+                    },
+                    "governedAssets": {
+                        "type": "array",
+                        "items": {
+                            "type": "string",
+                            "pattern": "^eip155:[0-9]+\\/erc20:0x[0-9a-f]{40}$"
+                        }
+                    },
+                    "constitutionId": {
+                        "type": "string"
+                    },
+                    "mandateEnglish": {
+                        "type": "string"
+                    },
+                    "saltNonce": {
+                        "type": "string",
+                        "nullable": true,
+                        "pattern": "^0x[a-fA-F0-9]{64}$"
+                    }
+                },
+                "required": [
+                    "id",
+                    "createdAt",
+                    "updatedAt",
+                    "evmWalletId",
+                    "exchainWalletId",
+                    "safeAddress",
+                    "ownerAddress",
+                    "owners",
+                    "shadow",
+                    "governedAssets",
+                    "constitutionId",
+                    "mandateEnglish",
+                    "saltNonce"
                 ]
             },
             "X402WalletCreated": {
@@ -6070,6 +6148,222 @@
                     "lastAlertedAt",
                     "createdAt",
                     "updatedAt"
+                ]
+            },
+            "X402ExchainSigners": {
+                "type": "object",
+                "properties": {
+                    "network": {
+                        "type": "string",
+                        "enum": [
+                            "preprod",
+                            "mainnet"
+                        ]
+                    },
+                    "chainId": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "exclusiveMinimum": true
+                    },
+                    "chainIds": {
+                        "type": "array",
+                        "items": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "exclusiveMinimum": true
+                        }
+                    },
+                    "signers": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "address": {
+                                    "type": "string",
+                                    "pattern": "^0x[a-fA-F0-9]{40}$"
+                                },
+                                "member": {
+                                    "type": "string"
+                                },
+                                "pcr0": {
+                                    "type": "string"
+                                }
+                            },
+                            "required": [
+                                "address"
+                            ]
+                        }
+                    },
+                    "safe": {
+                        "type": "object",
+                        "properties": {
+                            "version": {
+                                "type": "string"
+                            },
+                            "singleton": {
+                                "type": "string",
+                                "pattern": "^0x[a-fA-F0-9]{40}$"
+                            },
+                            "proxyFactory": {
+                                "type": "string",
+                                "pattern": "^0x[a-fA-F0-9]{40}$"
+                            },
+                            "fallbackHandler": {
+                                "type": "string",
+                                "pattern": "^0x[a-fA-F0-9]{40}$"
+                            },
+                            "multiSendCallOnly": {
+                                "type": "string",
+                                "pattern": "^0x[a-fA-F0-9]{40}$"
+                            },
+                            "permit2": {
+                                "type": "string",
+                                "pattern": "^0x[a-fA-F0-9]{40}$"
+                            }
+                        },
+                        "required": [
+                            "version",
+                            "singleton",
+                            "proxyFactory",
+                            "fallbackHandler",
+                            "multiSendCallOnly",
+                            "permit2"
+                        ]
+                    }
+                },
+                "required": [
+                    "network",
+                    "chainId",
+                    "signers",
+                    "safe"
+                ]
+            },
+            "X402GuardedFees": {
+                "type": "object",
+                "properties": {
+                    "walletId": {
+                        "type": "string",
+                        "pattern": "^wal_[0-9A-HJKMNP-TV-Z]{26}$"
+                    },
+                    "charged": {
+                        "type": "boolean"
+                    },
+                    "bps": {
+                        "type": "integer"
+                    },
+                    "settleAt": {
+                        "type": "string",
+                        "pattern": "^\\d+$"
+                    },
+                    "payTo": {
+                        "type": "string",
+                        "pattern": "^0x[a-fA-F0-9]{40}$"
+                    },
+                    "accrued": {
+                        "type": "string",
+                        "pattern": "^\\d+$"
+                    },
+                    "pending": {
+                        "type": "string",
+                        "pattern": "^\\d+$"
+                    },
+                    "paid": {
+                        "type": "string",
+                        "pattern": "^\\d+$"
+                    },
+                    "due": {
+                        "type": "string",
+                        "pattern": "^\\d+$"
+                    },
+                    "settlements": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "nonce": {
+                                    "type": "string",
+                                    "pattern": "^0x[a-fA-F0-9]{64}$"
+                                },
+                                "amount": {
+                                    "type": "string",
+                                    "pattern": "^\\d+$"
+                                },
+                                "validBefore": {
+                                    "type": "integer"
+                                },
+                                "safeTxHash": {
+                                    "type": "string",
+                                    "pattern": "^0x[a-fA-F0-9]{64}$"
+                                },
+                                "status": {
+                                    "type": "string",
+                                    "enum": [
+                                        "pending",
+                                        "paid",
+                                        "void"
+                                    ]
+                                }
+                            },
+                            "required": [
+                                "nonce",
+                                "amount",
+                                "status"
+                            ]
+                        }
+                    },
+                    "assets": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "asset": {
+                                    "type": "string"
+                                },
+                                "symbol": {
+                                    "type": "string"
+                                },
+                                "decimals": {
+                                    "type": "integer"
+                                },
+                                "accrued": {
+                                    "type": "string",
+                                    "pattern": "^\\d+$"
+                                },
+                                "pending": {
+                                    "type": "string",
+                                    "pattern": "^\\d+$"
+                                },
+                                "paid": {
+                                    "type": "string",
+                                    "pattern": "^\\d+$"
+                                },
+                                "due": {
+                                    "type": "string",
+                                    "pattern": "^\\d+$"
+                                }
+                            },
+                            "required": [
+                                "asset",
+                                "symbol",
+                                "decimals",
+                                "accrued",
+                                "pending",
+                                "paid",
+                                "due"
+                            ]
+                        }
+                    }
+                },
+                "required": [
+                    "walletId",
+                    "charged",
+                    "bps",
+                    "settleAt",
+                    "accrued",
+                    "pending",
+                    "paid",
+                    "due",
+                    "settlements"
                 ]
             },
             "FundWalletList": {
@@ -31922,6 +32216,974 @@
                                                     ]
                                                 }
                                             ]
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        "/x402/exchain/signers": {
+            "get": {
+                "description": "Reads Exchain enclave signer addresses, supported EVM chain ids, and Safe v1.4.1 contract addresses.",
+                "summary": "Get Exchain x402 signers and Safe contracts. (admin access required)",
+                "tags": [
+                    "x402"
+                ],
+                "security": [
+                    {
+                        "API-Key": []
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "Exchain x402 signers and Safe configuration",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "status": {
+                                            "type": "string",
+                                            "enum": [
+                                                "success"
+                                            ]
+                                        },
+                                        "data": {
+                                            "$ref": "#/components/schemas/X402ExchainSigners"
+                                        }
+                                    },
+                                    "required": [
+                                        "status",
+                                        "data"
+                                    ],
+                                    "example": {
+                                        "status": "success",
+                                        "data": {
+                                            "network": "preprod",
+                                            "chainId": 84532,
+                                            "chainIds": [
+                                                84532,
+                                                11155111
+                                            ],
+                                            "signers": [
+                                                {
+                                                    "address": "0x2059324c090f6903a3dea3d7076549929c09a536",
+                                                    "member": "software"
+                                                }
+                                            ],
+                                            "safe": {
+                                                "version": "1.4.1",
+                                                "singleton": "0x29fcb43b46531bca003ddc8fcb67ffe91900c762",
+                                                "proxyFactory": "0x4e1dcf7ad4e460cfd30791ccc4f9c8a4f820ec67",
+                                                "fallbackHandler": "0xfd0732dc9e303f09fcef3a7388ad10a83459ec99",
+                                                "multiSendCallOnly": "0xa83c336b20401af773b6219ba5027174338d1836",
+                                                "permit2": "0x000000000022d473030f116ddee9f6b43ac78ba3"
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        "/x402/wallets/guarded": {
+            "get": {
+                "description": "Reads the Exchain guarded Safe v1.4.1 configuration attached to a managed EVM Purchasing wallet.",
+                "summary": "Get guarded Exchain Safe for an x402 wallet. (read access required; owner and network scoped)",
+                "tags": [
+                    "x402"
+                ],
+                "security": [
+                    {
+                        "API-Key": []
+                    }
+                ],
+                "parameters": [
+                    {
+                        "schema": {
+                            "type": "string",
+                            "minLength": 1,
+                            "description": "Managed EVM Purchasing wallet id"
+                        },
+                        "required": true,
+                        "description": "Managed EVM Purchasing wallet id",
+                        "name": "evmWalletId",
+                        "in": "query"
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "Guarded x402 wallet configuration",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "status": {
+                                            "type": "string",
+                                            "enum": [
+                                                "success"
+                                            ]
+                                        },
+                                        "data": {
+                                            "type": "object",
+                                            "properties": {
+                                                "guardedWallet": {
+                                                    "$ref": "#/components/schemas/X402GuardedWallet"
+                                                }
+                                            },
+                                            "required": [
+                                                "guardedWallet"
+                                            ]
+                                        }
+                                    },
+                                    "required": [
+                                        "status",
+                                        "data"
+                                    ],
+                                    "example": {
+                                        "status": "success",
+                                        "data": {
+                                            "guardedWallet": {
+                                                "id": "cmguarded0000000000000001",
+                                                "createdAt": "2026-12-16T18:00:00.000Z",
+                                                "updatedAt": "2026-12-16T18:00:00.000Z",
+                                                "evmWalletId": "cmwallet00000000000000001",
+                                                "exchainWalletId": "wal_01M53M3ZNQQ4DDNPE4262QAZ28",
+                                                "safeAddress": "0x5afe5afe5afe5afe5afe5afe5afe5afe5afe5afe",
+                                                "ownerAddress": "0x3333333333333333333333333333333333333333",
+                                                "owners": [
+                                                    "0x4a62316623ad457f02cdc5d997ded67a383ec569",
+                                                    "0x2059324c090f6903a3dea3d7076549929c09a536"
+                                                ],
+                                                "shadow": false,
+                                                "governedAssets": [
+                                                    "eip155:84532/erc20:0x036cbd53842c5426634e7929541ec2318f3dcf7e"
+                                                ],
+                                                "constitutionId": "477f981f3a1edbdc1fa7cbc46f78feea3fed2c693b116fb4dc6b0acf5794f541",
+                                                "mandateEnglish": "No single payment above 1 USDC.",
+                                                "saltNonce": null
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            "post": {
+                "description": "Registers a managed EVM Purchasing wallet with Exchain as a guarded Safe v1.4.1 wallet. Returns owner_signature_required with the consent message if ownerSignature was omitted, not_deployed with deployment calldata if Exchain cannot deploy the Safe, or registered once persisted.",
+                "summary": "Register an x402 wallet with an Exchain guarded Safe. (admin access required)",
+                "tags": [
+                    "x402"
+                ],
+                "security": [
+                    {
+                        "API-Key": []
+                    }
+                ],
+                "requestBody": {
+                    "description": "Exchain x402 Safe registration parameters",
+                    "content": {
+                        "application/json": {
+                            "schema": {
+                                "type": "object",
+                                "properties": {
+                                    "evmWalletId": {
+                                        "type": "string",
+                                        "minLength": 1,
+                                        "description": "Managed EVM Purchasing wallet id to guard"
+                                    },
+                                    "ownerAddress": {
+                                        "type": "string",
+                                        "pattern": "^0x[a-fA-F0-9]{40}$",
+                                        "description": "Owner module address (never a Safe owner; can exit without Exchain)"
+                                    },
+                                    "walletAddress": {
+                                        "type": "string",
+                                        "pattern": "^0x[a-fA-F0-9]{40}$",
+                                        "description": "Expected Safe v1.4.1 CREATE2 address"
+                                    },
+                                    "shadow": {
+                                        "type": "boolean",
+                                        "description": "Journal decisions on the agent EOA without Safe co-signing"
+                                    },
+                                    "permit2Cap": {
+                                        "type": "string",
+                                        "pattern": "^\\d+$",
+                                        "description": "Permit2 approval cap for each governed asset"
+                                    },
+                                    "treasurySafe": {
+                                        "type": "string",
+                                        "pattern": "^0x[a-fA-F0-9]{40}$"
+                                    },
+                                    "sellers": {
+                                        "type": "array",
+                                        "items": {
+                                            "type": "object",
+                                            "properties": {
+                                                "domain": {
+                                                    "type": "string",
+                                                    "pattern": "^[a-z0-9.-]{1,253}$"
+                                                },
+                                                "keys": {
+                                                    "type": "array",
+                                                    "items": {
+                                                        "type": "string",
+                                                        "minLength": 1
+                                                    },
+                                                    "maxItems": 8
+                                                }
+                                            },
+                                            "required": [
+                                                "domain"
+                                            ]
+                                        },
+                                        "maxItems": 64
+                                    },
+                                    "unsignedSellers": {
+                                        "anyOf": [
+                                            {
+                                                "type": "string",
+                                                "enum": [
+                                                    "refuse"
+                                                ]
+                                            },
+                                            {
+                                                "type": "object",
+                                                "properties": {
+                                                    "allowUnder": {
+                                                        "type": "string",
+                                                        "pattern": "^\\d+$"
+                                                    }
+                                                },
+                                                "required": [
+                                                    "allowUnder"
+                                                ]
+                                            }
+                                        ]
+                                    },
+                                    "ownerSignature": {
+                                        "type": "string",
+                                        "pattern": "^0x[0-9a-fA-F]{130}$",
+                                        "description": "EIP-191 signature by ownerAddress over the consent message returned by owner_signature_required"
+                                    },
+                                    "saltNonce": {
+                                        "type": "string",
+                                        "pattern": "^0x[a-fA-F0-9]{64}$",
+                                        "description": "Optional 32-byte CREATE2 salt nonce"
+                                    },
+                                    "governedAsset": {
+                                        "type": "object",
+                                        "properties": {
+                                            "id": {
+                                                "type": "string",
+                                                "pattern": "^eip155:[0-9]+\\/erc20:0x[0-9a-f]{40}$"
+                                            },
+                                            "decimals": {
+                                                "type": "number",
+                                                "enum": [
+                                                    6
+                                                ]
+                                            }
+                                        },
+                                        "required": [
+                                            "id",
+                                            "decimals"
+                                        ]
+                                    },
+                                    "constitution": {
+                                        "anyOf": [
+                                            {
+                                                "type": "object",
+                                                "properties": {
+                                                    "params": {
+                                                        "type": "object",
+                                                        "properties": {
+                                                            "perTxCap": {
+                                                                "type": "string",
+                                                                "pattern": "^\\d+$",
+                                                                "description": "Maximum single payment amount in minor units"
+                                                            },
+                                                            "daily": {
+                                                                "type": "string",
+                                                                "pattern": "^\\d+$",
+                                                                "description": "Rolling 24h outflow limit in minor units"
+                                                            },
+                                                            "perSeller": {
+                                                                "type": "string",
+                                                                "pattern": "^\\d+$",
+                                                                "description": "Rolling 24h per-counterparty limit in minor units"
+                                                            },
+                                                            "perAgent": {
+                                                                "type": "string",
+                                                                "pattern": "^\\d+$",
+                                                                "description": "Rolling 24h per-agent limit in minor units"
+                                                            },
+                                                            "envelope": {
+                                                                "type": "string",
+                                                                "pattern": "^\\d+$",
+                                                                "description": "Lifetime outflow limit in minor units"
+                                                            },
+                                                            "burstPerMinute": {
+                                                                "type": "integer",
+                                                                "minimum": 1,
+                                                                "description": "Maximum payments per 60 seconds"
+                                                            }
+                                                        },
+                                                        "required": [
+                                                            "perTxCap",
+                                                            "daily",
+                                                            "perSeller",
+                                                            "perAgent",
+                                                            "envelope",
+                                                            "burstPerMinute"
+                                                        ]
+                                                    }
+                                                },
+                                                "required": [
+                                                    "params"
+                                                ]
+                                            },
+                                            {
+                                                "type": "object",
+                                                "properties": {
+                                                    "template": {
+                                                        "type": "string",
+                                                        "enum": [
+                                                            "sokosumi-coworker",
+                                                            "enterprise-pilot",
+                                                            "x402-micro"
+                                                        ]
+                                                    },
+                                                    "params": {
+                                                        "type": "object",
+                                                        "properties": {
+                                                            "perTxCap": {
+                                                                "type": "string",
+                                                                "pattern": "^\\d+$",
+                                                                "description": "Maximum single payment amount in minor units"
+                                                            },
+                                                            "daily": {
+                                                                "type": "string",
+                                                                "pattern": "^\\d+$",
+                                                                "description": "Rolling 24h outflow limit in minor units"
+                                                            },
+                                                            "perSeller": {
+                                                                "type": "string",
+                                                                "pattern": "^\\d+$",
+                                                                "description": "Rolling 24h per-counterparty limit in minor units"
+                                                            },
+                                                            "perAgent": {
+                                                                "type": "string",
+                                                                "pattern": "^\\d+$",
+                                                                "description": "Rolling 24h per-agent limit in minor units"
+                                                            },
+                                                            "envelope": {
+                                                                "type": "string",
+                                                                "pattern": "^\\d+$",
+                                                                "description": "Lifetime outflow limit in minor units"
+                                                            },
+                                                            "burstPerMinute": {
+                                                                "type": "integer",
+                                                                "minimum": 1,
+                                                                "description": "Maximum payments per 60 seconds"
+                                                            }
+                                                        },
+                                                        "required": [
+                                                            "perTxCap",
+                                                            "daily",
+                                                            "perSeller",
+                                                            "perAgent",
+                                                            "envelope",
+                                                            "burstPerMinute"
+                                                        ]
+                                                    }
+                                                },
+                                                "required": [
+                                                    "template",
+                                                    "params"
+                                                ]
+                                            },
+                                            {
+                                                "type": "object",
+                                                "properties": {
+                                                    "source": {
+                                                        "type": "string",
+                                                        "minLength": 1
+                                                    }
+                                                },
+                                                "required": [
+                                                    "source"
+                                                ]
+                                            }
+                                        ]
+                                    },
+                                    "governedAssets": {
+                                        "type": "array",
+                                        "items": {
+                                            "type": "object",
+                                            "properties": {
+                                                "id": {
+                                                    "type": "string",
+                                                    "pattern": "^eip155:[0-9]+\\/erc20:0x[0-9a-f]{40}$"
+                                                },
+                                                "decimals": {
+                                                    "type": "number",
+                                                    "enum": [
+                                                        6
+                                                    ]
+                                                },
+                                                "constitution": {
+                                                    "anyOf": [
+                                                        {
+                                                            "type": "object",
+                                                            "properties": {
+                                                                "params": {
+                                                                    "type": "object",
+                                                                    "properties": {
+                                                                        "perTxCap": {
+                                                                            "type": "string",
+                                                                            "pattern": "^\\d+$",
+                                                                            "description": "Maximum single payment amount in minor units"
+                                                                        },
+                                                                        "daily": {
+                                                                            "type": "string",
+                                                                            "pattern": "^\\d+$",
+                                                                            "description": "Rolling 24h outflow limit in minor units"
+                                                                        },
+                                                                        "perSeller": {
+                                                                            "type": "string",
+                                                                            "pattern": "^\\d+$",
+                                                                            "description": "Rolling 24h per-counterparty limit in minor units"
+                                                                        },
+                                                                        "perAgent": {
+                                                                            "type": "string",
+                                                                            "pattern": "^\\d+$",
+                                                                            "description": "Rolling 24h per-agent limit in minor units"
+                                                                        },
+                                                                        "envelope": {
+                                                                            "type": "string",
+                                                                            "pattern": "^\\d+$",
+                                                                            "description": "Lifetime outflow limit in minor units"
+                                                                        },
+                                                                        "burstPerMinute": {
+                                                                            "type": "integer",
+                                                                            "minimum": 1,
+                                                                            "description": "Maximum payments per 60 seconds"
+                                                                        }
+                                                                    },
+                                                                    "required": [
+                                                                        "perTxCap",
+                                                                        "daily",
+                                                                        "perSeller",
+                                                                        "perAgent",
+                                                                        "envelope",
+                                                                        "burstPerMinute"
+                                                                    ]
+                                                                }
+                                                            },
+                                                            "required": [
+                                                                "params"
+                                                            ]
+                                                        },
+                                                        {
+                                                            "type": "object",
+                                                            "properties": {
+                                                                "template": {
+                                                                    "type": "string",
+                                                                    "enum": [
+                                                                        "sokosumi-coworker",
+                                                                        "enterprise-pilot",
+                                                                        "x402-micro"
+                                                                    ]
+                                                                },
+                                                                "params": {
+                                                                    "type": "object",
+                                                                    "properties": {
+                                                                        "perTxCap": {
+                                                                            "type": "string",
+                                                                            "pattern": "^\\d+$",
+                                                                            "description": "Maximum single payment amount in minor units"
+                                                                        },
+                                                                        "daily": {
+                                                                            "type": "string",
+                                                                            "pattern": "^\\d+$",
+                                                                            "description": "Rolling 24h outflow limit in minor units"
+                                                                        },
+                                                                        "perSeller": {
+                                                                            "type": "string",
+                                                                            "pattern": "^\\d+$",
+                                                                            "description": "Rolling 24h per-counterparty limit in minor units"
+                                                                        },
+                                                                        "perAgent": {
+                                                                            "type": "string",
+                                                                            "pattern": "^\\d+$",
+                                                                            "description": "Rolling 24h per-agent limit in minor units"
+                                                                        },
+                                                                        "envelope": {
+                                                                            "type": "string",
+                                                                            "pattern": "^\\d+$",
+                                                                            "description": "Lifetime outflow limit in minor units"
+                                                                        },
+                                                                        "burstPerMinute": {
+                                                                            "type": "integer",
+                                                                            "minimum": 1,
+                                                                            "description": "Maximum payments per 60 seconds"
+                                                                        }
+                                                                    },
+                                                                    "required": [
+                                                                        "perTxCap",
+                                                                        "daily",
+                                                                        "perSeller",
+                                                                        "perAgent",
+                                                                        "envelope",
+                                                                        "burstPerMinute"
+                                                                    ]
+                                                                }
+                                                            },
+                                                            "required": [
+                                                                "template",
+                                                                "params"
+                                                            ]
+                                                        },
+                                                        {
+                                                            "type": "object",
+                                                            "properties": {
+                                                                "source": {
+                                                                    "type": "string",
+                                                                    "minLength": 1
+                                                                }
+                                                            },
+                                                            "required": [
+                                                                "source"
+                                                            ]
+                                                        }
+                                                    ]
+                                                }
+                                            },
+                                            "required": [
+                                                "id",
+                                                "decimals",
+                                                "constitution"
+                                            ]
+                                        },
+                                        "minItems": 1,
+                                        "maxItems": 16
+                                    },
+                                    "sellerAllowList": {
+                                        "type": "array",
+                                        "items": {
+                                            "type": "string",
+                                            "minLength": 1
+                                        }
+                                    },
+                                    "sellerDenyList": {
+                                        "type": "array",
+                                        "items": {
+                                            "type": "string",
+                                            "minLength": 1
+                                        }
+                                    }
+                                },
+                                "required": [
+                                    "evmWalletId",
+                                    "ownerAddress"
+                                ]
+                            }
+                        }
+                    }
+                },
+                "responses": {
+                    "200": {
+                        "description": "Guarded Safe registration result or challenge",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "status": {
+                                            "type": "string",
+                                            "enum": [
+                                                "success"
+                                            ]
+                                        },
+                                        "data": {
+                                            "anyOf": [
+                                                {
+                                                    "type": "object",
+                                                    "properties": {
+                                                        "status": {
+                                                            "type": "string",
+                                                            "enum": [
+                                                                "registered"
+                                                            ]
+                                                        },
+                                                        "guardedWallet": {
+                                                            "$ref": "#/components/schemas/X402GuardedWallet"
+                                                        }
+                                                    },
+                                                    "required": [
+                                                        "status",
+                                                        "guardedWallet"
+                                                    ]
+                                                },
+                                                {
+                                                    "type": "object",
+                                                    "properties": {
+                                                        "status": {
+                                                            "type": "string",
+                                                            "enum": [
+                                                                "owner_signature_required"
+                                                            ]
+                                                        },
+                                                        "detail": {
+                                                            "type": "string",
+                                                            "description": "Consent message for ownerAddress to sign with EIP-191"
+                                                        }
+                                                    },
+                                                    "required": [
+                                                        "status",
+                                                        "detail"
+                                                    ]
+                                                },
+                                                {
+                                                    "type": "object",
+                                                    "properties": {
+                                                        "status": {
+                                                            "type": "string",
+                                                            "enum": [
+                                                                "not_deployed"
+                                                            ]
+                                                        },
+                                                        "detail": {
+                                                            "type": "string",
+                                                            "description": "Safe address and deployment calldata to broadcast on-chain"
+                                                        }
+                                                    },
+                                                    "required": [
+                                                        "status",
+                                                        "detail"
+                                                    ]
+                                                }
+                                            ]
+                                        }
+                                    },
+                                    "required": [
+                                        "status",
+                                        "data"
+                                    ],
+                                    "example": {
+                                        "status": "success",
+                                        "data": {
+                                            "status": "registered",
+                                            "guardedWallet": {
+                                                "id": "cmguarded0000000000000001",
+                                                "createdAt": "2026-12-16T18:00:00.000Z",
+                                                "updatedAt": "2026-12-16T18:00:00.000Z",
+                                                "evmWalletId": "cmwallet00000000000000001",
+                                                "exchainWalletId": "wal_01M53M3ZNQQ4DDNPE4262QAZ28",
+                                                "safeAddress": "0x5afe5afe5afe5afe5afe5afe5afe5afe5afe5afe",
+                                                "ownerAddress": "0x3333333333333333333333333333333333333333",
+                                                "owners": [
+                                                    "0x4a62316623ad457f02cdc5d997ded67a383ec569",
+                                                    "0x2059324c090f6903a3dea3d7076549929c09a536"
+                                                ],
+                                                "shadow": false,
+                                                "governedAssets": [
+                                                    "eip155:84532/erc20:0x036cbd53842c5426634e7929541ec2318f3dcf7e"
+                                                ],
+                                                "constitutionId": "477f981f3a1edbdc1fa7cbc46f78feea3fed2c693b116fb4dc6b0acf5794f541",
+                                                "mandateEnglish": "No single payment above 1 USDC.",
+                                                "saltNonce": null
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            "delete": {
+                "description": "Detaches the local guarded Exchain Safe binding from a managed EVM wallet.",
+                "summary": "Detach guarded Exchain Safe from an x402 wallet. (admin access required)",
+                "tags": [
+                    "x402"
+                ],
+                "security": [
+                    {
+                        "API-Key": []
+                    }
+                ],
+                "requestBody": {
+                    "description": "Wallet id to detach",
+                    "content": {
+                        "application/json": {
+                            "schema": {
+                                "type": "object",
+                                "properties": {
+                                    "evmWalletId": {
+                                        "type": "string",
+                                        "minLength": 1,
+                                        "description": "Managed EVM Purchasing wallet id"
+                                    }
+                                },
+                                "required": [
+                                    "evmWalletId"
+                                ]
+                            }
+                        }
+                    }
+                },
+                "responses": {
+                    "200": {
+                        "description": "Guarded Safe detached",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "status": {
+                                            "type": "string",
+                                            "enum": [
+                                                "success"
+                                            ]
+                                        },
+                                        "data": {
+                                            "type": "object",
+                                            "properties": {
+                                                "evmWalletId": {
+                                                    "type": "string"
+                                                }
+                                            },
+                                            "required": [
+                                                "evmWalletId"
+                                            ]
+                                        }
+                                    },
+                                    "required": [
+                                        "status",
+                                        "data"
+                                    ],
+                                    "example": {
+                                        "status": "success",
+                                        "data": {
+                                            "evmWalletId": "cmwallet00000000000000001"
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        "/x402/wallets/guarded/fees": {
+            "get": {
+                "description": "Reads accrued, pending, paid, and due Exchain co-signing fees for a guarded x402 wallet.",
+                "summary": "Get Exchain fees for a guarded x402 wallet. (admin access required)",
+                "tags": [
+                    "x402"
+                ],
+                "security": [
+                    {
+                        "API-Key": []
+                    }
+                ],
+                "parameters": [
+                    {
+                        "schema": {
+                            "type": "string",
+                            "minLength": 1,
+                            "description": "Managed EVM Purchasing wallet id"
+                        },
+                        "required": true,
+                        "description": "Managed EVM Purchasing wallet id",
+                        "name": "evmWalletId",
+                        "in": "query"
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "Guarded x402 wallet fee status",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "status": {
+                                            "type": "string",
+                                            "enum": [
+                                                "success"
+                                            ]
+                                        },
+                                        "data": {
+                                            "$ref": "#/components/schemas/X402GuardedFees"
+                                        }
+                                    },
+                                    "required": [
+                                        "status",
+                                        "data"
+                                    ],
+                                    "example": {
+                                        "status": "success",
+                                        "data": {
+                                            "walletId": "wal_01M53M3ZNQQ4DDNPE4262QAZ28",
+                                            "charged": true,
+                                            "bps": 50,
+                                            "settleAt": "1000000",
+                                            "payTo": "0xfee0000000000000000000000000000000000fee",
+                                            "accrued": "1000005",
+                                            "pending": "0",
+                                            "paid": "0",
+                                            "due": "1000005",
+                                            "settlements": []
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            "post": {
+                "description": "Signs a fee settlement authorization (returned by Exchain 402 fee_due) with the managed agent EOA and submits it to Exchain /v1/x402/fees.",
+                "summary": "Settle due Exchain fees for a guarded x402 wallet. (admin access required)",
+                "tags": [
+                    "x402"
+                ],
+                "security": [
+                    {
+                        "API-Key": []
+                    }
+                ],
+                "requestBody": {
+                    "description": "Fee settlement typedData returned by Exchain 402 fee_due",
+                    "content": {
+                        "application/json": {
+                            "schema": {
+                                "type": "object",
+                                "properties": {
+                                    "evmWalletId": {
+                                        "type": "string",
+                                        "minLength": 1,
+                                        "description": "Managed EVM Purchasing wallet id"
+                                    },
+                                    "typedData": {
+                                        "type": "object",
+                                        "properties": {
+                                            "domain": {
+                                                "type": "object",
+                                                "additionalProperties": {
+                                                    "anyOf": [
+                                                        {
+                                                            "type": "string"
+                                                        },
+                                                        {
+                                                            "type": "number"
+                                                        },
+                                                        {
+                                                            "type": "boolean"
+                                                        }
+                                                    ]
+                                                }
+                                            },
+                                            "types": {
+                                                "type": "object",
+                                                "additionalProperties": {
+                                                    "type": "array",
+                                                    "items": {
+                                                        "type": "object",
+                                                        "properties": {
+                                                            "name": {
+                                                                "type": "string",
+                                                                "minLength": 1
+                                                            },
+                                                            "type": {
+                                                                "type": "string",
+                                                                "minLength": 1
+                                                            }
+                                                        },
+                                                        "required": [
+                                                            "name",
+                                                            "type"
+                                                        ]
+                                                    }
+                                                }
+                                            },
+                                            "primaryType": {
+                                                "type": "string",
+                                                "enum": [
+                                                    "TransferWithAuthorization",
+                                                    "SafeTx"
+                                                ]
+                                            },
+                                            "message": {
+                                                "type": "object",
+                                                "additionalProperties": {
+                                                    "nullable": true
+                                                }
+                                            }
+                                        },
+                                        "required": [
+                                            "domain",
+                                            "types",
+                                            "primaryType",
+                                            "message"
+                                        ],
+                                        "description": "The fee.typedData object returned by Exchain on a 402 fee_due response"
+                                    }
+                                },
+                                "required": [
+                                    "evmWalletId",
+                                    "typedData"
+                                ]
+                            }
+                        }
+                    }
+                },
+                "responses": {
+                    "200": {
+                        "description": "Updated Exchain fee status",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "status": {
+                                            "type": "string",
+                                            "enum": [
+                                                "success"
+                                            ]
+                                        },
+                                        "data": {
+                                            "$ref": "#/components/schemas/X402GuardedFees"
+                                        }
+                                    },
+                                    "required": [
+                                        "status",
+                                        "data"
+                                    ],
+                                    "example": {
+                                        "status": "success",
+                                        "data": {
+                                            "walletId": "wal_01M53M3ZNQQ4DDNPE4262QAZ28",
+                                            "charged": true,
+                                            "bps": 50,
+                                            "settleAt": "1000000",
+                                            "payTo": "0xfee0000000000000000000000000000000000fee",
+                                            "accrued": "1000005",
+                                            "pending": "0",
+                                            "paid": "0",
+                                            "due": "1000005",
+                                            "settlements": []
                                         }
                                     }
                                 }
