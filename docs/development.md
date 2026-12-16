@@ -11,7 +11,7 @@ The Masumi Payment Service is built using a hexagonal architecture pattern, sepa
 - [**OpenAPI**](https://www.openapis.org/): API specification
 - [**Express-Zod-Api**](https://www.npmjs.com/package/express-zod-api): REST API framework with built-in validation and Swagger UI
 - [**Prisma**](https://www.prisma.io/): Type-safe ORM for PostgreSQL database interactions
-- [**Blockfrost**](https://www.blockfrost.io/): Cardano blockchain interaction layer
+- [Cardano providers](configuration.md#cardano-provider-selection) for Preprod and Mainnet. Choose native Koios, Iagon Insight, Demeter.run or the default Blockfrost service per network.
 - [**MeshSDK**](https://www.npmjs.com/package/meshsdk): Cardano wallet and transaction management
 
 #### Development Tools
@@ -49,7 +49,6 @@ The `.editorconfig` file at the project root ensures your editor applies these s
 #### Infrastructure
 
 - [**PostgreSQL**](https://www.postgresql.org/): Primary database
-- [**Blockfrost API**](https://docs.blockfrost.io/): Blockchain data provider to interact with the Cardano Nodes
 
 ### Project Structure
 
@@ -90,6 +89,12 @@ Where a list endpoint accepts `searchQuery`, the search is part of the `where` c
 before the cursor is applied — a match beyond the first page is still returned. The cursor therefore belongs to one
 particular query: **clients must drop the cursor and restart from the first page whenever `searchQuery` changes.**
 Reusing a cursor from an unfiltered listing against a narrowed search points at a row the new filter may exclude.
+
+### Network filter and cursors
+
+GET `/payment-source` accepts optional `filterNetwork`. The network filter is part of the `where` clause before the
+cursor is applied. **Clients must omit `cursorId` whenever `filterNetwork` changes** (including when adding or removing
+the filter). Reusing a cursor from another network slice can skip rows in the new result set.
 
 ## Testing
 

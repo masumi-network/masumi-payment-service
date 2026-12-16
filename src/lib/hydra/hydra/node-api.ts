@@ -7,8 +7,10 @@
 
 import { Protocol, UTxO } from '@meshsdk/core';
 import { HydraHeadStatus } from '@/generated/prisma/client';
+import type { FinalizedFanoutBindingInput } from './node-finalized-fanout';
+import type { L2MintCheck } from './l2-mint-tally';
 import type { HydraAccumulatorComputer } from './snapshot-accumulator-worker-client';
-import { type VerifiedHydraFanoutReference } from './snapshot-verification';
+import { type HydraSnapshotVerificationFrame, type VerifiedHydraFanoutReference } from './snapshot-verification';
 import { HydraConfirmedTransaction, HydraTransaction } from './types';
 
 /**
@@ -75,6 +77,8 @@ export interface IHydraNode {
 	get headClock(): HydraHeadClock | undefined;
 	readonly hasPendingIncrement?: boolean;
 	readonly pendingIncrementUtxoRefs?: ReadonlySet<string>;
+	/** Unburned L2 mints as of the replay's verified snapshot; undefined while unknown. See `l2-mint-tally`. */
+	readonly l2MintCheck?: L2MintCheck;
 	readonly hasVerifiedPinnedSessions?: boolean;
 	readonly expectedHeadId?: string;
 	pinExpectedHeadId?(headId: string): void;
@@ -83,6 +87,9 @@ export interface IHydraNode {
 		expectedSnapshotNumber: number,
 	): VerifiedHydraFanoutReference | null;
 	getVerifiedFanoutReferences?(expectedSnapshotNumber: number): VerifiedHydraFanoutReference[] | null;
+	/** Non-null while partial fanout steps still carry in-head keys; see node-finalized-fanout.ts. */
+	getFinalizedFanoutBindingInput?(expectedSnapshotNumber: number): FinalizedFanoutBindingInput | null;
+	adoptFinalizedFanoutL1Binding?(expectedSnapshotNumber: number, bound: ReadonlyMap<string, string>): boolean;
 }
 
 export interface HydraNodeClientConfig {
@@ -100,8 +107,12 @@ export interface HydraNodeClientConfig {
 	 * `snapshot.confirmed` metadata. Hydra signatures commit only TxOut values.
 	 */
 	trustLocalNodeSnapshotMetadata?: boolean;
+	/** Evidence-only observers verify history without queuing or retaining payment reconciliation CBOR. Defaults to true. */
+	retainConfirmedTransactions?: boolean;
 	/** Bearer token when the node sits behind a Hydra Host; omitted on loopback. */
 	authToken?: string;
+	/** Enforce the operator's Hydra Host destination policy on every connection. */
+	guardHostDestination?: boolean;
 	/** Bounds websocket-open and pinned Greetings authentication. */
 	connectTimeoutMs?: number;
 	/** Bounds every Hydra HTTP request. */
@@ -114,6 +125,11 @@ export interface HydraNodeClientConfig {
 	maxRetainedTransactionCborBytes?: number;
 	/** Computes history snapshot accumulators; defaults to the event loop. */
 	computeSnapshotAccumulator?: HydraAccumulatorComputer;
+	/**
+	 * Persist each verified signed snapshot before replay accepts it. Replay also
+	 * calls it, without waiting, for a signed snapshot it rejects.
+	 */
+	persistVerifiedSnapshot?: (frame: HydraSnapshotVerificationFrame) => Promise<void>;
 }
 
 export interface ResolvedHydraNodeLimits {

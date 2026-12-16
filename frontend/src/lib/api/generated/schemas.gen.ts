@@ -727,6 +727,12 @@ export const PaymentSchema = {
                     type: 'string',
                     nullable: true,
                     description: 'SHA256 hash of the result to be submitted (hex string). Null if not applicable'
+                },
+                manualActionAcknowledgedAt: {
+                    type: 'string',
+                    nullable: true,
+                    format: 'date-time',
+                    description: 'When an operator acknowledged this action and hid it from Needs Action. Null if not acknowledged. Omitted by endpoints that do not load it'
                 }
             },
             required: [
@@ -1446,6 +1452,12 @@ export const PurchaseSchema = {
                     type: 'string',
                     nullable: true,
                     description: 'Additional details about the error, if any'
+                },
+                manualActionAcknowledgedAt: {
+                    type: 'string',
+                    nullable: true,
+                    format: 'date-time',
+                    description: 'When an operator acknowledged this action and hid it from Needs Action. Null if not acknowledged. Omitted by endpoints that do not load it'
                 }
             },
             required: [
@@ -4851,14 +4863,14 @@ export const PaymentSourceExtendedSchema = {
             properties: {
                 rpcProviderApiKey: {
                     type: 'string',
-                    description: 'The RPC provider API key (e.g., Blockfrost project ID). Operator secret: only returned to keys with admin access, omitted for Read/ReadAndPay keys.'
+                    description: 'The RPC project ID or network marker. Operator secret: only returned to keys with admin access, omitted for Read/ReadAndPay keys.'
                 },
                 rpcProvider: {
                     type: 'string',
                     enum: [
                         'Blockfrost'
                     ],
-                    description: 'The RPC provider type (e.g., Blockfrost)'
+                    description: 'Legacy RPC type. The server selects the provider per network.'
                 }
             },
             required: [
@@ -6433,6 +6445,9 @@ export const HydraHostSchema = {
             type: 'string',
             nullable: true
         },
+        release: {
+            $ref: '#/components/schemas/DescribedRelease'
+        },
         scriptCatalogueHash: {
             type: 'string',
             nullable: true
@@ -6456,10 +6471,16 @@ export const HydraHostSchema = {
         },
         lastHealthError: {
             type: 'string',
-            nullable: true
+            nullable: true,
+            description: 'Why the last probe failed: one failed check per line. Null when it passed'
         },
         participantCount: {
             type: 'number'
+        },
+        pausedAt: {
+            type: 'string',
+            nullable: true,
+            description: 'Set while the Host is paused for maintenance'
         }
     },
     required: [
@@ -6473,13 +6494,51 @@ export const HydraHostSchema = {
         'publicPeerHost',
         'hasAdminToken',
         'hydraVersion',
+        'release',
         'scriptCatalogueHash',
         'ledgerParamsHash',
         'status',
         'lastHealthAt',
         'lastHealthError',
-        'participantCount'
+        'participantCount',
+        'pausedAt'
     ]
+} as const;
+
+export const DescribedReleaseSchema = {
+    type: 'object',
+    properties: {
+        version: {
+            type: 'string',
+            nullable: true,
+            description: '`git describe` form, e.g. 0.29.0-5-gabc1234, or a bare tag'
+        },
+        commit: {
+            type: 'string',
+            nullable: true
+        },
+        tag: {
+            type: 'string',
+            nullable: true,
+            description: 'Release tag the build starts from'
+        },
+        commitsAhead: {
+            type: 'integer',
+            nullable: true,
+            description: 'Commits on top of the tag; 0 for the tag itself'
+        },
+        dirty: {
+            type: 'boolean'
+        }
+    },
+    required: [
+        'version',
+        'commit',
+        'tag',
+        'commitsAhead',
+        'dirty'
+    ],
+    description: 'Project release of the Host image, as of the last Check'
 } as const;
 
 export const HydraRelationDetailSchema = {
@@ -6509,6 +6568,7 @@ export const HydraRelationDetailSchema = {
                                     'Open',
                                     'Closed',
                                     'FanoutPossible',
+                                    'FanningOut',
                                     'Final'
                                 ]
                             },
@@ -6708,6 +6768,7 @@ export const HydraHeadSchema = {
                 'Open',
                 'Closed',
                 'FanoutPossible',
+                'FanningOut',
                 'Final'
             ]
         },
@@ -6766,6 +6827,20 @@ export const HydraHeadSchema = {
         fanoutTxHash: {
             type: 'string',
             nullable: true
+        },
+        retiredAt: {
+            type: 'string',
+            nullable: true,
+            description: 'When an operator retired this head because it cannot reach Final'
+        },
+        retiredReason: {
+            type: 'string',
+            nullable: true
+        },
+        retiredHeadOutputTxHash: {
+            type: 'string',
+            nullable: true,
+            description: 'L1 tx holding the head output at retirement'
         },
         Invite: {
             type: 'object',
@@ -6988,7 +7063,93 @@ export const HydraHeadSchema = {
         'reconciliationStalledSince',
         'initTxHash',
         'closeTxHash',
-        'fanoutTxHash'
+        'fanoutTxHash',
+        'retiredAt',
+        'retiredReason',
+        'retiredHeadOutputTxHash'
+    ]
+} as const;
+
+export const HydraHostPauseStateSchema = {
+    type: 'object',
+    properties: {
+        hostId: {
+            type: 'string'
+        },
+        phase: {
+            type: 'string',
+            enum: [
+                'Active',
+                'Draining',
+                'Stopping',
+                'Paused'
+            ],
+            description: 'Draining: new work refused, waiting for in-flight work. Stopping: nodes asked to stop. Paused: every node reports Stopped.'
+        },
+        pausedAt: {
+            type: 'string',
+            nullable: true
+        },
+        pauseStopRequestedAt: {
+            type: 'string',
+            nullable: true
+        },
+        inFlight: {
+            type: 'object',
+            properties: {
+                l2Transactions: {
+                    type: 'integer'
+                },
+                topups: {
+                    type: 'integer'
+                },
+                withdrawals: {
+                    type: 'integer'
+                },
+                closingHeads: {
+                    type: 'integer',
+                    description: 'Heads closing or in their dispute window. The nodes stay up until these settle.'
+                }
+            },
+            required: [
+                'l2Transactions',
+                'topups',
+                'withdrawals',
+                'closingHeads'
+            ]
+        },
+        nodes: {
+            type: 'array',
+            items: {
+                type: 'object',
+                properties: {
+                    nodeId: {
+                        type: 'string'
+                    },
+                    state: {
+                        type: 'string',
+                        nullable: true
+                    },
+                    error: {
+                        type: 'string',
+                        nullable: true
+                    }
+                },
+                required: [
+                    'nodeId',
+                    'state',
+                    'error'
+                ]
+            }
+        }
+    },
+    required: [
+        'hostId',
+        'phase',
+        'pausedAt',
+        'pauseStopRequestedAt',
+        'inFlight',
+        'nodes'
     ]
 } as const;
 
@@ -7029,7 +7190,8 @@ export const HydraLowBalanceRuleSchema = {
                 'Unknown',
                 'Healthy',
                 'Low'
-            ]
+            ],
+            description: 'Last evaluated state. A Low rule stays Low on a reading the history replay has not checked, so lastKnownAmount can be at or above the threshold while it is Low.'
         },
         lastKnownAmount: {
             type: 'string',
@@ -7130,6 +7292,7 @@ export const HydraLocalParticipantSchema = {
                         'Open',
                         'Closed',
                         'FanoutPossible',
+                        'FanningOut',
                         'Final'
                     ]
                 }
@@ -7431,7 +7594,7 @@ export const TxSyncQuarantineEntrySchema = {
             type: 'string',
             nullable: true,
             format: 'date-time',
-            description: 'Set once successfully applied or canonically confirmed rolled back. Rows are retained for audit'
+            description: 'Set once successfully applied or canonically confirmed rolled back. Resolved rows are deleted after TX_SYNC_QUARANTINE_RETENTION_DAYS (0 keeps them)'
         },
         needsOperator: {
             type: 'boolean',
@@ -7475,5 +7638,26 @@ export const TxSyncQuarantineEntrySchema = {
         'resolvedAt',
         'needsOperator',
         'PaymentSource'
+    ]
+} as const;
+
+export const ReleaseWithUpdateSchema = {
+    allOf: [
+        {
+            $ref: '#/components/schemas/DescribedRelease'
+        },
+        {
+            type: 'object',
+            properties: {
+                updateAvailable: {
+                    type: 'boolean',
+                    nullable: true,
+                    description: 'Null when it cannot be told: no latest release known, or a build without a release tag'
+                }
+            },
+            required: [
+                'updateAvailable'
+            ]
+        }
     ]
 } as const;

@@ -13,6 +13,15 @@ const mockIsTxConfirmed = jest.fn() as AnyMock;
 const mockTxIn = jest.fn() as AnyMock;
 const mockTxOut = jest.fn() as AnyMock;
 
+const mockAssertNotPaused = jest.fn(async () => undefined) as AnyMock;
+
+jest.unstable_mockModule('@/services/hydra-host/pause', () => ({
+	assertHydraHeadHostNotPaused: mockAssertNotPaused,
+	isHydraHeadOnPausedHost: jest.fn(async () => false),
+	isHydraHeadOnPausedHostLocked: jest.fn(async () => false),
+	HYDRA_HOST_PAUSED_MESSAGE: 'hydra host is paused for maintenance',
+}));
+
 jest.unstable_mockModule('@masumi/payment-core/db', () => ({
 	prisma: {
 		hydraHead: { findUnique: mockHeadFindUnique },
@@ -46,6 +55,7 @@ jest.unstable_mockModule('@/services/hydra-connection-manager/hydra-connection-m
 		getProvider: () => ({
 			fetchAddressUTxOs: mockFetchAddressUTxOs,
 			fetchProtocolParameters: mockFetchProtocolParameters,
+			spendableUTxOs: <T>(utxos: T[]) => utxos,
 		}),
 	}),
 }));
@@ -125,6 +135,8 @@ function releaseCalls() {
 
 beforeEach(() => {
 	jest.clearAllMocks();
+	// Reset, not cleared: an unused Once answer must not leak into the next test.
+	mockAssertNotPaused.mockReset().mockResolvedValue(undefined);
 	mockHeadFindUnique.mockResolvedValue(HEAD);
 	mockWalletUpdateMany.mockResolvedValue({ count: 1 });
 	mockDecommitFindFirst.mockResolvedValue(null);
@@ -174,6 +186,17 @@ describe('executeHydraConsolidation', () => {
 		expect(mockWalletUpdateMany).not.toHaveBeenCalled();
 	});
 
+	it('refuses when the node cannot say whether a withdrawal is settling, before taking the lock', async () => {
+		mockFetchPendingDecommitRefs.mockResolvedValue(undefined);
+
+		await expect(executeHydraConsolidation('head-1')).rejects.toMatchObject({
+			status: 502,
+			message: expect.stringContaining('Could not read the head state'),
+		});
+		expect(mockWalletUpdateMany).not.toHaveBeenCalled();
+		expect(mockNewTx).not.toHaveBeenCalled();
+	});
+
 	// A withdrawal's split output is about to be decommitted; spending it here
 	// would fail the withdrawal.
 	it('refuses while a withdrawal is being prepared, before taking the lock', async () => {
@@ -187,6 +210,17 @@ describe('executeHydraConsolidation', () => {
 		mockDecommitFindFirst.mockResolvedValueOnce(null).mockResolvedValueOnce({ id: 'decommit-1' });
 
 		await expect(executeHydraConsolidation('head-1')).rejects.toMatchObject({ status: 409 });
+		expect(mockNewTx).not.toHaveBeenCalled();
+		expect(releaseCalls()).toHaveLength(1);
+	});
+
+	it('refuses and releases the lock when the host is paused mid-build', async () => {
+		mockAssertNotPaused
+			.mockResolvedValueOnce(undefined)
+			.mockRejectedValueOnce(Object.assign(new Error('paused'), { status: 409 }));
+
+		await expect(executeHydraConsolidation('head-1')).rejects.toMatchObject({ status: 409 });
+		expect(mockAssertNotPaused).toHaveBeenCalledTimes(2);
 		expect(mockNewTx).not.toHaveBeenCalled();
 		expect(releaseCalls()).toHaveLength(1);
 	});

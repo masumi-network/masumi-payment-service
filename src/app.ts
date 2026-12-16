@@ -7,6 +7,7 @@ import { router } from '@/routes/index';
 import ui, { JsonObject } from 'swagger-ui-express';
 import { generateOpenAPI } from '@/utils/generator/swagger-generator';
 import { cleanupDB, initDB, prisma } from '@masumi/payment-core/db';
+import { ApiKeyStatus } from '@/generated/prisma/client';
 import path from 'path';
 import { requestTiming } from '@/utils/middleware/request-timing';
 import { DEFAULTS } from '@masumi/payment-core/config';
@@ -14,6 +15,7 @@ import { requestLogger } from '@/utils/middleware/request-logger';
 import { robotsNoindex, serveRobotsTxt } from '@/utils/middleware/robots-noindex';
 import { allowSameOriginFraming } from '@/utils/middleware/allow-same-origin-framing';
 import { generateApiKeySecureHash } from '@masumi/payment-core/api-key-hash';
+import { usesPublicEncryptionKey } from '@/utils/security/public-encryption-key';
 import { migrateApiKeyEncryption } from '@/utils/startup-migrations/api-key-encryption';
 import { migrateWebhookEncryption } from '@/utils/startup-migrations/webhook-encryption';
 import { backfillTransactionAgentIdentifiers } from '@/utils/startup-migrations/backfill-transaction-agent-identifiers';
@@ -37,18 +39,26 @@ async function initialize() {
 	await backfillTransactionAgentNames();
 	await warnOutOfSyncV2PaymentSources();
 
-	const defaultAdminHash = await generateApiKeySecureHash(DEFAULTS.DEFAULT_ADMIN_KEY);
-	const defaultKeyRow = await prisma.apiKey.findFirst({
-		where: { tokenHash: defaultAdminHash },
+	// Public keys only warn, by design: see docs/security.md, Accepted Risks #4.
+	const publicAdminHashes = await Promise.all(
+		[DEFAULTS.DEFAULT_ADMIN_KEY, DEFAULTS.EXAMPLE_ADMIN_KEY].map((key) => generateApiKeySecureHash(key)),
+	);
+	const publicKeyRow = await prisma.apiKey.findFirst({
+		where: { tokenHash: { in: publicAdminHashes }, status: ApiKeyStatus.Active },
 		select: { id: true },
 	});
-	if (defaultKeyRow !== null) {
+	if (publicKeyRow !== null) {
 		logger.warn('*****************************************************************');
-		logger.warn(
-			'*  WARNING: The default insecure ADMIN_KEY "' + DEFAULTS.DEFAULT_ADMIN_KEY + '" is in use.           *',
-		);
+		logger.warn('*  WARNING: A public ADMIN_KEY (default or .env.example) is in use. *');
 		logger.warn('*  This is a security risk. For production environments, please *');
 		logger.warn('*  set a secure ADMIN_KEY in .env before seeding or change it in the admin tool now   *');
+		logger.warn('*****************************************************************');
+	}
+	if (usesPublicEncryptionKey()) {
+		logger.warn('*****************************************************************');
+		logger.warn('*  WARNING: ENCRYPTION_KEY is the public .env.example value.     *');
+		logger.warn('*  A database copy exposes every encrypted secret. Use it only   *');
+		logger.warn('*  for a one-off or local setup.                                *');
 		logger.warn('*****************************************************************');
 	}
 	await initJobs();

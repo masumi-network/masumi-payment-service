@@ -27,6 +27,7 @@ import type { UpdateTransactionInput } from './types';
 import { verifyRequestFieldsAgainstDatum, v2ReturnAddressesMatch } from './datum-verification';
 import { updateInitialPurchaseTransaction } from './initial-purchase';
 import { updateInitialPaymentTransaction } from './initial-payment';
+import { deferSpendUntilFanoutHandoff } from './pending-fanout-handoff';
 
 export type { UpdateTransactionInput } from './types';
 export { updateRolledBackTransaction } from './rolled-back';
@@ -242,6 +243,24 @@ export async function updateTransaction(
 			txHash: tx.tx.tx_hash,
 		});
 	}
+	// Partial fanout outputs can be spent on L1 before the Final handoff moves
+	// their request rows from L2. A hash mismatch then means "wait for handoff",
+	// not "discard this confirmed spend and advance the source checkpoint".
+	// The scanner quarantines the thrown error and replays the transaction.
+	if (!inputTxHashMatchPaymentRequest)
+		await deferSpendUntilFanoutHandoff(
+			paymentRequest,
+			entry.valueInput,
+			paymentContract.smartContractAddress,
+			blockfrost,
+		);
+	if (!inputTxHashMatchPurchasingRequest)
+		await deferSpendUntilFanoutHandoff(
+			purchasingRequest,
+			entry.valueInput,
+			paymentContract.smartContractAddress,
+			blockfrost,
+		);
 
 	let sellerWithdrawn: Array<{
 		unit: string;
@@ -303,6 +322,14 @@ export async function updateTransaction(
 		buyerWithdrawn = calculateValueChange(tx.utxos.inputs, tx.utxos.outputs, entry.decodedOldContract.buyerVkey);
 	}
 
+	// The continuation datum is authoritative, including an empty hash:
+	// AuthorizeRefund clears result_hash on chain, and the refund passes only
+	// select requests whose resultHash is null. The spent datum is the fallback
+	// only for terminal spends without a continuation; extractOnChainTransactionData
+	// rejects a non-terminal spend whose continuation datum does not decode.
+	const resultHash =
+		entry.decodedNewContract != null ? entry.decodedNewContract.resultHash : entry.decodedOldContract.resultHash;
+
 	// Per-handler try/catch lets both halves run independently (an entry can
 	// map to both a paymentRequest and a purchasingRequest), but a failure
 	// in EITHER must propagate up so the outer tx-sync loop does NOT advance
@@ -353,7 +380,7 @@ export async function updateTransaction(
 				newState,
 				paymentContract.id,
 				entry.decodedOldContract.blockchainIdentifier,
-				entry.decodedNewContract?.resultHash ?? entry.decodedOldContract.resultHash,
+				resultHash,
 				entry.decodedNewContract?.buyerCooldownTime ?? 0n,
 				entry.decodedNewContract?.sellerCooldownTime ?? 0n,
 				sellerWithdrawn,
@@ -378,7 +405,7 @@ export async function updateTransaction(
 				newState,
 				paymentContract.id,
 				entry.decodedOldContract.blockchainIdentifier,
-				entry.decodedNewContract?.resultHash ?? entry.decodedOldContract.resultHash,
+				resultHash,
 				entry.decodedNewContract?.buyerCooldownTime ?? 0n,
 				entry.decodedNewContract?.sellerCooldownTime ?? 0n,
 				sellerWithdrawn,

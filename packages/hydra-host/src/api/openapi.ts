@@ -33,7 +33,8 @@ export const DOCUMENTED_OPERATIONS: readonly DocumentedOperation[] = [
 		kind: 'capabilities',
 		tier: 'admin',
 		summary: 'What this Host can run',
-		description: 'Hydra version, script catalogue and ledger-params hashes, network, and free node slots.',
+		description:
+			'Project release (version and commit), Hydra version, script catalogue and ledger-params hashes, network, and free node slots.',
 	},
 	{
 		path: '/v1/peer-allowlist',
@@ -42,7 +43,16 @@ export const DOCUMENTED_OPERATIONS: readonly DocumentedOperation[] = [
 		tier: 'admin',
 		summary: 'Peer-port firewall allowlist',
 		description:
-			'Every head peer port and the counterparty addresses allowed to reach it, plus rendered nftables rules.',
+			'Every head peer port and the counterparty addresses allowed to reach it, plus rendered nftables rules and the generation to acknowledge once they are applied.',
+	},
+	{
+		path: '/v1/peer-allowlist/applied',
+		method: 'post',
+		kind: 'peerAllowlistApplied',
+		tier: 'admin',
+		summary: 'Acknowledge an applied peer-port ruleset',
+		description:
+			'Body {"generation"} from GET /v1/peer-allowlist, sent after the ruleset is applied and verified. Frees the peer ports released before it for reuse. 409 for a generation the running Host did not issue.',
 	},
 	{
 		path: '/v1/invites',
@@ -64,6 +74,17 @@ export const DOCUMENTED_OPERATIONS: readonly DocumentedOperation[] = [
 		kind: 'forgetInvite',
 		tier: 'admin',
 		summary: 'Withdraw an invite',
+		description:
+			'With ?keepReplay=true, a redeemed invite is reduced to the redeemer’s public material for seven days, so an identical, validly signed replay is still answered with 200. Without it the record is removed.',
+	},
+	{
+		path: '/v1/peers/check',
+		method: 'post',
+		kind: 'checkPeer',
+		tier: 'admin',
+		summary: 'Ask whether a peer address would be accepted',
+		description:
+			'Body: { "advertise": "host:port" }. Answers { "allowed": true } or { "allowed": false, "reason": "..." } using the same checks as setting a node’s peers, and writes nothing.',
 	},
 	{ path: '/v1/nodes', method: 'get', kind: 'listNodes', tier: 'admin', summary: 'List supervised hydra-nodes' },
 	{
@@ -92,6 +113,13 @@ export const DOCUMENTED_OPERATIONS: readonly DocumentedOperation[] = [
 			'Remove a node (always drains first; ?force=true overrides the refusal to remove a node whose persistence directory may hold the only copy of the head state)',
 	},
 	{
+		path: '/v1/nodes/{nodeId}/remove-unclaimed',
+		method: 'delete',
+		kind: 'removeUnclaimedNode',
+		tier: 'admin',
+		summary: 'Remove a peerless node only while no live invite claims it',
+	},
+	{
 		path: '/v1/nodes/{nodeId}/escrow-ack',
 		method: 'post',
 		kind: 'escrowAck',
@@ -99,6 +127,15 @@ export const DOCUMENTED_OPERATIONS: readonly DocumentedOperation[] = [
 		summary: 'Acknowledge the provisioning escrow',
 	},
 	{ path: '/v1/nodes/{nodeId}/start', method: 'post', kind: 'startNode', tier: 'admin', summary: 'Start the node' },
+	{
+		path: '/v1/nodes/{nodeId}/init',
+		method: 'post',
+		kind: 'initNode',
+		tier: 'admin',
+		summary: 'Dispatch one Init to this node',
+		description:
+			"Admin only. The Host permits one Init attempt per node and keeps that admission across restarts. Before dispatch, it reads this node's live L2 parameters and current L1 parameters from Blockfrost. Init is refused when those checks fail. An uncertain attempt requires operator reconciliation before retry.",
+	},
 	{ path: '/v1/nodes/{nodeId}/stop', method: 'post', kind: 'stopNode', tier: 'admin', summary: 'Stop the node' },
 	{
 		path: '/v1/nodes/{nodeId}/restart',
@@ -125,8 +162,8 @@ const PROXY_DESCRIPTION =
 	'Forwards to the supervised hydra-node’s own API, gated by an allow-list — ' +
 	'GET: /head, /snapshot, /snapshot/utxo, /snapshot/last-seen, /commits, /protocol-parameters; ' +
 	'POST: /snapshot, /commit, /decommit, /transaction, /cardano-transaction; ' +
-	'DELETE: /commits/{txId}. WebSocket upgrades on the same prefix carry the head’s event stream. ' +
-	'Requires the user token.';
+	'DELETE: /commits/{txId}. WebSocket upgrades on the same prefix carry the head’s event stream and block Init. ' +
+	'Requires the token derived for that node (or, while the Host still allows it, the Host-wide user token).';
 
 type ParameterObject = {
 	name: string;
@@ -195,7 +232,7 @@ export function buildOpenApiDocument(): OpenApiDocument {
 			version: 'v1',
 			description:
 				'Token-gated API that provisions and supervises hydra-node processes. ' +
-				'Two bearer tiers: the admin token operates nodes and invites; the user token reads health and uses the node-API proxy. ' +
+				'Two bearer tiers: the admin token operates nodes and invites; the user tier reads health and uses the node-API proxy, with a token derived for the node or, while the Host allows it, the Host-wide user token. ' +
 				'The Exchange Plane (invite redemption between Hosts) is a separate listener and is not described here.',
 		},
 		components: {

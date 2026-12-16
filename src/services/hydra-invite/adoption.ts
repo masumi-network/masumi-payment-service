@@ -16,27 +16,26 @@ import createHttpError from 'http-errors';
 import { HydraHeadStatus, HydraInviteRole, HydraInviteStatus, Network, Prisma } from '@/generated/prisma/client';
 import { prisma } from '@masumi/payment-core/db';
 import { logger } from '@masumi/payment-core/logger';
+import { nonceLogRef } from './nonce-log-ref';
 import { decrypt } from '@/utils/security/encryption';
-import {
-	fetchHostRedemptions,
-	forgetHostInvite,
-	HydraHostRequestError,
-	type HostInviteRecord,
-} from '@/services/hydra-host/client';
+import { fetchHostRedemptions, forgetHostInvite, type HostInviteRecord } from '@/services/hydra-host/client';
 import { verifyHydraRedemption } from './invite-signing';
 import { createHeadFromExchange } from './orchestrator';
 import { deriveNodeCardanoVkey } from './node-keys';
 import { canRemoveReservedHostNode, releaseReservedParticipants } from './release-reservation';
 import { fundHydraNodeNow } from '@/services/hydra-node-funding/service';
+import { isHostNodeGone } from '@/services/hydra-host/node-gone';
 
 /**
- * How far back to re-ask when we have no watermark for a Host.
+ * Where to start when we have no watermark for a Host: the beginning.
  *
- * Bounded rather than "since the beginning" so a service that has never polled
- * a Host does not adopt redemptions older than any invite it could still hold,
- * but generous enough that a restart during an exchange loses nothing.
+ * The Host keeps a redeemed invite until this service forgets it, after
+ * adoption or on cancellation, so everything it returns from zero is either
+ * unadopted or an acknowledgement that did not reach it. A fixed lookback
+ * used to hide a redemption older than the window after a restart, though the
+ * Host still held it and the invite here was still `Issued`.
  */
-const COLD_START_LOOKBACK_MS = 7 * 24 * 60 * 60 * 1000;
+const COLD_START_WATERMARK_MS = 0;
 
 /**
  * Watermark per Host, kept in memory.
@@ -60,6 +59,9 @@ export async function pollHydraRedemptions(): Promise<AdoptionOutcome> {
 	const hosts = await prisma.hydraHost.findMany({
 		where: {
 			encryptedAdminToken: { not: null },
+			// A paused Host takes no new head. Its watermark stays put, so the
+			// redemption is adopted on the first pass after Resume.
+			pausedAt: null,
 			HydraHeadInvites: { some: { status: HydraInviteStatus.Issued, role: HydraInviteRole.Issuer } },
 		},
 	});
@@ -69,8 +71,8 @@ export async function pollHydraRedemptions(): Promise<AdoptionOutcome> {
 		if (host.encryptedAdminToken === null) {
 			continue;
 		}
-		const since = watermarks.get(host.id) ?? Date.now() - COLD_START_LOOKBACK_MS;
-		let redemptions: { invites: HostInviteRecord[]; now: number };
+		const since = watermarks.get(host.id) ?? COLD_START_WATERMARK_MS;
+		let redemptions: { invites: HostInviteRecord[]; unreadableNonces: string[]; now: number };
 		try {
 			redemptions = await fetchHostRedemptions(host.baseUrl, decrypt(host.encryptedAdminToken), since, {
 				allowInsecureHttp: host.allowInsecureHttp,
@@ -89,13 +91,13 @@ export async function pollHydraRedemptions(): Promise<AdoptionOutcome> {
 		// process — and the ordinary failure here is temporary: the relation still
 		// holds a head that has not reached Final, which the operator finalises
 		// minutes later. Nothing retried it, the invite stayed Issued with no
-		// head, and only a restart (which falls back to the cold-start lookback)
+		// head, and only a restart (which falls back to the cold-start watermark)
 		// ever picked it up again.
 		let retryFromMs: number | null = null;
 		for (const record of redemptions.invites) {
 			let result: AdoptionResult;
 			try {
-				result = await adoptRedemption(record);
+				result = await adoptRedemption(record, host.id);
 			} catch (error) {
 				if (record.redeemedAt !== null) {
 					retryFromMs = retryFromMs === null ? record.redeemedAt : Math.min(retryFromMs, record.redeemedAt);
@@ -106,22 +108,38 @@ export async function pollHydraRedemptions(): Promise<AdoptionOutcome> {
 				// Host went unpolled — so a single counterparty whose relation still
 				// held a live head silently froze invite adoption for everybody, and
 				// re-ran the same failure on every tick.
-				logger.warn(`hydra: could not adopt redemption ${record.nonce}: ${(error as Error).message}`);
+				logger.warn(`hydra: could not adopt redemption ${nonceLogRef(record.nonce)}: ${(error as Error).message}`);
 				outcome.rejected += 1;
 				continue;
 			}
 			if (result === 'adopted') {
 				outcome.adopted += 1;
-				// The database nonce remains the permanent replay guard. Once the
-				// signed redemption is adopted, the Host no longer needs to retain
-				// its public-plane copy or its larger key/signature payload.
-				await forgetHostInvite(host.baseUrl, decrypt(host.encryptedAdminToken), record.nonce, {
-					allowInsecureHttp: host.allowInsecureHttp,
-				}).catch((error: unknown) =>
-					logger.warn(`hydra: could not prune adopted invite ${record.nonce}: ${(error as Error).message}`),
-				);
 			} else if (result === 'rejected') {
 				outcome.rejected += 1;
+			}
+			if (result === 'adopted' || result === 'finished') {
+				// The database nonce remains the permanent replay guard. Once the
+				// signed redemption is adopted, the Host no longer needs to retain
+				// its public-plane copy or its larger key/signature payload. A
+				// finished invite replayed here means an earlier acknowledgement
+				// did not reach the Host, which keeps the record until one does.
+				//
+				// `keepReplay`: the Host keeps the redeemer's public material for a
+				// week. A redeemer whose answer was lost, or that crashed before it
+				// recorded one, repeats its redemption and can only learn it landed
+				// if the Host still recognises it. Only an adopted redemption may
+				// ask for this; a discarded one must be forgotten completely.
+				await forgetHostInvite(
+					host.baseUrl,
+					decrypt(host.encryptedAdminToken),
+					record.nonce,
+					{ allowInsecureHttp: host.allowInsecureHttp },
+					{ keepReplay: true },
+				).catch((error: unknown) =>
+					logger.warn(
+						`hydra: could not prune adopted invite ${nonceLogRef(record.nonce)}: ${(error as Error).message}`,
+					),
+				);
 			}
 		}
 		// Advanced only after the batch is processed, and to the Host's clock
@@ -130,12 +148,27 @@ export async function pollHydraRedemptions(): Promise<AdoptionOutcome> {
 		// failure when there was one, so the next pass is offered it again.
 		// A redemption that was *rejected* rather than failed is not retried: its
 		// signature did not hold, and asking again cannot change that.
+		// An unreadable record whose nonce is readable has no trusted time to hold
+		// back to, so the watermark stays put: a fixed Host then offers it to
+		// adoption without a restart. One without a readable nonce matches no invite.
+		if (redemptions.unreadableNonces.length > 0) continue;
 		watermarks.set(host.id, retryFromMs !== null ? retryFromMs - 1 : redemptions.now);
 	}
 	return outcome;
 }
 
-type AdoptionResult = 'adopted' | 'rejected' | 'skipped';
+/**
+ * `finished` is a redemption for an invite this service already adopted, so
+ * the Host's copy only needs forgetting.
+ */
+type AdoptionResult = 'adopted' | 'rejected' | 'finished' | 'skipped';
+
+/**
+ * `raced` means the invite left `Issued` first, so nothing was discarded.
+ * `host-refused` means the invite is discarded here, but the Host still holds
+ * the node, which must then be removed by hand.
+ */
+export type DiscardOutcome = 'discarded' | 'raced' | 'host-refused';
 
 /**
  * Give up on a redemption that can never be adopted, and free what it holds.
@@ -174,7 +207,7 @@ type AdoptionResult = 'adopted' | 'rejected' | 'skipped';
  * The nonce is not reopened. Whoever posted the forgery holds it, so the
  * operator issues a new invite instead.
  */
-async function discardUnadoptableRedemption(
+export async function discardUnadoptableRedemption(
 	invite: {
 		id: string;
 		nonce: string;
@@ -183,20 +216,20 @@ async function discardUnadoptableRedemption(
 		HydraHost: { baseUrl: string; encryptedAdminToken: string | null; allowInsecureHttp: boolean };
 	},
 	options: { removeNode: boolean; failedVerification: boolean; force: boolean },
-): Promise<void> {
+): Promise<DiscardOutcome> {
 	const { removeNode, failedVerification, force } = options;
 	const discarded = await prisma.hydraHeadInvite.updateMany({
 		where: { id: invite.id, status: HydraInviteStatus.Issued },
 		data: { status: failedVerification ? HydraInviteStatus.Failed : HydraInviteStatus.Revoked },
 	});
-	if (discarded.count !== 1) return;
+	if (discarded.count !== 1) return 'raced';
 
 	if (invite.HydraHost.encryptedAdminToken === null) {
 		logger.error(
-			`hydra: discarded invite ${invite.nonce}, but its host has no admin token; ` +
+			`hydra: discarded invite ${nonceLogRef(invite.nonce)}, but its host has no admin token; ` +
 				`node ${invite.hostNodeId} and its peer port must be removed by hand`,
 		);
-		return;
+		return 'host-refused';
 	}
 
 	const adminToken = decrypt(invite.HydraHost.encryptedAdminToken);
@@ -212,26 +245,29 @@ async function discardUnadoptableRedemption(
 					});
 			} catch (error) {
 				// A node the Host no longer has is the outcome this asks for.
-				if (!(error instanceof HydraHostRequestError && error.status === 404)) throw error;
+				if (!isHostNodeGone(error)) throw error;
 			}
 		}
 		// Cancellation stops setup retries before discarding their durable material.
-		await forgetHostInvite(invite.HydraHost.baseUrl, adminToken, invite.nonce, transport);
+		await forgetHostInvite(invite.HydraHost.baseUrl, adminToken, invite.nonce, transport, {
+			discardRedemption: true,
+		});
 	} catch (error) {
 		// Never rethrown. The invite is already terminal, so the operator is
 		// unblocked either way, and a throw here would be reported as an adoption
 		// failure and hold the watermark back on a redemption that can never be
 		// adopted.
 		logger.error(
-			`hydra: discarded invite ${invite.nonce} locally, but its host refused (${(error as Error).message}); ` +
+			`hydra: discarded invite ${nonceLogRef(invite.nonce)} locally, but its host refused (${(error as Error).message}); ` +
 				`node ${invite.hostNodeId} and its peer port must be removed by hand`,
 		);
-		return;
+		return 'host-refused';
 	}
 
 	if (removeNode) {
 		await releaseReservedParticipants({ hydraHostId: invite.hydraHostId, hostNodeId: invite.hostNodeId });
 	}
+	return 'discarded';
 }
 
 type RedeemedRecord = {
@@ -336,7 +372,7 @@ function fundAdoptedNode(localParticipantId: string, hydraHeadId: string): void 
  * checked. If the signature does not hold, the head is never recorded and the
  * operator is left with a node to remove.
  */
-async function adoptRedemption(record: HostInviteRecord): Promise<AdoptionResult> {
+async function adoptRedemption(record: HostInviteRecord, expectedHostId: string): Promise<AdoptionResult> {
 	if (record.redeemedAt === null || record.redeemer === null || record.redeemerSignature === null) {
 		return 'skipped';
 	}
@@ -345,7 +381,13 @@ async function adoptRedemption(record: HostInviteRecord): Promise<AdoptionResult
 		where: { nonce: record.nonce },
 		include: { LocalHotWallet: true, HydraHost: true },
 	});
-	if (!invite || invite.role !== HydraInviteRole.Issuer) {
+	// Bind the report to its Host and reserved node before any state change or cleanup.
+	if (
+		!invite ||
+		invite.role !== HydraInviteRole.Issuer ||
+		invite.hydraHostId !== expectedHostId ||
+		invite.hostNodeId !== record.hostNodeId
+	) {
 		return 'skipped';
 	}
 	// Any status other than `Issued` is finished with, not just `Completed`: an
@@ -353,8 +395,10 @@ async function adoptRedemption(record: HostInviteRecord): Promise<AdoptionResult
 	// through verification again on the next replayed watermark.
 	if (invite.hydraHeadId !== null || invite.status !== HydraInviteStatus.Issued) {
 		// Already adopted, or already given up on. This is the normal case for a
-		// replayed watermark.
-		return 'skipped';
+		// replayed watermark. Only an adopted invite is acknowledged here: a
+		// discarded one forgets its Host copy after removing the node, and a
+		// copy still on the Host marks a removal that failed and needs a hand.
+		return invite.status === HydraInviteStatus.Completed ? 'finished' : 'skipped';
 	}
 
 	try {
@@ -372,7 +416,7 @@ async function adoptRedemption(record: HostInviteRecord): Promise<AdoptionResult
 		);
 	} catch (error) {
 		logger.error(
-			`hydra: invite ${record.nonce} was redeemed with a signature that does not verify (${(error as Error).message}); ` +
+			`hydra: invite ${nonceLogRef(record.nonce)} was redeemed with a signature that does not verify (${(error as Error).message}); ` +
 				'marking it failed and removing the node it reserved; issue a new invite to retry',
 		);
 		// Force skips the Host's head-state guard, so keep the node if a head
@@ -408,7 +452,9 @@ async function adoptRedemption(record: HostInviteRecord): Promise<AdoptionResult
 			if (orphan.status === HydraHeadStatus.Idle && orphan.LocalParticipant?.autoFund === true) {
 				fundAdoptedNode(orphan.LocalParticipant.id, orphan.id);
 			}
-			logger.warn(`hydra: invite ${record.nonce} re-linked to head ${orphan.id}, which an earlier pass left orphaned`);
+			logger.warn(
+				`hydra: invite ${nonceLogRef(record.nonce)} re-linked to head ${orphan.id}, which an earlier pass left orphaned`,
+			);
 			return 'adopted';
 		}
 
@@ -420,7 +466,7 @@ async function adoptRedemption(record: HostInviteRecord): Promise<AdoptionResult
 			where: { hydraHostId: invite.hydraHostId, hostNodeId: invite.hostNodeId },
 		});
 		logger.error(
-			`hydra: invite ${record.nonce} has no unbound local participant to attach to a head; discarding it` +
+			`hydra: invite ${nonceLogRef(record.nonce)} has no unbound local participant to attach to a head; discarding it` +
 				(claimed > 0 ? `, but leaving node ${invite.hostNodeId} in place because a head still claims it` : ''),
 		);
 		// No participant at all means no head can be bound to the node, so force
@@ -459,30 +505,13 @@ async function adoptRedemption(record: HostInviteRecord): Promise<AdoptionResult
 	}
 
 	logger.info(
-		`hydra: invite ${record.nonce} was redeemed by ${record.redeemer.walletAddress}; head ${head.hydraHeadId} recorded`,
+		`hydra: invite ${nonceLogRef(record.nonce)} was redeemed by ${record.redeemer.walletAddress}; head ${head.hydraHeadId} recorded`,
 	);
 	return 'adopted';
 }
 
 /**
- * How long past its expiry an invite may sit before it is expired without the
- * Host's agreement.
- *
- * The Host round trip comes first, and a throw anywhere in it used to leave the
- * invite `Issued` — which is a live status: `withdrawNodeFunds` refuses to
- * sweep with `invite-holds`, `releaseAbandonedReservations` skips the pair, and
- * the funding cycle keeps the node in scope. So a Host that is decommissioned,
- * unreachable, or whose admin token was rotated stranded the 30 ADA the funding
- * cycle had already sent that node, permanently and with no operator path out.
- *
- * A day is long enough that every transient outage has been retried many times
- * over, and the sweep it unblocks needs nothing from the Host: the node's
- * Cardano key is held here and the balance is read from Blockfrost.
- */
-const HOST_UNREACHABLE_REAP_GRACE_MS = 24 * 60 * 60 * 1000;
-
-/**
- * Release invites nobody redeemed.
+ * Release invites the Host confirms nobody redeemed.
  *
  * An unredeemed invite holds a node, a peer port and a persistence directory,
  * and because `--peer` is startup configuration none of it can be reused for a
@@ -496,9 +525,6 @@ export async function reapExpiredInvites(): Promise<number> {
 
 	let reaped = 0;
 	for (const invite of expired) {
-		// Set when the Host could not be told, so the local release can still go
-		// ahead once the invite is old enough to be beyond doubt.
-		let hostRefusal: string | null = null;
 		try {
 			if (invite.HydraHost.encryptedAdminToken !== null) {
 				const adminToken = decrypt(invite.HydraHost.encryptedAdminToken);
@@ -512,10 +538,16 @@ export async function reapExpiredInvites(): Promise<number> {
 				// counterparty's signed redemption there is, leaving them with a live
 				// head whose peer will never join and us with nothing to reconstruct
 				// it from. Adoption gets the next tick instead; the sweep gets it
-				// afterwards, when the invite is Completed or still unredeemed.
+				// afterwards, when the invite is Completed or still unredeemed. A
+				// redemption the Host lists unreadably waits for a discarding revoke.
 				const held = await fetchHostRedemptions(invite.HydraHost.baseUrl, adminToken, 0, transport);
-				if (held.invites.some((record) => record.nonce === invite.nonce && record.redeemedAt !== null)) {
-					logger.info(`hydra: not reaping expired invite ${invite.nonce}; the Host is holding its redemption`);
+				if (
+					held.invites.some((record) => record.nonce === invite.nonce && record.redeemedAt !== null) ||
+					held.unreadableNonces.includes(invite.nonce)
+				) {
+					logger.info(
+						`hydra: not reaping expired invite ${nonceLogRef(invite.nonce)}; the Host is holding its redemption`,
+					);
 					continue;
 				}
 
@@ -534,10 +566,13 @@ export async function reapExpiredInvites(): Promise<number> {
 					// happens whenever a previous sweep removed the node and died
 					// before the status write, and treating it as a failure left the
 					// invite `Issued` on every retry from then on.
-					if (!(error instanceof HydraHostRequestError && error.status === 404)) {
+					if (!isHostNodeGone(error)) {
 						throw error;
 					}
 				}
+			} else {
+				logger.warn(`hydra: cannot reap expired invite ${nonceLogRef(invite.nonce)} without its Host admin token`);
+				continue;
 			}
 			// Expired first, released second. Releasing sweeps the node's fuel back,
 			// and the sweep refuses while an invite is still live — an unredeemed
@@ -551,37 +586,7 @@ export async function reapExpiredInvites(): Promise<number> {
 			await releaseReservedParticipants({ hydraHostId: invite.hydraHostId, hostNodeId: invite.hostNodeId });
 			reaped += 1;
 		} catch (error) {
-			hostRefusal = (error as Error).message;
-		}
-
-		if (hostRefusal === null) continue;
-
-		// The Host could not be told. Retrying is right for a while — a restart or
-		// a network blip resolves itself — but not forever: `Issued` blocks the
-		// sweep, so waiting indefinitely is how the node's fuel became
-		// unrecoverable. Past the grace the invite is expired here anyway, which
-		// releases the participant and lets its balance come back through the
-		// key held in this service.
-		const expiredForMs = Date.now() - invite.expiresAt.getTime();
-		if (expiredForMs < HOST_UNREACHABLE_REAP_GRACE_MS) {
-			logger.warn(`hydra: could not reap expired invite ${invite.nonce}: ${hostRefusal}`);
-			continue;
-		}
-
-		logger.error(
-			`hydra: expiring invite ${invite.nonce} without its Host, which has refused for ${Math.round(
-				expiredForMs / (60 * 60 * 1000),
-			)}h: ${hostRefusal}. The node's funds are swept with the key held here; its Host-side node and peer port must be removed by hand`,
-		);
-		try {
-			await prisma.hydraHeadInvite.update({
-				where: { id: invite.id },
-				data: { status: HydraInviteStatus.Expired },
-			});
-			await releaseReservedParticipants({ hydraHostId: invite.hydraHostId, hostNodeId: invite.hostNodeId });
-			reaped += 1;
-		} catch (error) {
-			logger.warn(`hydra: could not expire invite ${invite.nonce} locally: ${(error as Error).message}`);
+			logger.warn(`hydra: could not reap expired invite ${nonceLogRef(invite.nonce)}: ${(error as Error).message}`);
 		}
 	}
 	return reaped;

@@ -2,16 +2,25 @@ import createHttpError from 'http-errors';
 import { MIN_CARVE_LOVELACE } from '@/services/hydra-topup/pre-split';
 import { adminAuthenticatedEndpointFactory } from '@masumi/payment-core/auth';
 import { prisma } from '@masumi/payment-core/db';
-import { logger } from '@masumi/payment-core/logger';
 import { HydraHeadStatus, HydraTopupStatus } from '@/generated/prisma/client';
 import { z } from '@masumi/payment-core/zod';
 import type { CommitUtxoFilter } from '@/lib/hydra';
 import { executeHydraTopup } from '@/services/hydra-topup/execute';
+import { assertHydraHeadHostNotPaused } from '@/services/hydra-host/pause';
 import { recoverHydraDeposit } from '@/services/hydra-topup/recover';
 import { DEFAULT_PERIODS } from '@/services/hydra-invite/provisioning';
-import { POSITIVE_BASE_UNIT_AMOUNT, POSITIVE_BASE_UNIT_AMOUNT_MESSAGE } from '@/routes/api/hydra/head/amounts';
+import {
+	DATABASE_AMOUNT_MESSAGE,
+	HYDRA_QUANTITY_MESSAGE,
+	MAX_DATABASE_BIGINT,
+	POSITIVE_BASE_UNIT_AMOUNT,
+	POSITIVE_BASE_UNIT_AMOUNT_MESSAGE,
+	withinHydraQuantity,
+} from '@/routes/api/hydra/head/amounts';
 import { assertNodeReadyForDeposit } from '@/routes/api/hydra/head';
 import { getHydraConnectionManager } from '@/services/hydra-connection-manager/hydra-connection-manager.service';
+import { newestFirstOrder } from '@/routes/api/hydra/head/newest-first-cursor';
+import { answerOnceAccepted } from '@/routes/api/hydra/head/executor-answer';
 
 export const topupInput = z.object({
 	headId: z.string().describe('The Hydra head to top up'),
@@ -28,6 +37,7 @@ export const topupInput = z.object({
 	exactAmount: z
 		.string()
 		.regex(POSITIVE_BASE_UNIT_AMOUNT, POSITIVE_BASE_UNIT_AMOUNT_MESSAGE)
+		.refine(withinHydraQuantity, HYDRA_QUANTITY_MESSAGE)
 		.optional()
 		.describe(
 			'Exact top-up amount (base unit) of assetUnit (or lovelace). Pre-splits a dedicated L1 UTxO first, then commits it — adds an L1 confirmation wait.',
@@ -41,6 +51,10 @@ export const topupOutput = z.object({
 
 export const listTopupsInput = z.object({
 	headId: z.string().describe('The Hydra head whose top-ups to list'),
+	cursorId: z
+		.string()
+		.optional()
+		.describe('Inclusive cursor: the id of the last row already seen. It is returned again first.'),
 	limit: z.coerce.number().int().min(1).max(50).default(10),
 });
 
@@ -117,11 +131,10 @@ export const listTopupsOutput = z.object({
 			 */
 			absorbBy: z.string().nullable(),
 			/**
-			 * When the node was asked to send this deposit back.
+			 * When the latest recovery request was sent or may have reached the node.
 			 *
-			 * Set, the deposit is on its way to the wallet and there is nothing left
-			 * to press. Read from the record rather than remembered by the page, so
-			 * a reload does not offer the button again.
+			 * This timestamp is not proof that the node posted a transaction. A reload
+			 * requires a guarded L1 and node check before an explicit retry.
 			 */
 			recoveryRequestedAt: z.string().nullable(),
 		}),
@@ -130,11 +143,17 @@ export const listTopupsOutput = z.object({
 
 export const recoverTopupInput = z.object({
 	topupId: z.string().min(1).describe('The deposit to recover'),
+	acknowledgePendingRecoveryRisk: z
+		.literal(true)
+		.optional()
+		.describe(
+			'Operator confirms wallet, L1, and mempool checks and accepts that a prior recovery may still be pending. Required to retry an earlier attempt.',
+		),
 });
 
 export const recoverTopupOutput = z.object({
 	depositTxHash: z.string().nullable(),
-	requested: z.boolean(),
+	requested: z.boolean().describe('True when recovery was requested or its dispatch outcome is unknown'),
 	reason: z.string().nullable(),
 });
 
@@ -149,7 +168,7 @@ export const recoverTopupPost = adminAuthenticatedEndpointFactory.build({
 	method: 'post',
 	input: recoverTopupInput,
 	output: recoverTopupOutput,
-	handler: async ({ input }) => await recoverHydraDeposit(input.topupId),
+	handler: async ({ input }) => await recoverHydraDeposit(input.topupId, input.acknowledgePendingRecoveryRisk === true),
 });
 
 /**
@@ -193,8 +212,9 @@ export const listTopupsGet = adminAuthenticatedEndpointFactory.build({
 
 		const rows = await prisma.hydraTopup.findMany({
 			where: { hydraHeadId: input.headId },
-			orderBy: { createdAt: 'desc' },
+			orderBy: newestFirstOrder,
 			take: input.limit,
+			cursor: input.cursorId ? { id: input.cursorId } : undefined,
 		});
 		return {
 			topups: rows.map((row) => ({
@@ -235,14 +255,15 @@ export const listTopupsGet = adminAuthenticatedEndpointFactory.build({
 });
 
 /**
- * Start a top-up. Does not wait for it.
+ * Start a top-up. Waits until it is claimed, then returns.
  *
  * The work is minutes long — an exact amount is split into its own L1 UTxO,
  * that split must confirm, then the deposit is built, submitted and confirmed —
  * and holding an HTTP request open across all of it gave an operator a spinner
- * with no way to tell progress from failure. Nothing is lost by returning
- * early: every state transition after submission is owned by reconciliation
- * anyway, which is what makes the deposit recoverable if this process dies.
+ * with no way to tell progress from failure. So the request waits only until
+ * the top-up has a row and its first transaction is signed: every refusal up to
+ * there is the answer, and every state transition after submission is owned by
+ * reconciliation, which is what makes the deposit recoverable if this process dies.
  *
  * The resulting HydraTopup rows are readable through listTopupsGet.
  */
@@ -251,12 +272,11 @@ export const topupHeadPost = adminAuthenticatedEndpointFactory.build({
 	input: topupInput,
 	output: topupOutput,
 	handler: async ({ input }) => {
-		// Answered before the work is detached, the same as the withdraw endpoint.
-		// The refusals below are decided in milliseconds and are the operator's to
-		// see: without them a top-up of a head that does not exist, is disabled, or
-		// is not Open returned "Top-up started" and put the reason in a log the
-		// operator was never going to read. The executor re-checks all three —
-		// minutes pass before it acts, and the head can change in between.
+		// Checked before the executor starts. The refusals below are decided in
+		// milliseconds and are the operator's to see: without them a top-up of a
+		// head that does not exist, is disabled, or is not Open returned "Top-up
+		// started" and put the reason in a log the operator was never going to
+		// read. The executor re-checks all three, and the head can change in between.
 		const head = await prisma.hydraHead.findUnique({
 			where: { id: input.headId },
 			select: { isEnabled: true, status: true, headIdentifier: true, LocalParticipant: { select: { id: true } } },
@@ -267,6 +287,7 @@ export const topupHeadPost = adminAuthenticatedEndpointFactory.build({
 			throw createHttpError(409, `Cannot top up: head status is ${head.status}, expected Open`);
 		}
 		if (!head.LocalParticipant) throw createHttpError(400, 'Head has no local participant');
+		await assertHydraHeadHostNotPaused(input.headId);
 		if (!head.headIdentifier) {
 			throw createHttpError(409, 'Cannot top up before the Hydra head identifier has been observed');
 		}
@@ -300,13 +321,22 @@ export const topupHeadPost = adminAuthenticatedEndpointFactory.build({
 				`exactAmount must be at least ${MIN_CARVE_LOVELACE} lovelace: a smaller top-up cannot be carved into its own UTxO`,
 			);
 		}
+		// Lovelace is written to a BigInt column, which a token amount never is, and
+		// without an asset unit the schema cannot tell which this is.
+		if (exact && exact.unit === 'lovelace' && exact.amount > MAX_DATABASE_BIGINT) {
+			throw createHttpError(400, `exactAmount: ${DATABASE_AMOUNT_MESSAGE}`);
+		}
 
-		// Detached deliberately. A rejection here is logged rather than returned
-		// because the caller has already been answered, and reconciliation — not
-		// this promise — decides what a submitted deposit finally becomes.
-		void executeHydraTopup({ headId: input.headId, filter, exact }).catch((error: unknown) => {
-			logger.error(`hydra: top-up of head ${input.headId} failed: ${(error as Error).message}`);
-		});
+		// Answered once the executor has claimed the wallet, written the row and
+		// signed the first L1 transaction, not before. A top-up refused because the
+		// wallet was busy, an earlier deposit was still in flight, or the wallet
+		// could not fund it used to answer `accepted` and leave the reason only in
+		// the head error list, with no row. The minutes-long rest keeps running
+		// after the answer, and reconciliation decides what a deposit becomes.
+		await answerOnceAccepted(
+			(onAccepted) => executeHydraTopup({ headId: input.headId, filter, exact, onAccepted }),
+			`hydra: top-up of head ${input.headId} failed`,
+		);
 
 		return { headId: input.headId, accepted: true as const };
 	},

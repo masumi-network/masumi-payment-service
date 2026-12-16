@@ -6,6 +6,7 @@ import type { Prisma } from '@/generated/prisma/client';
 import type { WebhookPayloadDataByEvent } from '@/types/webhook-payloads';
 import { decodeBlockchainIdentifier } from '@masumi/payment-core/blockchain-identifier';
 import { transactionLayerToForceLayerApi } from '@/utils/logic/force-layer';
+import { findHydraHeadPaymentSourceId } from './hydra-source';
 
 type PaymentWebhookEvent = 'PAYMENT_ON_CHAIN_STATUS_CHANGED' | 'PAYMENT_ON_ERROR';
 type PurchaseWebhookEvent = 'PURCHASE_ON_CHAIN_STATUS_CHANGED' | 'PURCHASE_ON_ERROR';
@@ -16,8 +17,26 @@ type X402PaymentWebhookEvent = 'X402_PAYMENT_SETTLED' | 'X402_PAYMENT_FAILED';
 type X402PaymentWebhookData = WebhookPayloadDataByEvent<X402PaymentWebhookEvent>;
 type X402WalletLowBalanceWebhookData = WebhookPayloadDataByEvent<'X402_WALLET_LOW_BALANCE'>;
 type HydraHeadLowBalanceWebhookData = WebhookPayloadDataByEvent<'HYDRA_HEAD_LOW_BALANCE'>;
+type HydraHeadSnapshotRoundStuckWebhookData = WebhookPayloadDataByEvent<'HYDRA_HEAD_SNAPSHOT_ROUND_STUCK'>;
+type HydraHeadPostTxFailedWebhookData = WebhookPayloadDataByEvent<'HYDRA_HEAD_POST_TX_FAILED'>;
+type HydraHeadContestMissingWebhookData = WebhookPayloadDataByEvent<'HYDRA_HEAD_CONTEST_MISSING'>;
+type HydraHeadContestWatchAlertWebhookData = WebhookPayloadDataByEvent<'HYDRA_HEAD_CONTEST_WATCH_ALERT'>;
 type PaymentWebhookQueryClient = Pick<Prisma.TransactionClient, 'paymentRequest'>;
 type PurchaseWebhookQueryClient = Pick<Prisma.TransactionClient, 'purchaseRequest'>;
+
+async function getHydraHeadPaymentSourceId(
+	hydraHeadId: string,
+	client: Pick<Prisma.TransactionClient, 'hydraHead'> = prisma,
+	hydraLocalParticipantId?: string,
+): Promise<string> {
+	const paymentSourceId = await findHydraHeadPaymentSourceId(hydraHeadId, client, hydraLocalParticipantId);
+	if (paymentSourceId === null) {
+		// Never queue a Hydra event without a verified source: an undefined selector
+		// would deliver it to endpoints registered for every payment source.
+		throw new Error(`Hydra head ${hydraHeadId} has no matching payment source for its webhook`);
+	}
+	return paymentSourceId;
+}
 
 const publicWebhookTransactionSelect = {
 	id: true,
@@ -395,11 +414,16 @@ class WebhookEventsService {
 
 	async triggerHydraHeadLowBalance(payload: HydraHeadLowBalanceWebhookData): Promise<void> {
 		try {
+			const paymentSourceId = await getHydraHeadPaymentSourceId(
+				payload.hydraHeadId,
+				prisma,
+				payload.hydraLocalParticipantId,
+			);
 			await webhookQueueService.queueWebhook(
 				WebhookEventType.HYDRA_HEAD_LOW_BALANCE,
 				payload,
 				payload.hydraLocalParticipantId,
-				undefined,
+				paymentSourceId,
 			);
 		} catch (error) {
 			logger.error('Failed to trigger HYDRA_HEAD_LOW_BALANCE webhook', {
@@ -407,6 +431,80 @@ class WebhookEventsService {
 				error: error instanceof Error ? error.message : 'Unknown error',
 			});
 		}
+	}
+
+	/** Keep the low-balance alert timestamp and its delivery rows in one commit. */
+	async queueHydraHeadLowBalanceInTransaction(
+		tx: Prisma.TransactionClient,
+		payload: HydraHeadLowBalanceWebhookData,
+	): Promise<void> {
+		const paymentSourceId = await getHydraHeadPaymentSourceId(payload.hydraHeadId, tx, payload.hydraLocalParticipantId);
+		await webhookQueueService.queueWebhookInTransaction(
+			tx,
+			WebhookEventType.HYDRA_HEAD_LOW_BALANCE,
+			payload,
+			payload.hydraLocalParticipantId,
+			paymentSourceId,
+		);
+	}
+
+	async queueHydraHeadSnapshotRoundStuckInTransaction(
+		tx: Prisma.TransactionClient,
+		payload: HydraHeadSnapshotRoundStuckWebhookData,
+	): Promise<void> {
+		const paymentSourceId = await getHydraHeadPaymentSourceId(payload.hydraHeadId, tx);
+		await webhookQueueService.queueWebhookInTransaction(
+			tx,
+			WebhookEventType.HYDRA_HEAD_SNAPSHOT_ROUND_STUCK,
+			payload,
+			payload.hydraHeadId,
+			paymentSourceId,
+		);
+	}
+
+	async triggerHydraHeadPostTxFailed(payload: HydraHeadPostTxFailedWebhookData): Promise<void> {
+		try {
+			const paymentSourceId = await getHydraHeadPaymentSourceId(payload.hydraHeadId);
+			await webhookQueueService.queueWebhook(
+				WebhookEventType.HYDRA_HEAD_POST_TX_FAILED,
+				payload,
+				payload.hydraHeadId,
+				paymentSourceId,
+			);
+		} catch (error) {
+			logger.error('Failed to trigger HYDRA_HEAD_POST_TX_FAILED webhook', {
+				hydraHeadId: payload.hydraHeadId,
+				error: error instanceof Error ? error.message : 'Unknown error',
+			});
+		}
+	}
+
+	async queueHydraHeadContestMissingInTransaction(
+		tx: Prisma.TransactionClient,
+		payload: HydraHeadContestMissingWebhookData,
+	): Promise<void> {
+		const paymentSourceId = await getHydraHeadPaymentSourceId(payload.hydraHeadId, tx);
+		await webhookQueueService.queueWebhookInTransaction(
+			tx,
+			WebhookEventType.HYDRA_HEAD_CONTEST_MISSING,
+			payload,
+			payload.hydraHeadId,
+			paymentSourceId,
+		);
+	}
+
+	async queueHydraHeadContestWatchAlertInTransaction(
+		tx: Prisma.TransactionClient,
+		payload: HydraHeadContestWatchAlertWebhookData,
+	): Promise<void> {
+		const paymentSourceId = await getHydraHeadPaymentSourceId(payload.hydraHeadId, tx);
+		await webhookQueueService.queueWebhookInTransaction(
+			tx,
+			WebhookEventType.HYDRA_HEAD_CONTEST_WATCH_ALERT,
+			payload,
+			payload.hydraHeadId,
+			paymentSourceId,
+		);
 	}
 }
 

@@ -30,6 +30,7 @@ import { recentlySentTo } from './service';
 import { getBlockfrostInstance } from '@/utils/blockfrost';
 import { getChainErrorStatus, lookupConfirmedChainTx } from '@/services/shared/chain-tx-lookup';
 import { CONFIG } from '@masumi/payment-core/config';
+import { KEY_RELEASE_MIN_CONFIRMATIONS } from './key-release-depth';
 
 /**
  * Below this, sweeping costs more than it returns.
@@ -39,16 +40,34 @@ import { CONFIG } from '@masumi/payment-core/config';
  */
 export const MINIMUM_WITHDRAWABLE_LOVELACE = 2_000_000n;
 
-/**
- * Depth the latest node address transaction needs before `dust` lets a caller
- * delete the node's key.
- *
- * Key deletion cannot be undone, so it does not follow the payment-sync
- * threshold down: that one defaults to 1 and accepts 0. A shallow sweep that a
- * rollback evicts would leave the funds at an address nothing here can sign
- * for. A higher configured threshold still wins.
- */
-export const KEY_RELEASE_MIN_CONFIRMATIONS = 20;
+const NODE_UTXO_PAGE_SIZE = 100;
+
+/** Mesh returns an empty inventory on any error, which cannot authorize signer deletion. */
+async function readNodeUtxos(chain: ReturnType<typeof getBlockfrostInstance>, address: string): Promise<UTxO[]> {
+	const utxos: UTxO[] = [];
+	for (let page = 1; ; page += 1) {
+		let outputs: Awaited<ReturnType<typeof chain.addressesUtxos>>;
+		try {
+			outputs = await chain.addressesUtxos(address, { count: NODE_UTXO_PAGE_SIZE, page, order: 'asc' });
+		} catch (error) {
+			// Only the first page can establish an empty address. A later-page 404
+			// cannot discard inputs already found. Empty results still need the
+			// address-history and confirmation checks below before releasing a key.
+			if (page === 1 && getChainErrorStatus(error) === 404) return [];
+			throw error;
+		}
+		for (const output of outputs) {
+			utxos.push({
+				input: { txHash: output.tx_hash, outputIndex: output.output_index },
+				output: { address: output.address, amount: output.amount },
+			});
+		}
+		if (outputs.length < NODE_UTXO_PAGE_SIZE) return utxos;
+	}
+}
+
+/** Depth the latest node address transaction needs before `dust` lets a caller delete the node's key. */
+export { KEY_RELEASE_MIN_CONFIRMATIONS } from './key-release-depth';
 
 /**
  * What happened, in a form a caller can branch on.
@@ -157,7 +176,7 @@ export async function withdrawNodeFunds(localParticipantId: string): Promise<Nod
 	// What the chain shows is only the whole balance when nothing is on its way.
 	// The funding cycle claims a transfer before it is built, and the worker
 	// submits it whenever the hot wallet next comes free — the wait is minutes,
-	// and a submitted transfer is invisible to Blockfrost for a while longer. A
+	// and a submitted transfer is invisible to the indexer for a while longer. A
 	// sweep during that window reads an empty address, reports `dust`, and the
 	// release that follows deletes the only key that could ever spend the 30 ADA
 	// still in flight. So an in-flight transfer means "come back later", not
@@ -180,7 +199,10 @@ export async function withdrawNodeFunds(localParticipantId: string): Promise<Nod
 
 	let utxos: UTxO[];
 	try {
-		utxos = await provider.fetchAddressUTxOs(address);
+		utxos = await readNodeUtxos(
+			getBlockfrostInstance(network, participant.Wallet.PaymentSource.PaymentSourceConfig.rpcProviderApiKey),
+			address,
+		);
 	} catch (error) {
 		// An address that has never been used is empty, not broken.
 		logger.warn(`hydra: could not read node address ${address}: ${(error as Error).message}`);

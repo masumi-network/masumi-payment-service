@@ -1,4 +1,4 @@
-FROM node:20-slim AS backend-builder
+FROM node:24.22.1-bookworm-slim@sha256:55fb5f5a527ea2c5c4a95f963e48ef90aa38c7b346054fdc8ee9957a2b55d205 AS backend-builder
 RUN apt-get update -y && apt-get install -y openssl
 RUN npm install -g pnpm
 # Build backend step
@@ -22,10 +22,8 @@ RUN pnpm install --frozen-lockfile
 RUN NODE_OPTIONS=--max-old-space-size=4096 pnpm run build
 RUN pnpm run swagger-json
 
-#RUN pnpm run prisma:migrate
-
 # Frontend build step
-FROM node:20-slim AS frontend-builder
+FROM node:24.22.1-bookworm-slim@sha256:55fb5f5a527ea2c5c4a95f963e48ef90aa38c7b346054fdc8ee9957a2b55d205 AS frontend-builder
 RUN npm install -g pnpm
 WORKDIR /usr/src/app
 COPY package.json pnpm-workspace.yaml ./
@@ -54,9 +52,11 @@ RUN pnpm run build
 
 
 # Final stage
-FROM node:20-slim AS runner
+FROM node:24.22.1-bookworm-slim@sha256:55fb5f5a527ea2c5c4a95f963e48ef90aa38c7b346054fdc8ee9957a2b55d205 AS runner
 RUN apt-get update -y && apt-get install -y openssl
-RUN npm install -g pnpm
+# Keep in sync with `packageManager` in package.json. Another version makes pnpm
+# download the pinned one at startup, which fails without internet access.
+RUN npm install -g pnpm@10.30.2
 WORKDIR /usr/src/app
 
 # Copy backend files
@@ -69,10 +69,23 @@ COPY --from=backend-builder /usr/src/app/src ./src
 COPY --from=backend-builder /usr/src/app/public ./public
 COPY --from=backend-builder /usr/src/app/tsconfig.json ./tsconfig.json
 COPY --from=backend-builder /usr/src/app/eslint.config.mjs ./eslint.config.mjs
+# Not a build output, so it comes from the build context.
+COPY scripts/migrate.sh scripts/migrate-locked.mjs scripts/start.sh ./scripts/
 
 # Copy frontend files
 COPY --from=frontend-builder /usr/src/app/frontend/dist ./frontend/dist
 
+# The project release this image is built from, shown in the admin UI next to
+# the latest release. `.git` is not in the build context, so the build passes
+# them in:
+#   --build-arg MASUMI_RELEASE_VERSION="$(git describe --tags --long --match '[0-9]*.[0-9]*.[0-9]*')"
+#   --build-arg MASUMI_RELEASE_COMMIT="$(git rev-parse HEAD)"
+ARG MASUMI_RELEASE_VERSION=
+ARG MASUMI_RELEASE_COMMIT=
+
 EXPOSE 3001
-ENV NODE_ENV=production
-CMD [ "pnpm", "run", "start" ]
+ENV NODE_ENV=production \
+	MASUMI_RELEASE_VERSION=${MASUMI_RELEASE_VERSION} \
+	MASUMI_RELEASE_COMMIT=${MASUMI_RELEASE_COMMIT}
+# Applies pending migrations on every start, then starts the app.
+CMD [ "sh", "scripts/start.sh" ]

@@ -1,10 +1,15 @@
-import type { Network } from '@/generated/prisma/client';
+import createHttpError from 'http-errors';
+import { HydraTopupStatus, type Network, Prisma } from '@/generated/prisma/client';
 import { lookupConfirmedChainTx } from '@/services/shared/chain-tx-lookup';
 import { getBlockfrostInstance } from '@/utils/blockfrost';
 import { CONFIG } from '@masumi/payment-core/config';
 import { prisma } from '@masumi/payment-core/db';
 import { logger } from '@masumi/payment-core/logger';
+import { withSerializableSlotRetry } from '@masumi/payment-core/serializable-semaphore';
+import { isUniqueConstraintError } from '@masumi/payment-core/db-retry';
 import { releaseHotWalletAfterL1 } from '@/utils/db/hot-wallet-lock';
+import { lockOpenHydraHeadForDeposit } from '@/utils/hydra/deposit-admission';
+import { blockingHydraTopupMessage, claimBlockingHydraTopup } from '@/services/hydra-topup/blocking';
 
 /**
  * Wait beyond invalid-hereafter before declaring an absent commit impossible.
@@ -20,6 +25,8 @@ export type PendingHydraCommitCandidate = {
 	hasCommitted: boolean;
 	commitTxHash: string | null;
 	commitInvalidHereafterSlot: bigint | null;
+	/** Fences the transition too: a claim handed over mid-check makes it `raced`. */
+	commitWalletClaimToken: string | null;
 	network: Network;
 	rpcProviderApiKey: string;
 };
@@ -40,24 +47,69 @@ export class HydraCommitReservationConflictError extends Error {
 	}
 }
 
-/** Persist the exact signed body identity before any potentially ambiguous I/O. */
+/** Persist the signed transaction identity and its recovery record before submission I/O. */
 export async function reserveAndSubmitHydraCommit<T>(
-	reservation: { participantId: string; commitTxHash: string; invalidHereafterSlot: bigint },
+	reservation: {
+		participantId: string;
+		hydraHeadId: string;
+		commitTxHash: string;
+		invalidHereafterSlot: bigint;
+		walletClaimToken: string;
+		committedLovelace: bigint;
+		committedAssets: Prisma.InputJsonValue;
+	},
 	submit: () => Promise<T>,
 ): Promise<T> {
-	const reserved = await prisma.hydraLocalParticipant.updateMany({
-		where: {
-			id: reservation.participantId,
-			hasCommitted: false,
-			commitTxHash: null,
-			commitInvalidHereafterSlot: null,
-		},
-		data: {
-			commitTxHash: reservation.commitTxHash,
-			commitInvalidHereafterSlot: reservation.invalidHereafterSlot,
-		},
-	});
-	if (reserved.count !== 1) throw new HydraCommitReservationConflictError();
+	// Under the close admission's row lock, so a close admitted while this commit
+	// was being prepared stops it here, and a close admitted after counts it.
+	try {
+		await withSerializableSlotRetry(() =>
+			prisma.$transaction(
+				async (tx) => {
+					await lockOpenHydraHeadForDeposit(tx, reservation.hydraHeadId);
+					// A top-up that has not reached the Head yet: a commit now would put
+					// two deposits in flight at once, which the top-up path refuses too.
+					const topup = await claimBlockingHydraTopup(tx, reservation.participantId, { ignoreCommits: true });
+					if (topup !== null) throw createHttpError(409, blockingHydraTopupMessage(topup.status));
+					const reserved = await tx.hydraLocalParticipant.updateMany({
+						where: {
+							id: reservation.participantId,
+							hydraHeadId: reservation.hydraHeadId,
+							hasCommitted: false,
+							commitTxHash: null,
+							commitInvalidHereafterSlot: null,
+						},
+						data: {
+							commitTxHash: reservation.commitTxHash,
+							commitInvalidHereafterSlot: reservation.invalidHereafterSlot,
+							commitWalletClaimToken: reservation.walletClaimToken,
+						},
+					});
+					if (reserved.count !== 1) throw new HydraCommitReservationConflictError();
+					// Recovery needs this row even when submission throws or the process
+					// dies. A failed insert must roll back the participant reservation too.
+					await tx.hydraTopup.create({
+						data: {
+							hydraHeadId: reservation.hydraHeadId,
+							hydraLocalParticipantId: reservation.participantId,
+							depositTxHash: reservation.commitTxHash,
+							invalidHereafterSlot: reservation.invalidHereafterSlot,
+							committedLovelace: reservation.committedLovelace,
+							committedAssets: reservation.committedAssets,
+							walletClaimToken: reservation.walletClaimToken,
+							// Only the participant commit reconciler may release this claim.
+							isInitialCommit: true,
+							status: HydraTopupStatus.Pending,
+						},
+					});
+				},
+				{ isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
+			),
+		);
+	} catch (error) {
+		if (isUniqueConstraintError(error)) throw new HydraCommitReservationConflictError();
+		throw error;
+	}
 
 	// Deliberately no catch/cleanup: a throw or explicit node rejection cannot
 	// prove the body was not relayed. Reconciliation owns every later mutation.
@@ -103,6 +155,7 @@ export async function reconcilePendingHydraCommit(
 				hasCommitted: false,
 				commitTxHash,
 				commitInvalidHereafterSlot,
+				commitWalletClaimToken: candidate.commitWalletClaimToken,
 			},
 			data: { hasCommitted: true },
 		});
@@ -110,7 +163,7 @@ export async function reconcilePendingHydraCommit(
 	}
 
 	if (chainResult === 'confirmed-invalid') {
-		return await clearExactHydraCommitReservation(candidate.id, commitTxHash, commitInvalidHereafterSlot);
+		return await clearExactHydraCommitReservation(candidate, commitTxHash, commitInvalidHereafterSlot);
 	}
 	if (chainResult === 'pending') return 'pending';
 	if (chainResult === 'transient-error') return 'transient-error';
@@ -119,20 +172,24 @@ export async function reconcilePendingHydraCommit(
 	if (currentSlot == null) return 'transient-error';
 	if (currentSlot <= commitInvalidHereafterSlot + HYDRA_COMMIT_SLOT_GRACE) return 'pending';
 
-	return await clearExactHydraCommitReservation(candidate.id, commitTxHash, commitInvalidHereafterSlot);
+	return await clearExactHydraCommitReservation(candidate, commitTxHash, commitInvalidHereafterSlot);
 }
 
 async function clearExactHydraCommitReservation(
-	participantId: string,
+	candidate: PendingHydraCommitCandidate,
 	commitTxHash: string,
 	commitInvalidHereafterSlot: bigint,
 ): Promise<'cleared' | 'raced'> {
 	const cleared = await prisma.hydraLocalParticipant.updateMany({
 		where: {
-			id: participantId,
+			id: candidate.id,
 			hasCommitted: false,
 			commitTxHash,
 			commitInvalidHereafterSlot,
+			// The caller releases the wallet with this token once the reservation
+			// settles. If a refused retry handed its claim over in the meantime,
+			// that release would miss, so the next tick settles it instead.
+			commitWalletClaimToken: candidate.commitWalletClaimToken,
 		},
 		data: {
 			commitTxHash: null,
@@ -177,6 +234,7 @@ export async function reconcilePendingHydraCommits(): Promise<void> {
 					hasCommitted: candidate.hasCommitted,
 					commitTxHash: candidate.commitTxHash,
 					commitInvalidHereafterSlot: candidate.commitInvalidHereafterSlot,
+					commitWalletClaimToken: candidate.commitWalletClaimToken,
 					network: candidate.Wallet.PaymentSource.network,
 					rpcProviderApiKey,
 				});
@@ -189,7 +247,7 @@ export async function reconcilePendingHydraCommits(): Promise<void> {
 					// transaction it submitted stops being outstanding, which is here.
 					// Releasing at the end of the request instead handed the wallet to
 					// a batcher that could still see the commit's inputs as unspent.
-					await releaseHotWalletAfterL1(candidate.walletId);
+					await releaseHotWalletAfterL1(candidate.walletId, candidate.commitWalletClaimToken);
 				}
 			} catch (error) {
 				logger.error('hydra-commit-reconciliation: candidate failed', {

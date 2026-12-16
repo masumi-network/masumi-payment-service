@@ -62,6 +62,7 @@ type OrphanWhere = {
 	};
 };
 
+let hostPausedAt: Date | null = null;
 const host = { id: 'host', baseUrl: 'https://host.example', encryptedAdminToken: 'token', allowInsecureHttp: false };
 const redeemer = {
 	walletAddress: 'addr_redeemer',
@@ -72,6 +73,7 @@ const redeemer = {
 };
 const record = {
 	nonce: 'nonce',
+	hostNodeId: 'node',
 	redeemedAt: Date.now(),
 	redeemer,
 	redeemerSignature: { signature: 'signature', key: 'signer-key' },
@@ -130,7 +132,10 @@ function id(prefix: string): string {
 }
 
 const tables = {
-	hydraHost: { findMany: async () => [host] },
+	hydraHost: {
+		findMany: async ({ where }: { where: { pausedAt?: null } }) =>
+			where.pausedAt === null && hostPausedAt !== null ? [] : [host],
+	},
 	hydraHeadInvite: {
 		findUnique: async ({ where }: { where: { nonce: string } }) =>
 			state.invite.nonce === where.nonce
@@ -329,16 +334,21 @@ jest.unstable_mockModule('@masumi/payment-core/logger', () => ({
 }));
 jest.unstable_mockModule('@/utils/security/encryption', () => ({ decrypt: (value: string) => value }));
 jest.unstable_mockModule('@/services/hydra-host/client', () => ({
-	fetchHostRedemptions: async () => ({ now: Date.now(), invites: [record] }),
+	fetchHostNodeHealth: jest.fn(),
+	fetchHostRedemptions: async () => ({ now: Date.now(), invites: [record], unreadableNonces: [] }),
 	forgetHostInvite: forget,
 	removeHostNode: remove,
 	registerInviteOnHost: jest.fn(),
 	setHostNodePeers: jest.fn(),
 	startHostNode: jest.fn(),
+	stopHostNode: jest.fn(),
+	fetchHostNodePeers: jest.fn(),
+	checkHostPeerTarget: jest.fn(),
 	HydraHostRequestError: class extends Error {},
 }));
 jest.unstable_mockModule('@/routes/api/hydra/head/create-head', () => ({
 	createBoundHydraHead: fakeCreateBoundHydraHead,
+	findHeadReplacementBlocker: async () => null,
 }));
 jest.unstable_mockModule('@meshsdk/core', () => ({ resolvePaymentKeyHash: (address: string) => `pkh(${address})` }));
 jest.unstable_mockModule('./node-keys', () => ({ deriveNodeCardanoVkey: (key: string) => `vkh(${key})` }));
@@ -357,13 +367,15 @@ jest.unstable_mockModule('./invite-code', () => ({ encodeInviteCode: jest.fn() }
 jest.unstable_mockModule('./provisioning', () => ({
 	MIN_UNSYNCED_PERIOD_SECONDS: 0,
 	assertContestationPeriodAllowed: jest.fn(),
+	assertHeadPeriodsAllowed: jest.fn(),
 	defaultPeriodsFor: jest.fn(),
 	periodsFromInvite: jest.fn(),
 	reserveNodeForExchange: jest.fn(),
 }));
 jest.unstable_mockModule('./exchange-client', () => ({
 	assertExchangeTransportAllowed: jest.fn(),
-	postRedemption: jest.fn(),
+	attemptFailure: jest.fn(),
+	attemptRedemption: jest.fn(),
 	resolveExchangeTarget: jest.fn(),
 }));
 jest.unstable_mockModule('@/services/hydra-host/compatibility', () => ({
@@ -416,6 +428,20 @@ beforeEach(() => {
 	writes = 0;
 	crashAt = null;
 	crashed = false;
+	hostPausedAt = null;
+});
+
+describe('issuer adoption on a paused host', () => {
+	// A paused Host must take no new head; the redemption waits, it is not lost.
+	it('defers adoption until the host resumes', async () => {
+		hostPausedAt = new Date();
+		expect(await pollHydraRedemptions()).toMatchObject({ polled: 0, adopted: 0 });
+		expect(state.heads).toHaveLength(0);
+
+		hostPausedAt = null;
+		expect(await pollHydraRedemptions()).toMatchObject({ adopted: 1, rejected: 0 });
+		expectAdoptedOnce();
+	});
 });
 
 describe('issuer adoption interrupted at each write', () => {

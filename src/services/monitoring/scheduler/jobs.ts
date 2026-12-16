@@ -1,5 +1,6 @@
 import { CONFIG, CONSTANTS } from '@masumi/payment-core/config';
 import { web3CardanoV1, web3CardanoV2 } from '@/services/payment-source-types';
+import { cleanupRowsPastRetention, DATA_RETENTION_CLEANUP_INTERVAL_MS } from '@/services/data-retention';
 import {
 	checkLatestTransactions,
 	cleanupOrphanActionData,
@@ -16,13 +17,17 @@ import {
 } from '@/services/wallets';
 import { webhookQueueService } from '@/services/webhooks';
 import { runX402LowBalanceMonitoringCycle } from '@/services/x402/low-balance-monitor';
+import { runX402OutboundSettlementCycle } from '@/services/x402/outbound-settlement-monitor';
 import type { JobDefinition } from '@/services/shared';
 import { checkHydraTransactions } from '@/services/hydra-tx-handler';
 import { reconcilePendingHydraCommits } from '@/services/hydra-commit-reconciliation';
 import { pollHydraRedemptions, reapExpiredInvites } from '@/services/hydra-invite/adoption';
+import { resumeHydraRedemptions } from '@/services/hydra-invite/resume-redemptions';
 import { releaseAbandonedReservations } from '@/services/hydra-invite/release-reservation';
 import { runHydraNodeFundingCycle } from '@/services/hydra-node-funding/service';
 import { backfillHydraInitTxHashes } from '@/services/hydra-init-backfill';
+import { runHydraSnapshotRoundWatch } from '@/services/hydra-snapshot-round/watch';
+import { runHydraContestWatch } from '@/services/hydra-contest-watch/watch';
 import { reconcilePendingHydraTopups } from '@/services/hydra-topup-reconciliation';
 import { reconcileRecoveredHydraTopups } from '@/services/hydra-topup-reconciliation/recovered';
 import {
@@ -34,7 +39,22 @@ import { runHydraAutoTopupCycle } from '@/services/hydra-low-balance/auto-topup'
 import { getHydraConnectionManager } from '@/services/hydra-connection-manager/hydra-connection-manager.service';
 import { releaseStalledCloseAdmissions } from '@/services/hydra-close-admission';
 import { isHydraInUse } from '@/services/hydra-usage';
+import { isPaymentSourceV1InUse, isPaymentSourceV2InUse } from '@/services/payment-source-usage';
+import { runHydraHostPauseCycle } from '@/services/hydra-host/pause';
 import { logger } from '@masumi/payment-core/logger';
+
+const X402_OUTBOUND_SETTLEMENT_INTERVAL_MS = 60_000;
+
+/** A stuck round alerts after ten minutes, so once a minute is plenty. */
+const HYDRA_SNAPSHOT_ROUND_WATCH_INTERVAL_MS = 60_000;
+/** A missing contest alerts after two minutes, so a check once a minute keeps the alert prompt. */
+const HYDRA_CONTEST_WATCH_INTERVAL_MS = 60_000;
+/**
+ * A paused Host's nodes stop once its in-flight work is done. While the pause
+ * waits, no new work starts on it, so checking twice a minute keeps the wait
+ * short without adding load.
+ */
+const HYDRA_HOST_PAUSE_CYCLE_INTERVAL_MS = 30_000;
 
 export const scheduledJobs: JobDefinition[] = [
 	{
@@ -42,18 +62,22 @@ export const scheduledJobs: JobDefinition[] = [
 		intervalMs: CONFIG.BATCH_PAYMENT_INTERVAL * 1000,
 		startMessage: 'Starting to check for batched payments',
 		finishMessage: 'Finished to check for batched payments',
+		// Not gated: a purchase must be batched with at least 57 s left before
+		// payByTime, so a cached "not in use" answer could cost it its last tick.
 		run: web3CardanoV1.batchLatestPaymentEntries,
 	},
 	{
 		initialDelayMs: 1000,
 		intervalMs: CONFIG.CHECK_REGISTRY_TRANSACTIONS_INTERVAL * 1000,
 		startMessage: 'Starting to check for registry transactions',
+		shouldRun: isPaymentSourceV1InUse,
 		run: web3CardanoV1.checkRegistryTransactions,
 	},
 	{
 		initialDelayMs: 1500,
 		intervalMs: CONFIG.CHECK_REGISTRY_TRANSACTIONS_INTERVAL * 1000,
 		startMessage: 'Starting to check for inbox registry transactions',
+		shouldRun: isPaymentSourceV1InUse,
 		run: web3CardanoV1.checkInboxAgentRegistrationTransactions,
 	},
 	{
@@ -61,6 +85,7 @@ export const scheduledJobs: JobDefinition[] = [
 		intervalMs: CONFIG.CHECK_COLLECTION_INTERVAL * 1000,
 		startMessage: 'Starting to check for outstanding payments',
 		finishMessage: 'Finished to check for outstanding payments',
+		shouldRun: isPaymentSourceV1InUse,
 		run: web3CardanoV1.collectOutstandingPayments,
 	},
 	{
@@ -68,6 +93,7 @@ export const scheduledJobs: JobDefinition[] = [
 		intervalMs: CONFIG.CHECK_COLLECT_REFUND_INTERVAL * 1000,
 		startMessage: 'Starting to check for refunds',
 		finishMessage: 'Finished to check for refunds',
+		shouldRun: isPaymentSourceV1InUse,
 		run: web3CardanoV1.collectRefund,
 	},
 	{
@@ -96,16 +122,14 @@ export const scheduledJobs: JobDefinition[] = [
 	},
 	{
 		initialDelayMs: 15200,
-		// Its own interval, not the shared Hydra one: each row costs a walk of
-		// address history, and nothing is waiting on the answer.
+		// Its own interval, not the shared Hydra one: each row can cost a walk of
+		// address history plus an independent confirmation-depth check.
 		intervalMs: PAYOUT_LOOKUP_INTERVAL_MS,
-		startMessage: 'Starting Hydra withdrawal payout identification',
+		startMessage: 'Starting Hydra withdrawal L1 finality reconciliation',
 		shouldRun: isHydraInUse,
-		finishMessage: 'Finished Hydra withdrawal payout identification',
-		// The head never reports which L1 transaction paid a withdrawal out, so it
-		// is observed on chain — and that observation is allowed to fail, because a
-		// settled withdrawal must not depend on a chain lookup succeeding. This is
-		// what makes the failure temporary rather than permanent.
+		finishMessage: 'Finished Hydra withdrawal L1 finality reconciliation',
+		// The head does not name the L1 payout. A failed observer read keeps the
+		// withdrawal Approved; this pass retries until L1 depth is proved.
 		run: reconcileUnidentifiedDecommitPayouts,
 	},
 	{
@@ -190,12 +214,50 @@ export const scheduledJobs: JobDefinition[] = [
 		},
 	},
 	{
+		initialDelayMs: 11000,
+		intervalMs: CONFIG.CHECK_HYDRA_TX_INTERVAL * 1000,
+		startMessage: 'Starting Hydra redemption resume',
+		shouldRun: isHydraInUse,
+		finishMessage: 'Finished Hydra redemption resume',
+		// The redeeming side's mirror of the poll above. Redeeming an invite spends
+		// its nonce on the issuer's Host before our node is configured, so a crash
+		// or a Host outage in between leaves a redemption the issuer is waiting on.
+		// A job of its own, so a redeemer Host that is down cannot delay adoption.
+		run: async () => {
+			await resumeHydraRedemptions();
+		},
+	},
+	{
 		initialDelayMs: 18000,
 		intervalMs: CONFIG.LOW_BALANCE_CHECK_INTERVAL * 1000,
 		startMessage: 'Starting Hydra in-head low-balance monitoring',
 		shouldRun: isHydraInUse,
 		finishMessage: 'Finished Hydra in-head low-balance monitoring',
 		run: runHydraLowBalanceMonitoringCycle,
+	},
+	{
+		initialDelayMs: 21000,
+		intervalMs: HYDRA_SNAPSHOT_ROUND_WATCH_INTERVAL_MS,
+		startMessage: 'Starting Hydra snapshot round watch',
+		shouldRun: isHydraInUse,
+		finishMessage: 'Finished Hydra snapshot round watch',
+		run: runHydraSnapshotRoundWatch,
+	},
+	{
+		initialDelayMs: 21500,
+		intervalMs: HYDRA_CONTEST_WATCH_INTERVAL_MS,
+		startMessage: 'Starting Hydra contest watch',
+		shouldRun: isHydraInUse,
+		finishMessage: 'Finished Hydra contest watch',
+		run: runHydraContestWatch,
+	},
+	{
+		initialDelayMs: 22000,
+		intervalMs: HYDRA_HOST_PAUSE_CYCLE_INTERVAL_MS,
+		startMessage: 'Starting Hydra Host pause cycle',
+		shouldRun: isHydraInUse,
+		finishMessage: 'Finished Hydra Host pause cycle',
+		run: runHydraHostPauseCycle,
 	},
 	{
 		initialDelayMs: 16500,
@@ -210,6 +272,9 @@ export const scheduledJobs: JobDefinition[] = [
 		intervalMs: CONFIG.CHECK_SET_REFUND_INTERVAL * 1000,
 		startMessage: 'Starting to check for timed out refunds',
 		finishMessage: 'Finished to check for timed out refunds',
+		// Not gated: deadline-bound (a cutoff before submitResultTime or unlockTime), so a
+		// cached "not in use" answer could cost a request its last tick. The lock helper's
+		// existence check already keeps an idle tick to one query.
 		run: web3CardanoV1.requestRefunds,
 	},
 	{
@@ -217,6 +282,7 @@ export const scheduledJobs: JobDefinition[] = [
 		intervalMs: CONFIG.CHECK_UNSET_REFUND_INTERVAL * 1000,
 		startMessage: 'Starting to check for timed out refunds',
 		finishMessage: 'Finished to check for timed out refunds',
+		shouldRun: isPaymentSourceV1InUse,
 		run: web3CardanoV1.cancelRefunds,
 	},
 	{
@@ -224,6 +290,7 @@ export const scheduledJobs: JobDefinition[] = [
 		intervalMs: CONFIG.CHECK_AUTHORIZE_WITHDRAWAL_INTERVAL * 1000,
 		startMessage: 'Starting to check for V2 withdrawal authorizations',
 		finishMessage: 'Finished to check for V2 withdrawal authorizations',
+		shouldRun: isPaymentSourceV2InUse,
 		run: web3CardanoV2.authorizeWithdrawals,
 	},
 	{
@@ -231,6 +298,7 @@ export const scheduledJobs: JobDefinition[] = [
 		intervalMs: CONFIG.CHECK_AUTHORIZE_REFUND_INTERVAL * 1000,
 		startMessage: 'Starting to check to authorize refunds',
 		finishMessage: 'Finished to check to authorize refunds',
+		shouldRun: isPaymentSourceV1InUse,
 		run: web3CardanoV1.authorizeRefund,
 	},
 	{
@@ -238,6 +306,7 @@ export const scheduledJobs: JobDefinition[] = [
 		intervalMs: CONFIG.REGISTER_AGENT_INTERVAL * 1000,
 		startMessage: 'Starting to check for agent registration',
 		finishMessage: 'Finished to check for agent registration',
+		shouldRun: isPaymentSourceV1InUse,
 		run: web3CardanoV1.registerAgent,
 	},
 	{
@@ -245,6 +314,7 @@ export const scheduledJobs: JobDefinition[] = [
 		intervalMs: CONFIG.REGISTER_AGENT_INTERVAL * 1000,
 		startMessage: 'Starting to check for V2 agent registration',
 		finishMessage: 'Finished to check for V2 agent registration',
+		shouldRun: isPaymentSourceV2InUse,
 		run: web3CardanoV2.registerAgent,
 	},
 	{
@@ -252,6 +322,7 @@ export const scheduledJobs: JobDefinition[] = [
 		intervalMs: CONFIG.REGISTER_AGENT_INTERVAL * 1000,
 		startMessage: 'Starting to check for inbox agent registration',
 		finishMessage: 'Finished to check for inbox agent registration',
+		shouldRun: isPaymentSourceV1InUse,
 		run: web3CardanoV1.registerInboxAgent,
 	},
 	{
@@ -259,6 +330,7 @@ export const scheduledJobs: JobDefinition[] = [
 		intervalMs: CONFIG.DEREGISTER_AGENT_INTERVAL * 1000,
 		startMessage: 'Starting to check for agent deregistration',
 		finishMessage: 'Finished to check for agent deregistration',
+		shouldRun: isPaymentSourceV1InUse,
 		run: web3CardanoV1.deRegisterAgent,
 	},
 	{
@@ -266,6 +338,7 @@ export const scheduledJobs: JobDefinition[] = [
 		intervalMs: CONFIG.DEREGISTER_AGENT_INTERVAL * 1000,
 		startMessage: 'Starting to check for V2 agent deregistration',
 		finishMessage: 'Finished to check for V2 agent deregistration',
+		shouldRun: isPaymentSourceV2InUse,
 		run: web3CardanoV2.deRegisterAgent,
 	},
 	{
@@ -273,6 +346,7 @@ export const scheduledJobs: JobDefinition[] = [
 		intervalMs: CONFIG.DEREGISTER_AGENT_INTERVAL * 1000,
 		startMessage: 'Starting to check for inbox agent deregistration',
 		finishMessage: 'Finished to check for inbox agent deregistration',
+		shouldRun: isPaymentSourceV1InUse,
 		run: web3CardanoV1.deRegisterInboxAgent,
 	},
 	{
@@ -317,7 +391,7 @@ export const scheduledJobs: JobDefinition[] = [
 		run: checkLatestTransactions,
 	},
 	{
-		// Offset from the scanner so the two are not contending for Blockfrost
+		// Offset from the scanner so the two are not contending for provider
 		// quota in the same instant — the quarantine exists largely because of
 		// rate-limited lookups, and having the drain compete with the scanner
 		// would be self-defeating.
@@ -332,6 +406,9 @@ export const scheduledJobs: JobDefinition[] = [
 		intervalMs: CONFIG.CHECK_SUBMIT_RESULT_INTERVAL * 1000,
 		startMessage: 'Starting to check for submit result',
 		finishMessage: 'Finished to check for submit result',
+		// Not gated: deadline-bound (a cutoff before submitResultTime or unlockTime), so a
+		// cached "not in use" answer could cost a request its last tick. The lock helper's
+		// existence check already keeps an idle tick to one query.
 		run: web3CardanoV1.submitResult,
 	},
 	{
@@ -339,6 +416,7 @@ export const scheduledJobs: JobDefinition[] = [
 		intervalMs: CONFIG.AUTO_DECISION_INTERVAL * 1000,
 		startMessage: 'Starting automatic decision handler',
 		finishMessage: 'Finished automatic decision handler',
+		shouldRun: isPaymentSourceV1InUse,
 		run: web3CardanoV1.handleAutomaticDecisions,
 	},
 	{
@@ -346,6 +424,7 @@ export const scheduledJobs: JobDefinition[] = [
 		intervalMs: CONFIG.AUTO_DECISION_INTERVAL * 1000,
 		startMessage: 'Starting V2 automatic decision handler',
 		finishMessage: 'Finished V2 automatic decision handler',
+		shouldRun: isPaymentSourceV2InUse,
 		run: web3CardanoV2.handleAutomaticDecisions,
 	},
 	{
@@ -353,18 +432,22 @@ export const scheduledJobs: JobDefinition[] = [
 		intervalMs: CONFIG.BATCH_PAYMENT_INTERVAL * 1000,
 		startMessage: 'Starting to check for V2 batched payments',
 		finishMessage: 'Finished to check for V2 batched payments',
+		// Not gated: a purchase must be batched with at least 57 s left before
+		// payByTime, so a cached "not in use" answer could cost it its last tick.
 		run: web3CardanoV2.batchLatestPaymentEntries,
 	},
 	{
 		initialDelayMs: 1300,
 		intervalMs: CONFIG.CHECK_REGISTRY_TRANSACTIONS_INTERVAL * 1000,
 		startMessage: 'Starting to check for V2 registry transactions',
+		shouldRun: isPaymentSourceV2InUse,
 		run: web3CardanoV2.checkRegistryTransactions,
 	},
 	{
 		initialDelayMs: 1800,
 		intervalMs: CONFIG.CHECK_REGISTRY_TRANSACTIONS_INTERVAL * 1000,
 		startMessage: 'Starting to check for V2 inbox registry transactions',
+		shouldRun: isPaymentSourceV2InUse,
 		run: web3CardanoV2.checkInboxAgentRegistrationTransactions,
 	},
 	{
@@ -372,6 +455,7 @@ export const scheduledJobs: JobDefinition[] = [
 		intervalMs: CONFIG.CHECK_COLLECTION_INTERVAL * 1000,
 		startMessage: 'Starting to check for V2 outstanding payments',
 		finishMessage: 'Finished to check for V2 outstanding payments',
+		shouldRun: isPaymentSourceV2InUse,
 		run: web3CardanoV2.collectOutstandingPayments,
 	},
 	{
@@ -379,6 +463,7 @@ export const scheduledJobs: JobDefinition[] = [
 		intervalMs: CONFIG.CHECK_COLLECT_REFUND_INTERVAL * 1000,
 		startMessage: 'Starting to check for V2 refunds',
 		finishMessage: 'Finished to check for V2 refunds',
+		shouldRun: isPaymentSourceV2InUse,
 		run: web3CardanoV2.collectRefund,
 	},
 	{
@@ -386,6 +471,9 @@ export const scheduledJobs: JobDefinition[] = [
 		intervalMs: CONFIG.CHECK_SET_REFUND_INTERVAL * 1000,
 		startMessage: 'Starting to check for V2 timed out refunds',
 		finishMessage: 'Finished to check for V2 timed out refunds',
+		// Not gated: deadline-bound (a cutoff before submitResultTime or unlockTime), so a
+		// cached "not in use" answer could cost a request its last tick. The lock helper's
+		// existence check already keeps an idle tick to one query.
 		run: web3CardanoV2.requestRefunds,
 	},
 	{
@@ -393,6 +481,7 @@ export const scheduledJobs: JobDefinition[] = [
 		intervalMs: CONFIG.CHECK_AUTHORIZE_REFUND_INTERVAL * 1000,
 		startMessage: 'Starting to check to authorize V2 refunds',
 		finishMessage: 'Finished to check to authorize V2 refunds',
+		shouldRun: isPaymentSourceV2InUse,
 		run: web3CardanoV2.authorizeRefund,
 	},
 	{
@@ -400,6 +489,7 @@ export const scheduledJobs: JobDefinition[] = [
 		intervalMs: CONFIG.REGISTER_AGENT_INTERVAL * 1000,
 		startMessage: 'Starting to check for V2 inbox agent registration',
 		finishMessage: 'Finished to check for V2 inbox agent registration',
+		shouldRun: isPaymentSourceV2InUse,
 		run: web3CardanoV2.registerInboxAgent,
 	},
 	{
@@ -407,6 +497,7 @@ export const scheduledJobs: JobDefinition[] = [
 		intervalMs: CONFIG.DEREGISTER_AGENT_INTERVAL * 1000,
 		startMessage: 'Starting to check for V2 inbox agent deregistration',
 		finishMessage: 'Finished to check for V2 inbox agent deregistration',
+		shouldRun: isPaymentSourceV2InUse,
 		run: web3CardanoV2.deRegisterInboxAgent,
 	},
 	{
@@ -420,6 +511,7 @@ export const scheduledJobs: JobDefinition[] = [
 		intervalMs: CONFIG.REGISTER_AGENT_INTERVAL * 1000,
 		startMessage: 'Starting to check for V2 agent update',
 		finishMessage: 'Finished to check for V2 agent update',
+		shouldRun: isPaymentSourceV2InUse,
 		run: web3CardanoV2.updateAgent,
 	},
 	{
@@ -427,6 +519,9 @@ export const scheduledJobs: JobDefinition[] = [
 		intervalMs: CONFIG.CHECK_SUBMIT_RESULT_INTERVAL * 1000,
 		startMessage: 'Starting to check for V2 submit result',
 		finishMessage: 'Finished to check for V2 submit result',
+		// Not gated: deadline-bound (a cutoff before submitResultTime or unlockTime), so a
+		// cached "not in use" answer could cost a request its last tick. The lock helper's
+		// existence check already keeps an idle tick to one query.
 		run: web3CardanoV2.submitResult,
 	},
 	{
@@ -446,7 +541,7 @@ export const scheduledJobs: JobDefinition[] = [
 	{
 		// 57500 keeps the staggered startup on its own scheduler slot — 55000
 		// and 60000 are taken by the fund-transfer processor and confirmation
-		// checker, which also lock hot wallets and call Blockfrost at startup.
+		// checker, which also lock hot wallets and call the provider at startup.
 		initialDelayMs: 57500,
 		intervalMs: CONSTANTS.FUND_DISTRIBUTION_CHECK_INTERVAL_S * 1000,
 		startMessage: 'Starting fund distribution processing',
@@ -461,11 +556,27 @@ export const scheduledJobs: JobDefinition[] = [
 		run: () => runX402LowBalanceMonitoringCycle(),
 	},
 	{
+		// Resolves outbound x402 payments once their authorization expires (Settled or Failed
+		// from the chain). A minute keeps credit refunds prompt without loading the RPC.
+		initialDelayMs: 3250,
+		intervalMs: X402_OUTBOUND_SETTLEMENT_INTERVAL_MS,
+		startMessage: 'Starting x402 outbound settlement check',
+		finishMessage: 'Finished x402 outbound settlement check',
+		run: () => runX402OutboundSettlementCycle(),
+	},
+	{
 		initialDelayMs: 50000,
 		intervalMs: CONFIG.WEBHOOK_CLEANUP_INTERVAL * 1000,
 		startMessage: 'Starting webhook cleanup',
 		finishMessage: 'Finished webhook cleanup',
 		run: () => webhookQueueService.cleanupOldDeliveries(),
+	},
+	{
+		initialDelayMs: 52000,
+		intervalMs: DATA_RETENTION_CLEANUP_INTERVAL_MS,
+		startMessage: 'Starting data retention cleanup',
+		finishMessage: 'Finished data retention cleanup',
+		run: cleanupRowsPastRetention,
 	},
 	{
 		// Daily-ish prune of PaymentActionData / PurchaseActionData rows

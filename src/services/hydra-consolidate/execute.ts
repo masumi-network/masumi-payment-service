@@ -20,6 +20,7 @@ import { convertNetwork, convertNetworkToId } from '@/utils/converter/network-co
 import { decrypt } from '@/utils/security/encryption';
 import { assertNodeReadyForDeposit } from '@/routes/api/hydra/head';
 import { planConsolidation } from './select';
+import { assertHydraHeadHostNotPaused } from '@/services/hydra-host/pause';
 
 /** How long the head gets to confirm the self-send. Same bound as a withdrawal's split. */
 const CONSOLIDATE_CONFIRM_TIMEOUT_MS = 60_000;
@@ -46,6 +47,7 @@ export async function executeHydraConsolidation(headId: string): Promise<Execute
 	}
 	const localParticipant = head.LocalParticipant;
 	if (!localParticipant) throw createHttpError(400, 'Head has no local participant');
+	await assertHydraHeadHostNotPaused(head.id);
 
 	const cm = getHydraConnectionManager();
 	const hydraHead = cm.getHead(head.id);
@@ -56,6 +58,12 @@ export async function executeHydraConsolidation(headId: string): Promise<Execute
 	// The head confirms no new snapshot while a decommit is in flight, so a
 	// self-send started now would be accepted and never confirmed.
 	const pendingDecommits = await hydraHead.mainNode.fetchPendingDecommitRefs();
+	if (pendingDecommits === undefined) {
+		throw createHttpError(
+			502,
+			'Could not read the head state to check for a withdrawal still settling on L1; retry once the node answers',
+		);
+	}
 	if (pendingDecommits.length > 0) {
 		throw createHttpError(409, 'A withdrawal from this head is still settling on L1; retry once it has finalized');
 	}
@@ -86,7 +94,7 @@ export async function executeHydraConsolidation(headId: string): Promise<Execute
 	try {
 		const headParameters = await provider.fetchProtocolParameters();
 		const plan = planConsolidation({
-			utxos: await provider.fetchAddressUTxOs(address),
+			utxos: provider.spendableUTxOs(await provider.fetchAddressUTxOs(address)),
 			pendingIncrementRefs: hydraHead.mainNode.pendingIncrementUtxoRefs,
 			address,
 			coinsPerUtxoSize: headParameters.coinsPerUtxoSize,
@@ -105,7 +113,7 @@ export async function executeHydraConsolidation(headId: string): Promise<Execute
 
 		// The head's own parameters, never L1's: the head charges no fee, and a fee
 		// burned in the head changes its ADA overhead (H65 at Close). See
-		// splitExactAmountInHead in hydra-decommit/execute.ts.
+		// splitExactAmountInHead in hydra-decommit/in-head-split.ts.
 		const builder = new MeshTxBuilder({
 			fetcher: provider,
 			submitter: provider,
@@ -128,6 +136,9 @@ export async function executeHydraConsolidation(headId: string): Promise<Execute
 		// Again, right before sending: a withdrawal takes no wallet lock, so one
 		// may have started while this was being built.
 		await assertNoActiveWithdrawal(localParticipant.id);
+		// And the pause: this self-send leaves no row the pause can count as in
+		// flight, so a pause that started during the build must stop it here.
+		await assertHydraHeadHostNotPaused(head.id);
 		releaseLock = false;
 		try {
 			await hydraHead.newTx({ type: HydraTransactionType.TxConwayEra, description: '', cborHex: signedTx });

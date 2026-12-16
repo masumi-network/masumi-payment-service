@@ -1,5 +1,7 @@
 import { Routing } from 'express-zod-api';
 import { healthEndpointGet } from '@/routes/api/health';
+import { releaseStatusGet } from '@/routes/api/release-status';
+import { securityStatusGet } from '@/routes/api/security-status';
 import {
 	queryAPIKeyEndpointGet as queryCentralizedRegistrySourceGet,
 	addAPIKeyEndpointPost as addCentralizedRegistrySourceEndpointPost,
@@ -68,6 +70,7 @@ import { postInternalGenerateMonthlyInvoiceEndpoint } from './invoice/monthly/in
 import { getMissingInvoicePaymentsEndpoint as getMissingPaymentsEndpoint } from './invoice/monthly/missing';
 import { paymentErrorStateRecoveryPost } from './payments/error-state-recovery';
 import { purchaseErrorStateRecoveryPost } from './purchases/error-state-recovery';
+import { paymentAcknowledgeManualActionPost, purchaseAcknowledgeManualActionPost } from './acknowledge-manual-action';
 import { queryRegistryDiffGet } from './registry/diff';
 import { queryAgentByIdentifierGet } from './registry/agent-identifier';
 import { queryRegistryInboxDiffGet } from './registry-inbox/diff';
@@ -120,6 +123,9 @@ import {
 	deleteRelationDelete,
 	deleteRemoteParticipantDelete,
 	fanoutHeadPost,
+	partialFanoutHeadPost,
+	fanoutRemainingGet,
+	retireHeadPost,
 	getLocalParticipantGet,
 	getOrListHeadsGet,
 	getHeadBalanceGet,
@@ -137,6 +143,9 @@ import {
 	updateHydraHostPatch,
 	deleteHydraHostDelete,
 	checkHydraHostPost,
+	hydraHostPauseStateGet,
+	pauseHydraHostPost,
+	resumeHydraHostPost,
 	listHydraWalletBasesGet,
 	listHeadErrorsGet,
 	getHeadConnectionGet,
@@ -148,6 +157,12 @@ import {
 	withdrawHeadPost,
 	listWithdrawalsGet,
 	consolidateHeadPost,
+	getSnapshotRoundGet,
+	resetSnapshotRoundPost,
+	listL2ReservationsGet,
+	releaseL2ReservationPost,
+	stalledReleaseGet,
+	reapplyL2ReservationPost,
 	listHydraLowBalanceRulesGet,
 	setHydraLowBalanceRulePost,
 	deleteHydraLowBalanceRuleDelete,
@@ -192,6 +207,8 @@ import {
 export const apiRouter: Routing = {
 	v1: {
 		health: healthEndpointGet,
+		'release-status': releaseStatusGet,
+		'security-status': securityStatusGet,
 		purchase: {
 			get: queryPurchaseRequestGet,
 			post: createPurchaseInitPost,
@@ -215,6 +232,9 @@ export const apiRouter: Routing = {
 			},
 			'error-state-recovery': {
 				post: purchaseErrorStateRecoveryPost,
+			},
+			'acknowledge-manual-action': {
+				post: purchaseAcknowledgeManualActionPost,
 			},
 			spending: {
 				post: postPurchaseSpending,
@@ -249,6 +269,9 @@ export const apiRouter: Routing = {
 			},
 			'error-state-recovery': {
 				post: paymentErrorStateRecoveryPost,
+			},
+			'acknowledge-manual-action': {
+				post: paymentAcknowledgeManualActionPost,
 			},
 			income: {
 				post: getPaymentIncome,
@@ -534,6 +557,8 @@ export const apiRouter: Routing = {
 				patch: updateHydraHostPatch,
 				delete: deleteHydraHostDelete,
 				check: { post: checkHydraHostPost },
+				pause: { get: hydraHostPauseStateGet, post: pauseHydraHostPost },
+				resume: { post: resumeHydraHostPost },
 			},
 			'wallet-base': {
 				get: listHydraWalletBasesGet,
@@ -561,8 +586,24 @@ export const apiRouter: Routing = {
 				},
 				// Merges the wallet's in-head UTxOs; nothing leaves the head.
 				consolidate: { post: consolidateHeadPost },
+				// A snapshot round that stopped moving, and the admin's reset of it.
+				'snapshot-round': {
+					get: getSnapshotRoundGet,
+					reset: { post: resetSnapshotRoundPost },
+				},
+				// Expired L2 reservations no proof can release, and the admin's release.
+				'l2-reservations': {
+					get: listL2ReservationsGet,
+					release: { post: releaseL2ReservationPost },
+					// A released body that confirmed anyway, and the admin's re-apply of it.
+					'stalled-release': { get: stalledReleaseGet },
+					reapply: { post: reapplyL2ReservationPost },
+				},
 				close: { post: closeHeadPost },
 				fanout: { post: fanoutHeadPost },
+				// What is left to fan out, and fanning out part of it.
+				'partial-fanout': { get: fanoutRemainingGet, post: partialFanoutHeadPost },
+				retire: { post: retireHeadPost },
 				// Read-only: the head's state on L1, from an independent observer.
 				'chain-check': { post: checkHeadOnChainPost },
 				balance: { get: getHeadBalanceGet },

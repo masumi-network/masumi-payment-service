@@ -17,14 +17,10 @@ import { z } from '@masumi/payment-core/zod';
 import { adminAuthenticatedEndpointFactory } from '@masumi/payment-core/auth';
 import { prisma } from '@masumi/payment-core/db';
 import { logger } from '@masumi/payment-core/logger';
+import { nonceLogRef } from '@/services/hydra-invite/nonce-log-ref';
 import { HydraInviteRole, HydraInviteStatus, Network } from '@/generated/prisma/client';
 import { decrypt } from '@/utils/security/encryption';
-import {
-	fetchHostRedemptions,
-	forgetHostInvite,
-	HydraHostRequestError,
-	removeHostNode,
-} from '@/services/hydra-host/client';
+import { fetchHostRedemptions, forgetHostInvite, removeHostNode } from '@/services/hydra-host/client';
 import {
 	CONTESTATION_PERIOD_BOUNDS_SECONDS,
 	DEPOSIT_PERIOD_BOUNDS_SECONDS,
@@ -34,15 +30,20 @@ import { decodeInviteCode } from '@/services/hydra-invite/invite-code';
 import { INVITE_TTL_MS } from '@/services/hydra-invite/invite-payload';
 import { canRemoveReservedHostNode, releaseReservedParticipants } from '@/services/hydra-invite/release-reservation';
 import { mintHeadInvite, redeemHeadInvite } from '@/services/hydra-invite/orchestrator';
+import { discardUnadoptableRedemption } from '@/services/hydra-invite/adoption';
+import { abandonRedemption } from '@/services/hydra-invite/abandon-redemption';
+import { LIVE_REDEEMER_STATUSES } from '@/services/hydra-invite/redemption-store';
 import { inspectExchangeNetwork } from '@/services/hydra-invite/exchange-client';
 import {
 	registryPolicyIdFor,
 	resolveCounterpartyIdentity,
 	type CounterpartyIdentity,
 } from '@/services/hydra-invite/counterparty-identity';
+import { isHostNodeGone } from '@/services/hydra-host/node-gone';
+import { newestFirstOrder } from '@/routes/api/hydra/head/newest-first-cursor';
 
 /**
- * Registry identity for the wallet that signed an invite.
+ * Unverified registry entries held by the wallet that signed an invite.
  *
  * Needs a Blockfrost key, which belongs to a payment source rather than to the
  * invite — so the source for that network is asked. An operator with no
@@ -125,6 +126,7 @@ function toPublicInvite(row: InviteRow) {
 
 export const getInviteSchemaInput = z.object({
 	limit: z.coerce.number().int().min(1).max(100).default(25),
+	cursorId: z.string().min(1).optional().describe('Resume at this invite ID, inclusive'),
 	status: z.nativeEnum(HydraInviteStatus).optional(),
 	/** Same scoping as the head list: an invite becomes a head on one network. */
 	network: z.nativeEnum(Network).optional().describe('Filter by Cardano network'),
@@ -142,8 +144,9 @@ export const queryInviteGet = adminAuthenticatedEndpointFactory.build({
 				...(input.status === undefined ? {} : { status: input.status }),
 				...(input.network === undefined ? {} : { network: input.network }),
 			},
-			orderBy: { createdAt: 'desc' },
+			orderBy: newestFirstOrder,
 			take: input.limit,
+			cursor: input.cursorId ? { id: input.cursorId } : undefined,
 		});
 		return { invites: rows.map(toPublicInvite) };
 	},
@@ -249,7 +252,8 @@ export const createInvitePost = adminAuthenticatedEndpointFactory.build({
 			unsyncedPeriodSeconds: input.unsyncedPeriodSeconds,
 			ttlMs: input.ttlHours === undefined ? INVITE_TTL_MS : input.ttlHours * 60 * 60 * 1000,
 		});
-		logger.info(`hydra: minted invite ${minted.nonce}`);
+		// Log the row id, never the nonce: an unspent nonce is redeemable by anyone who reads it.
+		logger.info(`hydra: minted invite ${minted.inviteId}`);
 		return {
 			id: minted.inviteId,
 			nonce: minted.nonce,
@@ -291,7 +295,7 @@ export const previewInviteSchemaOutput = z.object({
 			entries: z.array(z.object({ unit: z.string(), assetName: z.string(), name: z.string().nullable() })),
 			lookupError: z.string().nullable(),
 		})
-		.describe('Registry entries held by the issuing wallet, so an operator can recognise who this is'),
+		.describe('Unverified, self-declared registry entries held by the issuing wallet'),
 });
 
 /**
@@ -320,7 +324,7 @@ function previewExpiryIso(rawExpiresAt: string): string {
  *
  * Separate from redemption on purpose: redeeming provisions a node and tells a
  * counterparty we are ready, and an operator should see who they are dealing
- * with — wallet, registry identity, terms — before any of that happens.
+ * with by checking the signed wallet address through a trusted channel.
  */
 export const previewInvitePost = adminAuthenticatedEndpointFactory.build({
 	method: 'post',
@@ -377,6 +381,11 @@ export const previewInvitePost = adminAuthenticatedEndpointFactory.build({
 
 export const redeemInviteSchemaInput = z.object({
 	code: z.string().min(1),
+	expectedIssuerWalletAddress: z
+		.string()
+		.trim()
+		.min(1)
+		.describe('Full issuer wallet address obtained through a separate trusted channel'),
 	hotWalletId: z.string().min(1).describe('Wallet that will identify us on the resulting head'),
 	autoFund: z
 		.boolean()
@@ -403,8 +412,12 @@ export const redeemInvitePost = adminAuthenticatedEndpointFactory.build({
 	input: redeemInviteSchemaInput,
 	output: redeemInviteSchemaOutput,
 	handler: async ({ input }) => {
+		const invite = decodeInviteCode(input.code);
+		if (input.expectedIssuerWalletAddress !== invite.payload.issuerWalletAddress) {
+			throw createHttpError(400, 'expected issuer wallet address does not match the invite');
+		}
 		const redeemed = await redeemHeadInvite({
-			invite: decodeInviteCode(input.code),
+			invite,
 			localHotWalletId: input.hotWalletId,
 			autoFund: input.autoFund,
 			allowInsecureExchangeHttp: input.allowInsecureExchangeHttp,
@@ -420,8 +433,59 @@ export const redeemInvitePost = adminAuthenticatedEndpointFactory.build({
 
 // --- DELETE: revoke an unredeemed invite ---
 
-export const deleteInviteSchemaInput = z.object({ id: z.string().min(1) });
+export const deleteInviteSchemaInput = z.object({
+	id: z.string().min(1),
+	discardRedemption: z
+		.boolean()
+		.optional()
+		.describe(
+			'Also cancel an invite the counterparty already redeemed but this service could not adopt. Its node is removed unless a head here claims it. For a redemption of someone else’s invite that is stuck here, this abandons it: the node is removed and the issuer is left with a head whose peer never joins.',
+		),
+});
 export const deleteInviteSchemaOutput = z.object({ id: z.string(), status: z.nativeEnum(HydraInviteStatus) });
+
+/**
+ * A redemption of someone else's invite that cannot finish.
+ *
+ * It completes by itself when what blocks it clears, so this is refused unless
+ * the operator says they mean it: the issuer already holds our material, and
+ * abandoning leaves them a head whose peer never joins.
+ */
+async function abandonStuckRedemption(
+	invite: Parameters<typeof abandonRedemption>[0] & { status: HydraInviteStatus; redeemedAt: Date | null },
+	discard: boolean,
+): Promise<{ id: string; status: HydraInviteStatus }> {
+	if (!LIVE_REDEEMER_STATUSES.some((status) => status === invite.status)) {
+		throw createHttpError(409, `this redemption is ${invite.status.toLowerCase()} and can no longer be abandoned`);
+	}
+	if (!discard) {
+		throw createHttpError(
+			409,
+			invite.redeemedAt !== null
+				? 'the issuer accepted this redemption. It finishes on its own once what blocks it clears, or retry the same invite code. ' +
+						'To give up on it, revoke it again with discardRedemption set: your node is removed and the issuer is left with a head whose peer never joins'
+				: 'this redemption may have reached the issuer, which has not confirmed it yet. It is retried on its own, or retry the same invite code. ' +
+						'To give up on it, revoke it again with discardRedemption set: your node is removed, and if the issuer did take it they are left with a head whose peer never joins',
+		);
+	}
+	const outcome = await abandonRedemption(invite);
+	const current = await prisma.hydraHeadInvite.findUniqueOrThrow({ where: { id: invite.id } });
+	if (outcome === 'raced') {
+		throw createHttpError(
+			409,
+			`this redemption was ${current.status.toLowerCase()} while the revoke was in progress, so it was not abandoned`,
+		);
+	}
+	if (outcome === 'host-refused') {
+		throw createHttpError(
+			502,
+			`the redemption is abandoned here, but its host refused the cleanup; node ${invite.hostNodeId} must be removed by hand`,
+			{ expose: true },
+		);
+	}
+	logger.info(`hydra: abandoned redemption ${nonceLogRef(invite.nonce)}`);
+	return { id: current.id, status: current.status };
+}
 
 /**
  * Withdraw an invite nobody has redeemed, releasing its node and peer port.
@@ -429,6 +493,13 @@ export const deleteInviteSchemaOutput = z.object({ id: z.string(), status: z.nat
  * Refused once redeemed, because by then the reservation is a running node with
  * a peer: taking that away is closing a head, which has its own path and its own
  * on-chain consequences.
+ *
+ * Unless `discardRedemption` is set. The Host keeps a redemption until this
+ * service adopts or cancels it, so one whose adoption fails on every pass
+ * would otherwise hold its node, port and fuel forever: the expiry sweep
+ * skips it while the Host holds the redemption. Cancelling it is the same
+ * discard adoption runs on a redemption it cannot use, and it races adoption
+ * on the `Issued` status, so a redemption adopted first is never undone.
  */
 export const deleteInviteDelete = adminAuthenticatedEndpointFactory.build({
 	method: 'delete',
@@ -442,8 +513,8 @@ export const deleteInviteDelete = adminAuthenticatedEndpointFactory.build({
 		if (!invite) {
 			throw createHttpError(404, 'invite not found');
 		}
-		if (invite.role !== HydraInviteRole.Issuer) {
-			throw createHttpError(409, 'only an invite we issued can be revoked');
+		if (invite.role === HydraInviteRole.Redeemer) {
+			return await abandonStuckRedemption(invite, input.discardRedemption === true);
 		}
 		if (invite.status !== HydraInviteStatus.Issued) {
 			throw createHttpError(409, `this invite is ${invite.status.toLowerCase()} and can no longer be revoked`);
@@ -464,11 +535,44 @@ export const deleteInviteDelete = adminAuthenticatedEndpointFactory.build({
 		// remove a node it has set peers on — and leave them with a live head
 		// whose peer can never join and us with nothing to reconstruct it from.
 		const held = await fetchHostRedemptions(invite.HydraHost.baseUrl, adminToken, 0, transport);
-		if (held.invites.some((record) => record.nonce === invite.nonce && record.redeemedAt !== null)) {
-			throw createHttpError(
-				409,
-				'this invite has already been redeemed by the counterparty; it becomes a head within seconds and can be closed from there, but it can no longer be revoked',
-			);
+		const isUnreadable = held.unreadableNonces.includes(invite.nonce);
+		if (isUnreadable || held.invites.some((record) => record.nonce === invite.nonce && record.redeemedAt !== null)) {
+			if (input.discardRedemption !== true) {
+				throw createHttpError(
+					409,
+					isUnreadable
+						? 'its host holds a redemption of this invite in a form this service cannot read, so it cannot become a head until this service or its host is upgraded. ' +
+								'To give it up instead, revoke it again with discardRedemption set'
+						: 'this invite has already been redeemed by the counterparty; it becomes a head within seconds and can be closed from there. ' +
+								'If it never becomes one, revoke it again with discardRedemption set',
+				);
+			}
+			// Force skips the Host's head-state guard, so a node a head here
+			// claims is kept, as adoption's own discard does.
+			const boundToHead = await prisma.hydraLocalParticipant.count({
+				where: { hydraHostId: invite.hydraHostId, hostNodeId: invite.hostNodeId, hydraHeadId: { not: null } },
+			});
+			const outcome = await discardUnadoptableRedemption(invite, {
+				removeNode: boundToHead === 0,
+				failedVerification: false,
+				force: true,
+			});
+			const current = await prisma.hydraHeadInvite.findUniqueOrThrow({ where: { id: invite.id } });
+			if (outcome === 'raced') {
+				throw createHttpError(
+					409,
+					`this invite was ${current.status.toLowerCase()} while the revoke was in progress, so it was not revoked`,
+				);
+			}
+			if (outcome === 'host-refused') {
+				throw createHttpError(
+					502,
+					`the invite is revoked here, but its host refused the cleanup; node ${invite.hostNodeId} must be removed by hand`,
+					{ expose: true },
+				);
+			}
+			logger.info(`hydra: revoked redeemed invite ${nonceLogRef(invite.nonce)} and discarded its redemption`);
+			return { id: current.id, status: current.status };
 		}
 
 		// Host first: while it still honours the nonce, a redemption in flight
@@ -487,7 +591,7 @@ export const deleteInviteDelete = adminAuthenticatedEndpointFactory.build({
 			// second attempt 404s on a node the first one already took, the local
 			// invite is never marked Revoked, and its participant stays held until
 			// the invite expires on its own.
-			if (!(error instanceof HydraHostRequestError && error.status === 404)) throw error;
+			if (!isHostNodeGone(error)) throw error;
 		}
 
 		// Revoked first, released second. Releasing sweeps the node's fuel back to
@@ -520,11 +624,11 @@ export const deleteInviteDelete = adminAuthenticatedEndpointFactory.build({
 		});
 		if (release.retained > 0) {
 			logger.warn(
-				`hydra: invite ${invite.nonce} was revoked but ${release.retained} node reservation(s) still hold funds; ` +
+				`hydra: invite ${nonceLogRef(invite.nonce)} was revoked but ${release.retained} node reservation(s) still hold funds; ` +
 					'they are kept until a later sweep settles them',
 			);
 		}
-		logger.info(`hydra: revoked invite ${invite.nonce}`);
+		logger.info(`hydra: revoked invite ${nonceLogRef(invite.nonce)}`);
 		return { id: updated.id, status: updated.status };
 	},
 });

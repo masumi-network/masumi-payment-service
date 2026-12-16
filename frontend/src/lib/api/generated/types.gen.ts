@@ -450,6 +450,10 @@ export type Payment = {
          * SHA256 hash of the result to be submitted (hex string). Null if not applicable
          */
         resultHash: string | null;
+        /**
+         * When an operator acknowledged this action and hid it from Needs Action. Null if not acknowledged. Omitted by endpoints that do not load it
+         */
+        manualActionAcknowledgedAt?: Date | null;
     };
     /**
      * Historical list of all actions for this payment. Null if includeHistory is false
@@ -825,6 +829,10 @@ export type Purchase = {
          * Additional details about the error, if any
          */
         errorNote: string | null;
+        /**
+         * When an operator acknowledged this action and hid it from Needs Action. Null if not acknowledged. Omitted by endpoints that do not load it
+         */
+        manualActionAcknowledgedAt?: Date | null;
     };
     /**
      * Historical list of all actions for this purchase. Null if includeHistory is false
@@ -2476,11 +2484,11 @@ export type PaymentSourceExtended = {
      */
     PaymentSourceConfig: {
         /**
-         * The RPC provider API key (e.g., Blockfrost project ID). Operator secret: only returned to keys with admin access, omitted for Read/ReadAndPay keys.
+         * The RPC project ID or network marker. Operator secret: only returned to keys with admin access, omitted for Read/ReadAndPay keys.
          */
         rpcProviderApiKey?: string;
         /**
-         * The RPC provider type (e.g., Blockfrost)
+         * Legacy RPC type. The server selects the provider per network.
          */
         rpcProvider: 'Blockfrost';
     };
@@ -3312,18 +3320,46 @@ export type HydraHost = {
     publicPeerHost: string;
     hasAdminToken: boolean;
     hydraVersion: string | null;
+    release: DescribedRelease;
     scriptCatalogueHash: string | null;
     ledgerParamsHash: string | null;
     status: 'Active' | 'Draining' | 'Unreachable' | 'Disabled';
     lastHealthAt: string | null;
+    /**
+     * Why the last probe failed: one failed check per line. Null when it passed
+     */
     lastHealthError: string | null;
     participantCount: number;
+    /**
+     * Set while the Host is paused for maintenance
+     */
+    pausedAt: string | null;
+};
+
+/**
+ * Project release of the Host image, as of the last Check
+ */
+export type DescribedRelease = {
+    /**
+     * `git describe` form, e.g. 0.29.0-5-gabc1234, or a bare tag
+     */
+    version: string | null;
+    commit: string | null;
+    /**
+     * Release tag the build starts from
+     */
+    tag: string | null;
+    /**
+     * Commits on top of the tag; 0 for the tag itself
+     */
+    commitsAhead: number | null;
+    dirty: boolean;
 };
 
 export type HydraRelationDetail = HydraRelation & {
     Heads?: Array<{
         id: string;
-        status: 'Disconnected' | 'Connected' | 'Connecting' | 'Idle' | 'Initializing' | 'Open' | 'Closed' | 'FanoutPossible' | 'Final';
+        status: 'Disconnected' | 'Connected' | 'Connecting' | 'Idle' | 'Initializing' | 'Open' | 'Closed' | 'FanoutPossible' | 'FanningOut' | 'Final';
         headIdentifier: string | null;
         isEnabled: boolean;
         createdAt: Date;
@@ -3369,7 +3405,7 @@ export type HydraHead = {
     updatedAt: string;
     hydraRelationId: string;
     headIdentifier: string | null;
-    status: 'Disconnected' | 'Connected' | 'Connecting' | 'Idle' | 'Initializing' | 'Open' | 'Closed' | 'FanoutPossible' | 'Final';
+    status: 'Disconnected' | 'Connected' | 'Connecting' | 'Idle' | 'Initializing' | 'Open' | 'Closed' | 'FanoutPossible' | 'FanningOut' | 'Final';
     contestationPeriod: string;
     isEnabled: boolean;
     openedAt: string | null;
@@ -3393,6 +3429,15 @@ export type HydraHead = {
     initTxHash: string | null;
     closeTxHash: string | null;
     fanoutTxHash: string | null;
+    /**
+     * When an operator retired this head because it cannot reach Final
+     */
+    retiredAt: string | null;
+    retiredReason: string | null;
+    /**
+     * L1 tx holding the head output at retirement
+     */
+    retiredHeadOutputTxHash: string | null;
     /**
      * Which side of the invite exchange this head came from; absent for heads not created from one
      */
@@ -3444,6 +3489,30 @@ export type HydraHead = {
     };
 };
 
+export type HydraHostPauseState = {
+    hostId: string;
+    /**
+     * Draining: new work refused, waiting for in-flight work. Stopping: nodes asked to stop. Paused: every node reports Stopped.
+     */
+    phase: 'Active' | 'Draining' | 'Stopping' | 'Paused';
+    pausedAt: string | null;
+    pauseStopRequestedAt: string | null;
+    inFlight: {
+        l2Transactions: number;
+        topups: number;
+        withdrawals: number;
+        /**
+         * Heads closing or in their dispute window. The nodes stay up until these settle.
+         */
+        closingHeads: number;
+    };
+    nodes: Array<{
+        nodeId: string;
+        state: string | null;
+        error: string | null;
+    }>;
+};
+
 export type HydraLowBalanceRule = {
     id: string;
     createdAt: string;
@@ -3454,6 +3523,9 @@ export type HydraLowBalanceRule = {
     enabled: boolean;
     topupEnabled: boolean;
     topupAmount: string | null;
+    /**
+     * Last evaluated state. A Low rule stays Low on a reading the history replay has not checked, so lastKnownAmount can be at or above the threshold while it is Low.
+     */
     status: 'Unknown' | 'Healthy' | 'Low';
     lastKnownAmount: string | null;
     lastCheckedAt: string | null;
@@ -3477,7 +3549,7 @@ export type HydraLocalParticipant = {
         walletAddress: string;
     };
     HydraHead?: {
-        status: 'Disconnected' | 'Connected' | 'Connecting' | 'Idle' | 'Initializing' | 'Open' | 'Closed' | 'FanoutPossible' | 'Final';
+        status: 'Disconnected' | 'Connected' | 'Connecting' | 'Idle' | 'Initializing' | 'Open' | 'Closed' | 'FanoutPossible' | 'FanningOut' | 'Final';
     } | null;
     keysDisclosedAt: Date | null;
 };
@@ -3601,7 +3673,7 @@ export type TxSyncQuarantineEntry = {
      */
     nextRetryAt: Date;
     /**
-     * Set once successfully applied or canonically confirmed rolled back. Rows are retained for audit
+     * Set once successfully applied or canonically confirmed rolled back. Resolved rows are deleted after TX_SYNC_QUARANTINE_RETENTION_DAYS (0 keeps them)
      */
     resolvedAt: Date | null;
     /**
@@ -3613,6 +3685,13 @@ export type TxSyncQuarantineEntry = {
         network: 'Preprod' | 'Mainnet';
         smartContractAddress: string;
     };
+};
+
+export type ReleaseWithUpdate = DescribedRelease & {
+    /**
+     * Null when it cannot be told: no latest release known, or a build without a release tag
+     */
+    updateAvailable: boolean | null;
 };
 
 export type GetHealthData = {
@@ -4460,9 +4539,9 @@ export type PostApiKeyData = {
          */
         usageLimited?: string;
         /**
-         * The credits allowed to be used by the API key. Only relevant if usageLimited is true.
+         * The credits allowed to be used by the API key when usageLimited is true. Omitted defaults to an empty array (read-only keys). Pay-enabled usage-limited keys must supply at least one entry.
          */
-        UsageCredits: Array<{
+        UsageCredits?: Array<{
             /**
              * Asset policy id + asset name concatenated. Use an empty string for ADA/lovelace e.g (1000000 lovelace = 1 ADA); "lovelace" is accepted and stored as the empty string. For x402/EVM spending the unit is chain-qualified as "<caip2Network>:<assetAddress>" (lowercased), e.g. "eip155:8453:0x833589fcd6edb6e08f4c7c32d4f71b54bda02913". Gas-token units are not supported.
              */
@@ -5152,7 +5231,7 @@ export type GetPaymentData = {
          */
         filterPaymentSourceType?: 'Web3CardanoV1' | 'Web3CardanoV2';
         /**
-         * When true, only returns payments that require manual resolution: the next action is WaitingForManualAction or an error was recorded on it
+         * When true, only returns payments that require manual resolution: the next action is WaitingForManualAction or an error was recorded on it. Rows acknowledged via acknowledge-manual-action are left out until the action or the error changes
          */
         filterNeedsManualAction?: string;
         /**
@@ -5422,6 +5501,10 @@ export type PostPaymentResponses = {
                  * SHA256 hash of the result to be submitted (hex string). Null if not applicable
                  */
                 resultHash: string | null;
+                /**
+                 * When an operator acknowledged this action and hid it from Needs Action. Null if not acknowledged. Omitted by endpoints that do not load it
+                 */
+                manualActionAcknowledgedAt?: Date | null;
             };
             /**
              * Current active transaction for this payment. Null if no transaction in progress
@@ -5718,7 +5801,7 @@ export type GetPaymentCountData = {
          */
         network: 'Preprod' | 'Mainnet';
         /**
-         * When true, only counts payments that require manual resolution: the next action is WaitingForManualAction or an error was recorded on it
+         * When true, only counts payments that require manual resolution: the next action is WaitingForManualAction or an error was recorded on it. Rows acknowledged via acknowledge-manual-action are left out until the action or the error changes
          */
         filterNeedsManualAction?: string;
         /**
@@ -5771,7 +5854,7 @@ export type GetPurchaseCountData = {
          */
         network: 'Preprod' | 'Mainnet';
         /**
-         * When true, only counts purchases that require manual resolution: the next action is WaitingForManualAction or an error was recorded on it
+         * When true, only counts purchases that require manual resolution: the next action is WaitingForManualAction or an error was recorded on it. Rows acknowledged via acknowledge-manual-action are left out until the action or the error changes
          */
         filterNeedsManualAction?: string;
         /**
@@ -6057,6 +6140,10 @@ export type PostPaymentSubmitResultResponses = {
                  * SHA256 hash of the result to be submitted (hex string). Null if not applicable
                  */
                 resultHash: string | null;
+                /**
+                 * When an operator acknowledged this action and hid it from Needs Action. Null if not acknowledged. Omitted by endpoints that do not load it
+                 */
+                manualActionAcknowledgedAt?: Date | null;
             };
             /**
              * Current active transaction for this payment. Null if no transaction in progress
@@ -6387,6 +6474,10 @@ export type PostPaymentAuthorizeRefundResponses = {
                  * SHA256 hash of the result to be submitted (hex string). Null if not applicable
                  */
                 resultHash: string | null;
+                /**
+                 * When an operator acknowledged this action and hid it from Needs Action. Null if not acknowledged. Omitted by endpoints that do not load it
+                 */
+                manualActionAcknowledgedAt?: Date | null;
             };
             /**
              * Current active transaction for this payment. Null if no transaction in progress
@@ -6737,6 +6828,10 @@ export type PostPaymentErrorStateRecoveryResponses = {
                  * SHA256 hash of the result to be submitted (hex string). Null if not applicable
                  */
                 resultHash: string | null;
+                /**
+                 * When an operator acknowledged this action and hid it from Needs Action. Null if not acknowledged. Omitted by endpoints that do not load it
+                 */
+                manualActionAcknowledgedAt?: Date | null;
             };
             /**
              * Current active transaction for this payment. Null if no transaction in progress
@@ -7086,6 +7181,10 @@ export type PostPurchaseErrorStateRecoveryResponses = {
                  * Additional details about the error, if any
                  */
                 errorNote: string | null;
+                /**
+                 * When an operator acknowledged this action and hid it from Needs Action. Null if not acknowledged. Omitted by endpoints that do not load it
+                 */
+                manualActionAcknowledgedAt?: Date | null;
             };
             /**
              * Current active transaction for this purchase. Null if no transaction in progress
@@ -7963,7 +8062,7 @@ export type GetPurchaseData = {
          */
         filterPaymentSourceType?: 'Web3CardanoV1' | 'Web3CardanoV2';
         /**
-         * When true, only returns purchases that require manual resolution: the next action is WaitingForManualAction or an error was recorded on it
+         * When true, only returns purchases that require manual resolution: the next action is WaitingForManualAction or an error was recorded on it. Rows acknowledged via acknowledge-manual-action are left out until the action or the error changes
          */
         filterNeedsManualAction?: string;
         /**
@@ -8251,6 +8350,10 @@ export type PostPurchaseErrors = {
                  * Additional details about the error, if any
                  */
                 errorNote: string | null;
+                /**
+                 * When an operator acknowledged this action and hid it from Needs Action. Null if not acknowledged. Omitted by endpoints that do not load it
+                 */
+                manualActionAcknowledgedAt?: Date | null;
             };
             /**
              * Current active transaction for this purchase. Null if no transaction in progress
@@ -8506,6 +8609,10 @@ export type PostPurchaseResponses = {
                  * Additional details about the error, if any
                  */
                 errorNote: string | null;
+                /**
+                 * When an operator acknowledged this action and hid it from Needs Action. Null if not acknowledged. Omitted by endpoints that do not load it
+                 */
+                manualActionAcknowledgedAt?: Date | null;
             };
             /**
              * Current active transaction for this purchase. Null if no transaction in progress
@@ -9040,6 +9147,10 @@ export type PostPurchaseRequestRefundResponses = {
                  * Additional details about the error, if any
                  */
                 errorNote: string | null;
+                /**
+                 * When an operator acknowledged this action and hid it from Needs Action. Null if not acknowledged. Omitted by endpoints that do not load it
+                 */
+                manualActionAcknowledgedAt?: Date | null;
             };
             /**
              * Current active transaction for this purchase. Null if no transaction in progress
@@ -9331,6 +9442,10 @@ export type PostPurchaseCancelRefundRequestResponses = {
                  * Additional details about the error, if any
                  */
                 errorNote: string | null;
+                /**
+                 * When an operator acknowledged this action and hid it from Needs Action. Null if not acknowledged. Omitted by endpoints that do not load it
+                 */
+                manualActionAcknowledgedAt?: Date | null;
             };
             /**
              * Current active transaction for this purchase. Null if no transaction in progress
@@ -10648,9 +10763,13 @@ export type GetPaymentSourceData = {
          */
         take?: number;
         /**
-         * Used to paginate through the payment sources
+         * Used to paginate through the payment sources. Omit whenever filterNetwork changes so pagination restarts for the new filter.
          */
         cursorId?: string;
+        /**
+         * When set, return only payment sources on this network. Must be allowed by the API key network limit; omitted keeps all permitted networks. Changing this value requires omitting cursorId on the next request.
+         */
+        filterNetwork?: 'Preprod' | 'Mainnet';
     };
     url: '/payment-source';
 };
@@ -10741,7 +10860,7 @@ export type PatchPaymentSourceExtendedData = {
         id: string;
         PaymentSourceConfig?: {
             /**
-             * The rpc provider (blockfrost) api key to be used for the payment source
+             * Project ID or network marker matching the server configuration, for example preprod:koios or mainnet:iagon.
              */
             rpcProviderApiKey: string;
             /**
@@ -10842,7 +10961,7 @@ export type PostPaymentSourceExtendedData = {
         paymentSourceType?: 'Web3CardanoV1' | 'Web3CardanoV2';
         PaymentSourceConfig: {
             /**
-             * The rpc provider (blockfrost) api key to be used for the payment source
+             * Project ID or network marker matching the server configuration, for example preprod:koios or mainnet:iagon.
              */
             rpcProviderApiKey: string;
             /**
@@ -11039,7 +11158,7 @@ export type GetRpcApiKeysErrors = {
 
 export type GetRpcApiKeysResponses = {
     /**
-     * Blockfrost keys
+     * RPC source keys
      */
     200: {
         status: 'success';
@@ -11533,7 +11652,7 @@ export type GetWebhooksResponses = {
                 id: string;
                 url: string;
                 format: 'EXTENDED' | 'SLACK' | 'GOOGLE_CHAT' | 'DISCORD';
-                Events: Array<'PURCHASE_ON_CHAIN_STATUS_CHANGED' | 'PAYMENT_ON_CHAIN_STATUS_CHANGED' | 'PURCHASE_ON_ERROR' | 'PAYMENT_ON_ERROR' | 'WALLET_LOW_BALANCE' | 'FUND_DISTRIBUTION_SENT' | 'FUND_DISTRIBUTION_CONFIRMED' | 'FUND_DISTRIBUTION_FAILED' | 'X402_PAYMENT_SETTLED' | 'X402_PAYMENT_FAILED' | 'X402_WALLET_LOW_BALANCE' | 'HYDRA_HEAD_LOW_BALANCE'>;
+                Events: Array<'PURCHASE_ON_CHAIN_STATUS_CHANGED' | 'PAYMENT_ON_CHAIN_STATUS_CHANGED' | 'PURCHASE_ON_ERROR' | 'PAYMENT_ON_ERROR' | 'WALLET_LOW_BALANCE' | 'FUND_DISTRIBUTION_SENT' | 'FUND_DISTRIBUTION_CONFIRMED' | 'FUND_DISTRIBUTION_FAILED' | 'X402_PAYMENT_SETTLED' | 'X402_PAYMENT_FAILED' | 'X402_WALLET_LOW_BALANCE' | 'HYDRA_HEAD_LOW_BALANCE' | 'HYDRA_HEAD_SNAPSHOT_ROUND_STUCK' | 'HYDRA_HEAD_POST_TX_FAILED' | 'HYDRA_HEAD_CONTEST_MISSING' | 'HYDRA_HEAD_CONTEST_WATCH_ALERT'>;
                 name: string | null;
                 isActive: boolean;
                 createdAt: Date;
@@ -11577,7 +11696,7 @@ export type PatchWebhooksData = {
         /**
          * Array of event types to subscribe to
          */
-        Events: Array<'PURCHASE_ON_CHAIN_STATUS_CHANGED' | 'PAYMENT_ON_CHAIN_STATUS_CHANGED' | 'PURCHASE_ON_ERROR' | 'PAYMENT_ON_ERROR' | 'WALLET_LOW_BALANCE' | 'FUND_DISTRIBUTION_SENT' | 'FUND_DISTRIBUTION_CONFIRMED' | 'FUND_DISTRIBUTION_FAILED' | 'X402_PAYMENT_SETTLED' | 'X402_PAYMENT_FAILED' | 'X402_WALLET_LOW_BALANCE' | 'HYDRA_HEAD_LOW_BALANCE'>;
+        Events: Array<'PURCHASE_ON_CHAIN_STATUS_CHANGED' | 'PAYMENT_ON_CHAIN_STATUS_CHANGED' | 'PURCHASE_ON_ERROR' | 'PAYMENT_ON_ERROR' | 'WALLET_LOW_BALANCE' | 'FUND_DISTRIBUTION_SENT' | 'FUND_DISTRIBUTION_CONFIRMED' | 'FUND_DISTRIBUTION_FAILED' | 'X402_PAYMENT_SETTLED' | 'X402_PAYMENT_FAILED' | 'X402_WALLET_LOW_BALANCE' | 'HYDRA_HEAD_LOW_BALANCE' | 'HYDRA_HEAD_SNAPSHOT_ROUND_STUCK' | 'HYDRA_HEAD_POST_TX_FAILED' | 'HYDRA_HEAD_CONTEST_MISSING' | 'HYDRA_HEAD_CONTEST_WATCH_ALERT'>;
         /**
          * Human-readable name for the webhook
          */
@@ -11625,7 +11744,7 @@ export type PatchWebhooksResponses = {
             id: string;
             url: string;
             format: 'EXTENDED' | 'SLACK' | 'GOOGLE_CHAT' | 'DISCORD';
-            Events: Array<'PURCHASE_ON_CHAIN_STATUS_CHANGED' | 'PAYMENT_ON_CHAIN_STATUS_CHANGED' | 'PURCHASE_ON_ERROR' | 'PAYMENT_ON_ERROR' | 'WALLET_LOW_BALANCE' | 'FUND_DISTRIBUTION_SENT' | 'FUND_DISTRIBUTION_CONFIRMED' | 'FUND_DISTRIBUTION_FAILED' | 'X402_PAYMENT_SETTLED' | 'X402_PAYMENT_FAILED' | 'X402_WALLET_LOW_BALANCE' | 'HYDRA_HEAD_LOW_BALANCE'>;
+            Events: Array<'PURCHASE_ON_CHAIN_STATUS_CHANGED' | 'PAYMENT_ON_CHAIN_STATUS_CHANGED' | 'PURCHASE_ON_ERROR' | 'PAYMENT_ON_ERROR' | 'WALLET_LOW_BALANCE' | 'FUND_DISTRIBUTION_SENT' | 'FUND_DISTRIBUTION_CONFIRMED' | 'FUND_DISTRIBUTION_FAILED' | 'X402_PAYMENT_SETTLED' | 'X402_PAYMENT_FAILED' | 'X402_WALLET_LOW_BALANCE' | 'HYDRA_HEAD_LOW_BALANCE' | 'HYDRA_HEAD_SNAPSHOT_ROUND_STUCK' | 'HYDRA_HEAD_POST_TX_FAILED' | 'HYDRA_HEAD_CONTEST_MISSING' | 'HYDRA_HEAD_CONTEST_WATCH_ALERT'>;
             name: string | null;
             isActive: boolean;
             createdAt: Date;
@@ -11657,7 +11776,7 @@ export type PostWebhooksData = {
         /**
          * Array of event types to subscribe to
          */
-        Events: Array<'PURCHASE_ON_CHAIN_STATUS_CHANGED' | 'PAYMENT_ON_CHAIN_STATUS_CHANGED' | 'PURCHASE_ON_ERROR' | 'PAYMENT_ON_ERROR' | 'WALLET_LOW_BALANCE' | 'FUND_DISTRIBUTION_SENT' | 'FUND_DISTRIBUTION_CONFIRMED' | 'FUND_DISTRIBUTION_FAILED' | 'X402_PAYMENT_SETTLED' | 'X402_PAYMENT_FAILED' | 'X402_WALLET_LOW_BALANCE' | 'HYDRA_HEAD_LOW_BALANCE'>;
+        Events: Array<'PURCHASE_ON_CHAIN_STATUS_CHANGED' | 'PAYMENT_ON_CHAIN_STATUS_CHANGED' | 'PURCHASE_ON_ERROR' | 'PAYMENT_ON_ERROR' | 'WALLET_LOW_BALANCE' | 'FUND_DISTRIBUTION_SENT' | 'FUND_DISTRIBUTION_CONFIRMED' | 'FUND_DISTRIBUTION_FAILED' | 'X402_PAYMENT_SETTLED' | 'X402_PAYMENT_FAILED' | 'X402_WALLET_LOW_BALANCE' | 'HYDRA_HEAD_LOW_BALANCE' | 'HYDRA_HEAD_SNAPSHOT_ROUND_STUCK' | 'HYDRA_HEAD_POST_TX_FAILED' | 'HYDRA_HEAD_CONTEST_MISSING' | 'HYDRA_HEAD_CONTEST_WATCH_ALERT'>;
         /**
          * Human-readable name for the webhook
          */
@@ -11705,7 +11824,7 @@ export type PostWebhooksResponses = {
             id: string;
             url: string;
             format: 'EXTENDED' | 'SLACK' | 'GOOGLE_CHAT' | 'DISCORD';
-            Events: Array<'PURCHASE_ON_CHAIN_STATUS_CHANGED' | 'PAYMENT_ON_CHAIN_STATUS_CHANGED' | 'PURCHASE_ON_ERROR' | 'PAYMENT_ON_ERROR' | 'WALLET_LOW_BALANCE' | 'FUND_DISTRIBUTION_SENT' | 'FUND_DISTRIBUTION_CONFIRMED' | 'FUND_DISTRIBUTION_FAILED' | 'X402_PAYMENT_SETTLED' | 'X402_PAYMENT_FAILED' | 'X402_WALLET_LOW_BALANCE' | 'HYDRA_HEAD_LOW_BALANCE'>;
+            Events: Array<'PURCHASE_ON_CHAIN_STATUS_CHANGED' | 'PAYMENT_ON_CHAIN_STATUS_CHANGED' | 'PURCHASE_ON_ERROR' | 'PAYMENT_ON_ERROR' | 'WALLET_LOW_BALANCE' | 'FUND_DISTRIBUTION_SENT' | 'FUND_DISTRIBUTION_CONFIRMED' | 'FUND_DISTRIBUTION_FAILED' | 'X402_PAYMENT_SETTLED' | 'X402_PAYMENT_FAILED' | 'X402_WALLET_LOW_BALANCE' | 'HYDRA_HEAD_LOW_BALANCE' | 'HYDRA_HEAD_SNAPSHOT_ROUND_STUCK' | 'HYDRA_HEAD_POST_TX_FAILED' | 'HYDRA_HEAD_CONTEST_MISSING' | 'HYDRA_HEAD_CONTEST_WATCH_ALERT'>;
             name: string | null;
             isActive: boolean;
             createdAt: Date;
@@ -13539,6 +13658,10 @@ export type PostFundDistributionTriggerResponse = PostFundDistributionTriggerRes
 export type DeleteHydraInviteData = {
     body?: {
         id: string;
+        /**
+         * Also cancel an invite the counterparty already redeemed but this service could not adopt. Its node is removed unless a head here claims it. For a redemption of someone else’s invite that is stuck here, this abandons it: the node is removed and the issuer is left with a head whose peer never joins.
+         */
+        discardRedemption?: boolean;
     };
     path?: never;
     query?: never;
@@ -13551,9 +13674,13 @@ export type DeleteHydraInviteErrors = {
      */
     401: unknown;
     /**
-     * Already redeemed, or not an invite we issued
+     * Already redeemed without discardRedemption, adopted meanwhile, or not an invite we issued
      */
     409: unknown;
+    /**
+     * Revoked here, but the Host refused to remove the node or forget the redemption
+     */
+    502: unknown;
 };
 
 export type DeleteHydraInviteResponses = {
@@ -13576,6 +13703,10 @@ export type GetHydraInviteData = {
     path?: never;
     query?: {
         limit?: number;
+        /**
+         * Resume at this invite ID, inclusive
+         */
+        cursorId?: string;
         status?: 'Issued' | 'Redeemed' | 'Started' | 'Completed' | 'Expired' | 'Revoked' | 'Failed';
         /**
          * Filter by Cardano network
@@ -13729,7 +13860,7 @@ export type PostHydraInvitePreviewResponses = {
             signatureValid: boolean;
             alreadyKnown: boolean;
             /**
-             * Registry entries held by the issuing wallet, so an operator can recognise who this is
+             * Unverified, self-declared registry entries held by the issuing wallet
              */
             identity: {
                 policyId: string;
@@ -13749,6 +13880,10 @@ export type PostHydraInvitePreviewResponse = PostHydraInvitePreviewResponses[key
 export type PostHydraInviteRedeemData = {
     body?: {
         code: string;
+        /**
+         * Full issuer wallet address obtained through a separate trusted channel
+         */
+        expectedIssuerWalletAddress: string;
         /**
          * Wallet that will identify us on the resulting head
          */
@@ -13772,6 +13907,10 @@ export type PostHydraInviteRedeemData = {
 };
 
 export type PostHydraInviteRedeemErrors = {
+    /**
+     * Expected issuer wallet address is missing or does not match the invite
+     */
+    400: unknown;
     /**
      * Unauthorized
      */
@@ -14241,7 +14380,7 @@ export type GetHydraHeadData = {
         /**
          * Filter by head status
          */
-        status?: 'Disconnected' | 'Connected' | 'Connecting' | 'Idle' | 'Initializing' | 'Open' | 'Closed' | 'FanoutPossible' | 'Final';
+        status?: 'Disconnected' | 'Connected' | 'Connecting' | 'Idle' | 'Initializing' | 'Open' | 'Closed' | 'FanoutPossible' | 'FanningOut' | 'Final';
         /**
          * Filter by isEnabled
          */
@@ -14305,6 +14444,10 @@ export type PatchHydraHeadErrors = {
      */
     404: unknown;
     /**
+     * The head is retired or requires contest monitoring
+     */
+    409: unknown;
+    /**
      * On-chain verification failed
      */
     502: unknown;
@@ -14340,6 +14483,10 @@ export type PostHydraHeadInitData = {
 
 export type PostHydraHeadInitErrors = {
     /**
+     * Invalid input, or the head has no local participant
+     */
+    400: unknown;
+    /**
      * Unauthorized
      */
     401: unknown;
@@ -14348,9 +14495,21 @@ export type PostHydraHeadInitErrors = {
      */
     404: unknown;
     /**
-     * Head is not in a state that permits init
+     * Head is disabled, is not Idle, has its Hydra Host paused, is opened by the counterparty, or its L2 ledger parameters are invalid or unsafe for fanout on current L1 (maxTxSize above 15000)
      */
     409: unknown;
+    /**
+     * The Hydra node could not be reached, or the InitTx could not be verified
+     */
+    502: unknown;
+    /**
+     * The node is behind the chain and did not post Init, current L1 protocol parameters could not be read, or independent L1 evidence is not available yet
+     */
+    503: unknown;
+    /**
+     * The node failed to post the InitTx, Init did not confirm in time, or its outcome waits on the node catching up
+     */
+    504: unknown;
 };
 
 export type PostHydraHeadInitResponses = {
@@ -14361,7 +14520,7 @@ export type PostHydraHeadInitResponses = {
         status: 'success';
         data: {
             headId: string;
-            status: 'Disconnected' | 'Connected' | 'Connecting' | 'Idle' | 'Initializing' | 'Open' | 'Closed' | 'FanoutPossible' | 'Final';
+            status: 'Disconnected' | 'Connected' | 'Connecting' | 'Idle' | 'Initializing' | 'Open' | 'Closed' | 'FanoutPossible' | 'FanningOut' | 'Final';
         };
     };
 };
@@ -14393,6 +14552,10 @@ export type PostHydraHeadFanoutErrors = {
      * Head is not in a state that permits fanout
      */
     409: unknown;
+    /**
+     * The node is behind the chain and did not post the fanout
+     */
+    503: unknown;
 };
 
 export type PostHydraHeadFanoutResponses = {
@@ -14403,7 +14566,7 @@ export type PostHydraHeadFanoutResponses = {
         status: 'success';
         data: {
             headId: string;
-            status: 'Disconnected' | 'Connected' | 'Connecting' | 'Idle' | 'Initializing' | 'Open' | 'Closed' | 'FanoutPossible' | 'Final';
+            status: 'Disconnected' | 'Connected' | 'Connecting' | 'Idle' | 'Initializing' | 'Open' | 'Closed' | 'FanoutPossible' | 'FanningOut' | 'Final';
         };
     };
 };
@@ -14446,7 +14609,7 @@ export type PostHydraHeadCloseResponses = {
         status: 'success';
         data: {
             headId: string;
-            status: 'Disconnected' | 'Connected' | 'Connecting' | 'Idle' | 'Initializing' | 'Open' | 'Closed' | 'FanoutPossible' | 'Final';
+            status: 'Disconnected' | 'Connected' | 'Connecting' | 'Idle' | 'Initializing' | 'Open' | 'Closed' | 'FanoutPossible' | 'FanningOut' | 'Final';
         };
     };
 };
@@ -14512,6 +14675,10 @@ export type GetHydraHeadTopupData = {
          * The Hydra head whose top-ups to list
          */
         headId: string;
+        /**
+         * Inclusive cursor: the id of the last row already seen. It is returned again first.
+         */
+        cursorId?: string;
         limit?: number;
     };
     url: '/hydra/head/topup';
@@ -14586,7 +14753,7 @@ export type PostHydraHeadTopupData = {
 
 export type PostHydraHeadTopupErrors = {
     /**
-     * Head has no local participant, or `exactAmount` is below the minimum a UTxO can hold
+     * Head has no local participant, `exactAmount` is below the minimum a UTxO can hold, the wallet holds less than `exactAmount` on L1, or no wallet UTxO matches the filter
      */
     400: unknown;
     /**
@@ -14598,13 +14765,25 @@ export type PostHydraHeadTopupErrors = {
      */
     404: unknown;
     /**
-     * Head not open, disabled, not yet identified on chain, or its node is still catching up
+     * Head not open, disabled, closing, on a paused Hydra Host, not yet identified on chain, or its node is still catching up; the wallet is busy with another transaction; or an earlier top-up is still being prepared, pending, or confirmed but not yet absorbed
      */
     409: unknown;
     /**
-     * No live connection to the head
+     * Preparing the top-up failed for another reason, such as a payment source without an RPC provider or an L1 read that failed
+     */
+    500: unknown;
+    /**
+     * No live connection to the head, the head could not be verified on chain, or the first L1 transaction could not be built
      */
     502: unknown;
+    /**
+     * The Hydra Host has not recently confirmed the node's chain state; retry shortly
+     */
+    503: unknown;
+    /**
+     * The node did not answer while the deposit was drafted. Nothing was submitted on L1
+     */
+    504: unknown;
 };
 
 export type PostHydraHeadTopupResponses = {
@@ -14630,6 +14809,10 @@ export type GetHydraHeadWithdrawData = {
          * The Hydra head whose withdrawals to list
          */
         headId: string;
+        /**
+         * Inclusive cursor: the id of the last row already seen. It is returned again first.
+         */
+        cursorId?: string;
         limit?: number;
     };
     url: '/hydra/head/withdraw';
@@ -14713,7 +14896,7 @@ export type PostHydraHeadWithdrawData = {
 
 export type PostHydraHeadWithdrawErrors = {
     /**
-     * Asked for lovelace and a native asset in one request, gave only one half of the asset pair, or the head has no local participant
+     * Asked for lovelace and a native asset in one request, gave only one half of the asset pair, or the head has no local participant; or the wallet holds nothing eligible, less than was asked for, or too little to leave the remainder an output needs; or the withdrawn output, or carving an asset onto its own output, needs more lovelace than is eligible
      */
     400: unknown;
     /**
@@ -14725,13 +14908,29 @@ export type PostHydraHeadWithdrawErrors = {
      */
     404: unknown;
     /**
-     * Head not open, disabled, not yet identified on chain, or its node is still catching up
+     * Head not open, disabled, on a paused Hydra Host, not yet identified on chain, or its node is still catching up; its participants, payment sources or network no longer valid, or the head changed during on-chain verification; a withdrawal is already in progress or still settling; `drain` while escrows are still live; or the wallet is busy
      */
     409: unknown;
     /**
-     * No live connection to the head
+     * The withdrawal transaction would be larger than the head accepts
+     */
+    422: unknown;
+    /**
+     * Preparing the withdrawal failed for another reason, such as the node refusing the in-head split or not answering a read of the in-head funds
+     */
+    500: unknown;
+    /**
+     * No live connection to the head, the head could not be verified on chain, the head state could not be read, the head reported invalid ledger parameters, or the in-head split confirmed without the expected output
      */
     502: unknown;
+    /**
+     * The Hydra Host has not recently confirmed the node's chain state; retry shortly
+     */
+    503: unknown;
+    /**
+     * The node did not answer the in-head split, or the head did not confirm it in time. Nothing has left the head, but the split may still apply, so the wallet can stay busy until it settles
+     */
+    504: unknown;
 };
 
 export type PostHydraHeadWithdrawResponses = {
@@ -14818,6 +15017,556 @@ export type PostHydraHeadConsolidateResponses = {
 
 export type PostHydraHeadConsolidateResponse = PostHydraHeadConsolidateResponses[keyof PostHydraHeadConsolidateResponses];
 
+export type GetHydraHeadSnapshotRoundData = {
+    body?: never;
+    path?: never;
+    query: {
+        /**
+         * The Hydra head to inspect
+         */
+        headId: string;
+    };
+    url: '/hydra/head/snapshot-round';
+};
+
+export type GetHydraHeadSnapshotRoundErrors = {
+    /**
+     * Head has no local participant
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Hydra head not found
+     */
+    404: unknown;
+    /**
+     * Head not open
+     */
+    409: unknown;
+    /**
+     * No live connection to the head, or the node did not answer
+     */
+    502: unknown;
+};
+
+export type GetHydraHeadSnapshotRoundResponses = {
+    /**
+     * Snapshot round
+     */
+    200: {
+        status: 'success';
+        data: {
+            headId: string;
+            /**
+             * Whether our node reports a snapshot round in flight
+             */
+            inFlight: boolean;
+            /**
+             * The last-seen tag our node reports, for example SeenSnapshot or LastSeenSnapshot
+             */
+            tag: string;
+            /**
+             * The snapshot number under signature, if named
+             */
+            snapshotNumber: number | null;
+            /**
+             * Parties that have signed the round so far
+             */
+            signatoryCount: number;
+            /**
+             * Unconfirmed transactions the round would confirm, and a reset would drop
+             */
+            txIds: Array<string>;
+            /**
+             * Identifies this exact round. A reset must send it back unchanged.
+             */
+            signature: string;
+            /**
+             * When this exact round was first recorded
+             */
+            since: string | null;
+            /**
+             * True once the same round has not moved for ten minutes. Only then can it be reset.
+             */
+            stuck: boolean;
+        };
+    };
+};
+
+export type GetHydraHeadSnapshotRoundResponse = GetHydraHeadSnapshotRoundResponses[keyof GetHydraHeadSnapshotRoundResponses];
+
+export type PostHydraHeadSnapshotRoundResetData = {
+    body?: {
+        /**
+         * The Hydra head whose stuck round to reset
+         */
+        headId: string;
+        /**
+         * The round signature from GET /hydra/head/snapshot-round. The reset is refused if the round changed.
+         */
+        expectedSignature: string;
+        /**
+         * The confirmed snapshot number shown by the counterparty node (GET /snapshot on it, 0 if it shows InitialSnapshot), as its operator reports it. The reset is refused if it is ahead of this node (this node is then behind and resetting does not help) or more than one behind it (within the protocol no counterparty can be).
+         */
+        peerConfirmedSnapshotNumber: number;
+    };
+    path?: never;
+    query?: never;
+    url: '/hydra/head/snapshot-round/reset';
+};
+
+export type PostHydraHeadSnapshotRoundResetErrors = {
+    /**
+     * Head has no local participant
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Hydra head not found
+     */
+    404: unknown;
+    /**
+     * Head not open or disabled, no round in flight, the round changed since it was read, it is not stuck long enough, the confirmed snapshot does not match the verified one or holds a deposit that the chain has not settled, or the counterparty number is ahead of this node or more than one behind it
+     */
+    409: unknown;
+    /**
+     * No live connection to the head, the node could not be read, or the node refused the reset or is still stuck
+     */
+    502: unknown;
+    /**
+     * The node did not answer the reset; read the round and ask for the counterparty's snapshot number again before retrying
+     */
+    504: unknown;
+};
+
+export type PostHydraHeadSnapshotRoundResetResponses = {
+    /**
+     * Round reset
+     */
+    200: {
+        status: 'success';
+        data: {
+            headId: string;
+            /**
+             * The signed snapshot the node was reset to
+             */
+            confirmedSnapshotNumber: number;
+            /**
+             * Unconfirmed transactions the reset discarded
+             */
+            droppedTxIds: Array<string>;
+            /**
+             * The node’s round after the reset, when it could be read
+             */
+            roundAfter: {
+                /**
+                 * The last-seen tag our node reports, for example SeenSnapshot or LastSeenSnapshot
+                 */
+                tag: string;
+                /**
+                 * The snapshot number under signature, if named
+                 */
+                snapshotNumber: number | null;
+            } | null;
+        };
+    };
+};
+
+export type PostHydraHeadSnapshotRoundResetResponse = PostHydraHeadSnapshotRoundResetResponses[keyof PostHydraHeadSnapshotRoundResetResponses];
+
+export type GetHydraHeadL2ReservationsData = {
+    body?: never;
+    path?: never;
+    query: {
+        /**
+         * The Hydra head to inspect
+         */
+        headId: string;
+    };
+    url: '/hydra/head/l2-reservations';
+};
+
+export type GetHydraHeadL2ReservationsErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Hydra head not found
+     */
+    404: unknown;
+};
+
+export type GetHydraHeadL2ReservationsResponses = {
+    /**
+     * L2 reservations
+     */
+    200: {
+        status: 'success';
+        data: {
+            headId: string;
+            reservations: Array<{
+                transactionId: string;
+                /**
+                 * Send it back to release; the release is refused if the row changed
+                 */
+                updatedAt: string;
+                /**
+                 * Hash of the reserved in-head body
+                 */
+                intendedTxHash: string | null;
+                /**
+                 * The body's validity upper bound, as head time
+                 */
+                expiresAt: string | null;
+                /**
+                 * An initial lock, or an action on an existing escrow
+                 */
+                kind: 'initial-lock' | 'action';
+                purchaseRequestIds: Array<string>;
+                paymentRequestIds: Array<string>;
+                /**
+                 * The wallet this reservation holds
+                 */
+                walletAddress: string | null;
+                /**
+                 * Inputs (txHash#index) the body spends
+                 */
+                inputRefs: Array<string>;
+                /**
+                 * Body inputs our node reports unspent. Read from the node's reference map: a hint, not evidence.
+                 */
+                inputsReportedUnspent: number | null;
+                /**
+                 * The recorded release nudge, if one was sent
+                 */
+                releaseNudgeTxHash: string | null;
+                rejectedByHeadReason: string | null;
+                /**
+                 * Whether an admin may release it now. The release also re-reads the node's snapshot round and UTxO set, and can still refuse.
+                 */
+                releasable: boolean;
+                /**
+                 * Why it cannot be released now
+                 */
+                blockedReason: string | null;
+            }>;
+        };
+    };
+};
+
+export type GetHydraHeadL2ReservationsResponse = GetHydraHeadL2ReservationsResponses[keyof GetHydraHeadL2ReservationsResponses];
+
+export type PostHydraHeadL2ReservationsReleaseData = {
+    body?: {
+        /**
+         * The Hydra head the reservation is on
+         */
+        headId: string;
+        /**
+         * The reservation to release
+         */
+        transactionId: string;
+        /**
+         * updatedAt from GET /hydra/head/l2-reservations
+         */
+        expectedUpdatedAt: Date;
+        /**
+         * Confirms the admin checked, on the other party’s node or on L1, that the body did not apply. The service cannot prove it.
+         */
+        acknowledgeUnprovable: true;
+    };
+    path?: never;
+    query?: never;
+    url: '/hydra/head/l2-reservations/release';
+};
+
+export type PostHydraHeadL2ReservationsReleaseErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Hydra head or pending L2 reservation not found
+     */
+    404: unknown;
+    /**
+     * Head not open or closing, the row changed since it was read, the body is not provably expired or shows confirmed, or a request on it is in an action that cannot be restored
+     */
+    409: unknown;
+    /**
+     * No live connection to the head
+     */
+    502: unknown;
+};
+
+export type PostHydraHeadL2ReservationsReleaseResponses = {
+    /**
+     * Reservation released
+     */
+    200: {
+        status: 'success';
+        data: {
+            transactionId: string;
+            /**
+             * Purchases returned to where the reservation found them
+             */
+            purchaseRequestIds: Array<string>;
+            /**
+             * Payments returned to their retry action
+             */
+            paymentRequestIds: Array<string>;
+        };
+    };
+};
+
+export type PostHydraHeadL2ReservationsReleaseResponse = PostHydraHeadL2ReservationsReleaseResponses[keyof PostHydraHeadL2ReservationsReleaseResponses];
+
+export type GetHydraHeadL2ReservationsStalledReleaseData = {
+    body?: never;
+    path?: never;
+    query: {
+        /**
+         * The Hydra head to inspect
+         */
+        headId: string;
+    };
+    url: '/hydra/head/l2-reservations/stalled-release';
+};
+
+export type GetHydraHeadL2ReservationsStalledReleaseErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Hydra head not found
+     */
+    404: unknown;
+};
+
+export type GetHydraHeadL2ReservationsStalledReleaseResponses = {
+    /**
+     * Stalled release
+     */
+    200: {
+        status: 'success';
+        data: {
+            headId: string;
+            /**
+             * Null when replay is not held on a released reservation
+             */
+            reservation: {
+                transactionId: string;
+                /**
+                 * Send it back to re-apply; the call is refused if the row changed
+                 */
+                updatedAt: string;
+                /**
+                 * Hash of the released body that confirmed in the head
+                 */
+                intendedTxHash: string;
+                /**
+                 * Who released the reservation
+                 */
+                releasedBy: 'input-proof' | 'operator' | 'unspent-inputs';
+                releasedAt: string;
+                /**
+                 * An initial lock, or an action on an existing escrow
+                 */
+                kind: 'initial-lock' | 'action';
+                purchaseRequestIds: Array<string>;
+                paymentRequestIds: Array<string>;
+                /**
+                 * Whether an admin may re-apply it now
+                 */
+                reapplicable: boolean;
+                /**
+                 * Why it cannot be re-applied now
+                 */
+                blockedReason: string | null;
+            } | null;
+        };
+    };
+};
+
+export type GetHydraHeadL2ReservationsStalledReleaseResponse = GetHydraHeadL2ReservationsStalledReleaseResponses[keyof GetHydraHeadL2ReservationsStalledReleaseResponses];
+
+export type PostHydraHeadL2ReservationsReapplyData = {
+    body?: {
+        /**
+         * The Hydra head whose replay is held
+         */
+        headId: string;
+        /**
+         * The released reservation to re-apply
+         */
+        transactionId: string;
+        /**
+         * updatedAt from GET /hydra/head/l2-reservations/stalled-release
+         */
+        expectedUpdatedAt: Date;
+    };
+    path?: never;
+    query?: never;
+    url: '/hydra/head/l2-reservations/reapply';
+};
+
+export type PostHydraHeadL2ReservationsReapplyErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Hydra head not found
+     */
+    404: unknown;
+    /**
+     * Replay is not held on this released reservation, the row changed, it is an initial lock, or a check on the node or the requests failed
+     */
+    409: unknown;
+};
+
+export type PostHydraHeadL2ReservationsReapplyResponses = {
+    /**
+     * Reservation re-applied
+     */
+    200: {
+        status: 'success';
+        data: {
+            transactionId: string;
+            /**
+             * Purchases put back on the reservation
+             */
+            purchaseRequestIds: Array<string>;
+            /**
+             * Payments put back on the reservation
+             */
+            paymentRequestIds: Array<string>;
+        };
+    };
+};
+
+export type PostHydraHeadL2ReservationsReapplyResponse = PostHydraHeadL2ReservationsReapplyResponses[keyof PostHydraHeadL2ReservationsReapplyResponses];
+
+export type GetHydraHostPauseData = {
+    body?: never;
+    path?: never;
+    query: {
+        id: string;
+    };
+    url: '/hydra/host/pause';
+};
+
+export type GetHydraHostPauseErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Hydra host not found
+     */
+    404: unknown;
+};
+
+export type GetHydraHostPauseResponses = {
+    /**
+     * Pause state
+     */
+    200: {
+        status: 'success';
+        data: HydraHostPauseState;
+    };
+};
+
+export type GetHydraHostPauseResponse = GetHydraHostPauseResponses[keyof GetHydraHostPauseResponses];
+
+export type PostHydraHostPauseData = {
+    body?: {
+        id: string;
+        /**
+         * Stop the nodes now, without waiting for in-flight work. That work then waits for Resume.
+         */
+        force?: boolean;
+    };
+    path?: never;
+    query?: never;
+    url: '/hydra/host/pause';
+};
+
+export type PostHydraHostPauseErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Hydra host not found
+     */
+    404: unknown;
+    /**
+     * Host has no admin token, so its nodes cannot be stopped; or a forced pause found another pause action running. In the second case the pause stays recorded unless the other action was a Resume; read the pause state, then retry.
+     */
+    409: unknown;
+};
+
+export type PostHydraHostPauseResponses = {
+    /**
+     * Pause accepted
+     */
+    200: {
+        status: 'success';
+        data: HydraHostPauseState;
+    };
+};
+
+export type PostHydraHostPauseResponse = PostHydraHostPauseResponses[keyof PostHydraHostPauseResponses];
+
+export type PostHydraHostResumeData = {
+    body?: {
+        id: string;
+    };
+    path?: never;
+    query?: never;
+    url: '/hydra/host/resume';
+};
+
+export type PostHydraHostResumeErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Hydra host not found
+     */
+    404: unknown;
+    /**
+     * Host has no admin token, or another pause action is running
+     */
+    409: unknown;
+    /**
+     * A node did not start; the Host stays paused
+     */
+    502: unknown;
+};
+
+export type PostHydraHostResumeResponses = {
+    /**
+     * Resumed
+     */
+    200: {
+        status: 'success';
+        data: HydraHostPauseState;
+    };
+};
+
+export type PostHydraHostResumeResponse = PostHydraHostResumeResponses[keyof PostHydraHostResumeResponses];
+
 export type GetHydraHeadBalanceData = {
     body?: never;
     path?: never;
@@ -14870,9 +15619,34 @@ export type GetHydraHeadBalanceResponses = {
              */
             hasUnbackedUtxos: boolean;
             /**
+             * In-head UTxOs at this address that carry a unit with a positive net L2 mint in the head, as far as the signed history replay has checked. It is 0 until the replay has caught up after a connect, and it leaves out token UTxOs from transactions the replay has not reached yet. The service never spends them. A token minted inside the head and still unburned blocks its final fanout.
+             */
+            l2MintedUtxoCount: number;
+            /**
+             * Lovelace held by those UTxOs. It is counted in balance, and the service does not spend it.
+             */
+            l2MintedLovelace: string;
+            /**
+             * True when the history replay is current, so l2MintedUtxoCount counts every L2-minted UTxO the replay has verified; spendableBalance still counts token UTxOs from transactions it has not reached. False when not connected, right after a connect until the replay completes, and while the replay has failed. While connected and false, no UTxO counts as L2-minted and spendableBalance can read high. Low-balance rules do not turn Healthy on such a reading, and auto top-up waits.
+             */
+            l2MintChecked: boolean;
+            /**
              * This node's own funds currently inside the head (ADA + native tokens). Excludes the counterparty.
              */
             balance: Array<{
+                /**
+                 * Empty string for ADA/lovelace; otherwise policyId+assetName hex
+                 */
+                unit: string;
+                /**
+                 * Aggregate quantity across the local address in-head UTxOs
+                 */
+                quantity: string;
+            }>;
+            /**
+             * balance without the L2-minted UTxOs counted above. Low-balance rules compare against this. It still counts token UTxOs the replay has not checked yet and UTxOs of a deposit the head has not finished folding in; the service does not spend those until they are checked or folded in.
+             */
+            spendableBalance: Array<{
                 /**
                  * Empty string for ADA/lovelace; otherwise policyId+assetName hex
                  */
@@ -14896,6 +15670,10 @@ export type GetHydraHeadTransactionsData = {
          * The Hydra head whose transactions to list
          */
         headId: string;
+        /**
+         * Inclusive cursor: the id of the last row already seen, of any kind. It is returned again first. An id this head does not list returns an empty page.
+         */
+        cursorId?: string;
         /**
          * Number of results
          */
@@ -14960,6 +15738,10 @@ export type PostHydraHeadTopupRecoverData = {
          * The deposit to recover
          */
         topupId: string;
+        /**
+         * Operator confirms wallet, L1, and mempool checks and accepts that a prior recovery may still be pending. Required to retry an earlier attempt.
+         */
+        acknowledgePendingRecoveryRisk?: true;
     };
     path?: never;
     query?: never;
@@ -14989,6 +15771,9 @@ export type PostHydraHeadTopupRecoverResponses = {
         status: 'success';
         data: {
             depositTxHash: string | null;
+            /**
+             * True when recovery was requested or its dispatch outcome is unknown
+             */
             requested: boolean;
             reason: string | null;
         };
@@ -15028,6 +15813,11 @@ export type GetHydraHeadConnectionResponses = {
             connected: boolean;
             nodeState: string;
             isReady: boolean;
+            /**
+             * Whether both sessions and history are verified. Null outside Open.
+             */
+            syncReady: boolean | null;
+            syncReason: string | null;
             /**
              * Whether this node is in its Hydra cluster, which for a two-party head means the counterparty's node is up and reachable. Null until the node reports either way. Not a statement about their chain sync.
              */
@@ -15132,9 +15922,9 @@ export type GetHydraHeadErrorsResponses = {
             errors: Array<{
                 id: string;
                 createdAt: Date;
-                errorType: 'CommandFailed' | 'PostTxOnChainFailed' | 'TxInvalid' | 'InvalidInput';
+                errorType: 'CommandFailed' | 'PostTxOnChainFailed' | 'TxInvalid' | 'InvalidInput' | 'ContestMissing' | 'ContestWatchAlert';
                 errorMessage: string;
-                headStatus: 'Disconnected' | 'Connected' | 'Connecting' | 'Idle' | 'Initializing' | 'Open' | 'Closed' | 'FanoutPossible' | 'Final';
+                headStatus: 'Disconnected' | 'Connected' | 'Connecting' | 'Idle' | 'Initializing' | 'Open' | 'Closed' | 'FanoutPossible' | 'FanningOut' | 'Final';
                 clientInput: string | null;
                 txHash: string | null;
                 errorAt: Date;
@@ -15414,7 +16204,7 @@ export type GetHydraLowBalanceResponse = GetHydraLowBalanceResponses[keyof GetHy
 export type PostHydraLowBalanceData = {
     body?: {
         /**
-         * Local participant whose in-head balance to monitor
+         * Local participant whose spendable in-head balance to monitor
          */
         hydraLocalParticipantId: string;
         /**
@@ -15422,12 +16212,12 @@ export type PostHydraLowBalanceData = {
          */
         assetUnit: string;
         /**
-         * Alert when the in-head balance falls below this
+         * Alert when the spendable in-head balance falls below this
          */
         thresholdAmount: string;
         enabled?: boolean;
         /**
-         * Auto top-up from the assigned funding wallet when low
+         * Auto top-up from the assigned funding wallet when low. Skipped while the history replay is not current, and for a unit with a positive net L2 mint in the head.
          */
         topupEnabled?: boolean;
         /**
@@ -15748,6 +16538,188 @@ export type PostHydraHeadChainCheckResponses = {
 };
 
 export type PostHydraHeadChainCheckResponse = PostHydraHeadChainCheckResponses[keyof PostHydraHeadChainCheckResponses];
+
+export type PostHydraHeadRetireData = {
+    body?: {
+        /**
+         * ID of the HydraHead
+         */
+        headId: string;
+        /**
+         * Why the head cannot reach Final. Stored with the head for a later recovery.
+         */
+        reason: string;
+        acknowledgeStrandedFunds: true;
+        acknowledgeRemainingUtxoUnknown?: boolean;
+        acknowledgeFanoutStalled?: boolean;
+    };
+    path?: never;
+    query?: never;
+    url: '/hydra/head/retire';
+};
+
+export type PostHydraHeadRetireErrors = {
+    /**
+     * Invalid input, or the stranded funds were not acknowledged
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Hydra head not found
+     */
+    404: unknown;
+    /**
+     * Already retired, status not retirable, contestation still running, L1 shows the head open or fanned out, the node is still settling the head (pass acknowledgeFanoutStalled for a stuck drain) or does not hold it as closed, or the head changed meanwhile
+     */
+    409: unknown;
+    /**
+     * The head state could not be read on chain, the node returned an unreadable head state, or the node reported no readable contestation deadline for a Closed head
+     */
+    502: unknown;
+    /**
+     * Independent L1 evidence or the remaining UTxO set is not available yet
+     */
+    503: unknown;
+};
+
+export type PostHydraHeadRetireResponses = {
+    /**
+     * Head retired
+     */
+    200: {
+        status: 'success';
+        data: {
+            headId: string;
+            status: 'Disconnected' | 'Connected' | 'Connecting' | 'Idle' | 'Initializing' | 'Open' | 'Closed' | 'FanoutPossible' | 'FanningOut' | 'Final';
+            retiredAt: string;
+            retiredHeadOutputTxHash: string;
+            remainingUtxoCount: number | null;
+        };
+    };
+};
+
+export type PostHydraHeadRetireResponse = PostHydraHeadRetireResponses[keyof PostHydraHeadRetireResponses];
+
+export type GetHydraHeadPartialFanoutData = {
+    body?: never;
+    path?: never;
+    query: {
+        /**
+         * ID of the HydraHead
+         */
+        headId: string;
+    };
+    url: '/hydra/head/partial-fanout';
+};
+
+export type GetHydraHeadPartialFanoutErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Hydra head not found
+     */
+    404: unknown;
+    /**
+     * Status not FanoutPossible or FanningOut, or the node does not hold the head as closed
+     */
+    409: unknown;
+    /**
+     * No connection to the head, or the node returned an unreadable head state
+     */
+    502: unknown;
+};
+
+export type GetHydraHeadPartialFanoutResponses = {
+    /**
+     * Outputs left to fan out
+     */
+    200: {
+        status: 'success';
+        data: {
+            headId: string;
+            status: 'Disconnected' | 'Connected' | 'Connecting' | 'Idle' | 'Initializing' | 'Open' | 'Closed' | 'FanoutPossible' | 'FanningOut' | 'Final';
+            /**
+             * Null before the first step. A selection is accepted only before it or in AwaitingSelection.
+             */
+            fanoutMode: 'AutoDrain' | 'DistributingSelection' | 'AwaitingSelection' | null;
+            outputs: Array<{
+                reference: string;
+                address: string;
+                lovelace: string;
+            }>;
+        };
+    };
+};
+
+export type GetHydraHeadPartialFanoutResponse = GetHydraHeadPartialFanoutResponses[keyof GetHydraHeadPartialFanoutResponses];
+
+export type PostHydraHeadPartialFanoutData = {
+    body?: {
+        /**
+         * ID of the HydraHead
+         */
+        headId: string;
+        /**
+         * In-head references (txHash#index) of the outputs to fan out in this step
+         */
+        outputRefs: Array<string>;
+        /**
+         * Send the selection even while the node fans out on its own; it replaces the selection in progress.
+         */
+        replaceInProgressSelection?: boolean;
+    };
+    path?: never;
+    query?: never;
+    url: '/hydra/head/partial-fanout';
+};
+
+export type PostHydraHeadPartialFanoutErrors = {
+    /**
+     * Invalid input
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Hydra head not found
+     */
+    404: unknown;
+    /**
+     * Head disabled, status not FanoutPossible or FanningOut, an output is not in the head, or the node is still fanning out on its own and replaceInProgressSelection is not set, or a fanout command for the head is already in progress
+     */
+    409: unknown;
+    /**
+     * No connection to the head, or the node returned an unreadable head state
+     */
+    502: unknown;
+    /**
+     * The node is behind the chain and did not post the step
+     */
+    503: unknown;
+};
+
+export type PostHydraHeadPartialFanoutResponses = {
+    /**
+     * Partial fanout step result
+     */
+    200: {
+        status: 'success';
+        data: {
+            headId: string;
+            status: 'Disconnected' | 'Connected' | 'Connecting' | 'Idle' | 'Initializing' | 'Open' | 'Closed' | 'FanoutPossible' | 'FanningOut' | 'Final';
+            selectedCount: number;
+        };
+    };
+};
+
+export type PostHydraHeadPartialFanoutResponse = PostHydraHeadPartialFanoutResponses[keyof PostHydraHeadPartialFanoutResponses];
 
 export type GetRailReadinessData = {
     body?: never;
@@ -17529,3 +18501,199 @@ export type PostReportsExportZipResponses = {
 };
 
 export type PostReportsExportZipResponse = PostReportsExportZipResponses[keyof PostReportsExportZipResponses];
+
+export type GetReleaseStatusData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/release-status';
+};
+
+export type GetReleaseStatusErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+};
+
+export type GetReleaseStatusResponses = {
+    /**
+     * Release status
+     */
+    200: {
+        status: 'success';
+        data: {
+            /**
+             * Newest published release, including pre-releases. Null when not checked yet.
+             */
+            latest: {
+                version: string;
+                url: string;
+                publishedAt: string | null;
+            } | null;
+            /**
+             * When GitHub last answered
+             */
+            checkedAt: string | null;
+            /**
+             * Why the last check failed, when it did
+             */
+            checkError: string | null;
+            service: ReleaseWithUpdate;
+            /**
+             * Hydra Hosts, as of their last probe. Empty for a key without admin access.
+             */
+            hosts: Array<{
+                id: string;
+                name: string;
+                network: 'Preprod' | 'Mainnet';
+                release: ReleaseWithUpdate;
+            }>;
+        };
+    };
+};
+
+export type GetReleaseStatusResponse = GetReleaseStatusResponses[keyof GetReleaseStatusResponses];
+
+export type GetSecurityStatusData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/security-status';
+};
+
+export type GetSecurityStatusErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+};
+
+export type GetSecurityStatusResponses = {
+    /**
+     * Security status
+     */
+    200: {
+        status: 'success';
+        data: {
+            /**
+             * True when ENCRYPTION_KEY is the public .env.example value. A database copy then exposes every secret.
+             */
+            isEncryptionKeyPublic: boolean;
+        };
+    };
+};
+
+export type GetSecurityStatusResponse = GetSecurityStatusResponses[keyof GetSecurityStatusResponses];
+
+export type PostPaymentAcknowledgeManualActionData = {
+    /**
+     * Requests to acknowledge
+     */
+    body?: {
+        /**
+         * The network the requests were made on
+         */
+        network: 'Preprod' | 'Mainnet';
+        /**
+         * The requests to acknowledge
+         */
+        requests: Array<{
+            /**
+             * The blockchain identifier of the request
+             */
+            blockchainIdentifier: string;
+            /**
+             * nextActionLastChangedAt as the caller last read it. A request whose action or error changed since then is skipped, so an error the caller has not seen stays in Needs Action.
+             */
+            nextActionLastChangedAt: Date | Date;
+        }>;
+    };
+    path?: never;
+    query?: never;
+    url: '/payment/acknowledge-manual-action';
+};
+
+export type PostPaymentAcknowledgeManualActionErrors = {
+    /**
+     * Bad Request (invalid input)
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+};
+
+export type PostPaymentAcknowledgeManualActionResponses = {
+    /**
+     * Acknowledged count
+     */
+    200: {
+        status: 'success';
+        data: {
+            /**
+             * Requests that were in Needs Action and are now acknowledged. Others in the list are skipped.
+             */
+            acknowledgedCount: number;
+        };
+    };
+};
+
+export type PostPaymentAcknowledgeManualActionResponse = PostPaymentAcknowledgeManualActionResponses[keyof PostPaymentAcknowledgeManualActionResponses];
+
+export type PostPurchaseAcknowledgeManualActionData = {
+    /**
+     * Requests to acknowledge
+     */
+    body?: {
+        /**
+         * The network the requests were made on
+         */
+        network: 'Preprod' | 'Mainnet';
+        /**
+         * The requests to acknowledge
+         */
+        requests: Array<{
+            /**
+             * The blockchain identifier of the request
+             */
+            blockchainIdentifier: string;
+            /**
+             * nextActionLastChangedAt as the caller last read it. A request whose action or error changed since then is skipped, so an error the caller has not seen stays in Needs Action.
+             */
+            nextActionLastChangedAt: Date | Date;
+        }>;
+    };
+    path?: never;
+    query?: never;
+    url: '/purchase/acknowledge-manual-action';
+};
+
+export type PostPurchaseAcknowledgeManualActionErrors = {
+    /**
+     * Bad Request (invalid input)
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+};
+
+export type PostPurchaseAcknowledgeManualActionResponses = {
+    /**
+     * Acknowledged count
+     */
+    200: {
+        status: 'success';
+        data: {
+            /**
+             * Requests that were in Needs Action and are now acknowledged. Others in the list are skipped.
+             */
+            acknowledgedCount: number;
+        };
+    };
+};
+
+export type PostPurchaseAcknowledgeManualActionResponse = PostPurchaseAcknowledgeManualActionResponses[keyof PostPurchaseAcknowledgeManualActionResponses];

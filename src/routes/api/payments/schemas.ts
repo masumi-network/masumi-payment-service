@@ -42,7 +42,7 @@ export const queryPaymentsSchemaInput = z.object({
 		.optional()
 		.transform((val) => val?.toLowerCase() == 'true')
 		.describe(
-			'When true, only returns payments that require manual resolution: the next action is WaitingForManualAction or an error was recorded on it',
+			'When true, only returns payments that require manual resolution: the next action is WaitingForManualAction or an error was recorded on it. Rows acknowledged via acknowledge-manual-action are left out until the action or the error changes',
 		),
 	filterAgentIdentifier: agentIdentifierFilterSchema,
 	searchQuery: searchQuerySchema,
@@ -61,7 +61,7 @@ export const queryPaymentCountSchemaInput = z.object({
 		.optional()
 		.transform((val) => val?.toLowerCase() == 'true')
 		.describe(
-			'When true, only counts payments that require manual resolution: the next action is WaitingForManualAction or an error was recorded on it',
+			'When true, only counts payments that require manual resolution: the next action is WaitingForManualAction or an error was recorded on it. Rows acknowledged via acknowledge-manual-action are left out until the action or the error changes',
 		),
 	filterSmartContractAddress: z
 		.string()
@@ -160,6 +160,13 @@ export const paymentResponseSchema = z
 					.string()
 					.nullable()
 					.describe('SHA256 hash of the result to be submitted (hex string). Null if not applicable'),
+				manualActionAcknowledgedAt: z
+					.date()
+					.nullable()
+					.optional()
+					.describe(
+						'When an operator acknowledged this action and hid it from Needs Action. Null if not acknowledged. Omitted by endpoints that do not load it',
+					),
 			})
 			.describe('Next action required for this payment'),
 		ActionHistory: z

@@ -225,9 +225,11 @@ helpers translate public `Mainnet` / `Preprod` API schemas to
 `cardano:mainnet` / `cardano:preprod`; x402 uses `eip155:*` values such
 as `eip155:8453` and `eip155:84532`.
 
-The x402 rail supports the x402 `exact` scheme. EVM ERC-20 payments use
-Permit2 as the universal token path; buyer wallets must already have the
-needed manual approval. The service does not sponsor approval gas.
+The x402 rail supports the x402 `exact` scheme. As a seller it accepts EVM
+ERC-20 payments by EIP-3009 (USDC `transferWithAuthorization`, the x402
+default) or by Permit2, whichever the buyer signed. Permit2 is the universal
+token path; buyer wallets must already have the needed manual approval. The
+service does not sponsor approval gas.
 
 Avoid confusing this rail with the existing Cardano
 `/api/v1/payment/x402` route. That older route builds Cardano payment

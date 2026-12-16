@@ -3,41 +3,72 @@
  *
  * The request that started a withdrawal is long gone by the time any of this
  * arrives: the head answers over its socket, minutes later, possibly after this
- * process has restarted and replayed its history. So every transition is driven
- * from the node's events rather than from the call that made the request, and
- * each one is written defensively — replay means the same event can be seen more
- * than once, and a restart means they can be seen out of order.
+ * process has restarted and replayed its history. Approval and finalization
+ * arrive through the node's events. A direct refusal of our request is handled
+ * by the caller. Each transition is written defensively because replay can
+ * repeat events, and a restart can deliver them out of order.
  *
- * The ordering rule is the only subtle part: Approved is when the value leaves
- * the head, Finalized is when L1 has it. A Finalized seen without its Approved
- * still implies the approval happened, but an Approved seen after a Finalized is
- * a replay and must not undo it.
+ * Approved is when the value leaves the head. A node finalization only records
+ * an L1 observation; an independent depth check later marks it Finalized.
+ * A finalization must name the withdrawal, including one correlated by replay.
  */
 
-import { HydraDecommitStatus } from '@/generated/prisma/client';
+import { Mutex } from 'async-mutex';
+import { HydraDecommitStatus, type Prisma } from '@/generated/prisma/client';
 import { prisma } from '@masumi/payment-core/db';
 import { logger } from '@masumi/payment-core/logger';
 import type { DecommitDistributedValue, HydraDecommitOutcome } from '@/lib/hydra';
 import { resolveDecommitPayoutTx } from './payout-lookup';
+import { PENDING_EXPIRED_REASONS } from './stale';
 
-/** Statuses a later event is still allowed to move away from. */
+/** Statuses a later node event is still allowed to move away from. */
 const OPEN_STATUSES = [HydraDecommitStatus.Preparing, HydraDecommitStatus.Pending, HydraDecommitStatus.Approved];
 
-export async function applyDecommitOutcome(params: {
+/**
+ * A Pending row this service gave up on without hearing from the head.
+ *
+ * Expiry is a guess that the head never took the request, so the head's own
+ * answer must still win. Only an outcome that names the transaction may replace
+ * it: an anonymous finalization could belong to any withdrawal of the head.
+ */
+const EXPIRED = { status: HydraDecommitStatus.Failed, failureReason: { in: PENDING_EXPIRED_REASONS } };
+
+/**
+ * One outcome at a time per head, in the order the node reported them.
+ *
+ * Outcomes are emitted fire-and-forget, so without this a replayed approval and
+ * the finalization that followed it race. A finalization that reads its rows
+ * before the approval has re-opened an expired one never finds it, and the
+ * approval then leaves that row Approved with nothing left to finalize it.
+ * The mutex queues waiters first-in-first-out, which keeps the node's order.
+ */
+const outcomeLocks = new Map<string, Mutex>();
+
+type DecommitOutcomeParams = {
 	hydraHeadId: string;
 	/**
-	 * Absent on finalization, which the head reports without one. The row is
-	 * then matched by head and open status, which is unambiguous because a
-	 * participant may only have one withdrawal in flight at a time.
+	 * Recovered from the preceding approval when Hydra omits it. Finalizations
+	 * without this identity are ignored: head and age can also match a peer's.
 	 */
 	decommitTxId?: string;
 	outcome: HydraDecommitOutcome;
 	reason?: string;
 	/** What reached L1, when the head said so. Only meaningful on finalization. */
 	distributed?: DecommitDistributedValue;
-	/** When the head produced the event. See finalizeDecommit for why it matters. */
+	/** When the head produced the event. A replay keeps it instead of stamping receipt time. */
 	observedAt?: Date;
-}): Promise<boolean> {
+};
+
+export async function applyDecommitOutcome(params: DecommitOutcomeParams): Promise<boolean> {
+	let lock = outcomeLocks.get(params.hydraHeadId);
+	if (lock === undefined) {
+		lock = new Mutex();
+		outcomeLocks.set(params.hydraHeadId, lock);
+	}
+	return await lock.runExclusive(() => applyDecommitOutcomeInOrder(params));
+}
+
+async function applyDecommitOutcomeInOrder(params: DecommitOutcomeParams): Promise<boolean> {
 	const { hydraHeadId, decommitTxId, outcome, reason, distributed, observedAt } = params;
 	const now = new Date();
 
@@ -52,34 +83,56 @@ export async function applyDecommitOutcome(params: {
 		return false;
 	}
 
-	// Scoped by head as well as by transaction id. The id alone is unique in
-	// practice, but a withdrawal belongs to one head and an event from another
-	// one must never move it.
-	const where = {
-		hydraHeadId,
-		decommitTxId,
-		status: { in: OPEN_STATUSES },
-	};
-
 	if (outcome === 'invalid') {
-		const { count } = await prisma.hydraDecommit.updateMany({
-			// A refusal cannot undo an approval: once the head has signed the
-			// removal the funds are out, and a late DecommitInvalid for the same id
-			// would otherwise report money as still in the head when it is not.
-			where: { ...where, status: { in: [HydraDecommitStatus.Preparing, HydraDecommitStatus.Pending] } },
-			data: { status: HydraDecommitStatus.Failed, failureReason: reason ?? 'the head refused the withdrawal' },
-		});
-		if (count > 0) {
-			logger.warn(`[HydraDecommit] head refused withdrawal ${decommitTxId}: ${reason ?? 'no reason given'}`);
-		}
-		return count > 0;
+		// DecommitInvalid is broadcast for any participant's submission. Its tx id
+		// hashes the body but not its witnesses, so it cannot identify our signed
+		// request. A peer's rejected submission must not fail our Pending row.
+		// The caller handles a direct rejection; ambiguous requests can expire
+		// after the node confirms it has no withdrawal in flight.
+		logger.debug(`[HydraDecommit] ignoring uncorrelated rejection for ${decommitTxId}: ${reason ?? 'no reason given'}`);
+		return false;
 	}
 
 	if (outcome === 'approved') {
-		const { count } = await prisma.hydraDecommit.updateMany({
-			where: { ...where, status: { in: [HydraDecommitStatus.Preparing, HydraDecommitStatus.Pending] } },
-			data: { status: HydraDecommitStatus.Approved, approvedAt: now },
+		// Scoped by head as well as by transaction id. An event from another
+		// head must never move this withdrawal.
+		const undecidedStatus = { status: { in: [HydraDecommitStatus.Preparing, HydraDecommitStatus.Pending] } };
+		// Receipt time can follow the historical finalization replayed next.
+		// Preserve the node's event time, including when repairing a missing
+		// or replay-time stamp on this exact withdrawal's Approved row.
+		const approvedAt = observedAt ?? now;
+		let { count } = await prisma.hydraDecommit.updateMany({
+			where: {
+				hydraHeadId,
+				decommitTxId,
+				OR: [
+					undecidedStatus,
+					...(observedAt === undefined
+						? []
+						: [
+								{
+									status: HydraDecommitStatus.Approved,
+									OR: [{ approvedAt: null }, { approvedAt: { gt: observedAt } }],
+								},
+							]),
+				],
+			},
+			data: { status: HydraDecommitStatus.Approved, approvedAt },
 		});
+		if (count === 0) {
+			// An expired row hears of its approval through replay. If that frame
+			// omits its time, leave the approval null rather than stamp receipt
+			// time after the historical finalization. Exact transaction identity
+			// still lets the finalization record this withdrawal later.
+			({ count } = await prisma.hydraDecommit.updateMany({
+				where: { hydraHeadId, decommitTxId, ...EXPIRED },
+				data: {
+					status: HydraDecommitStatus.Approved,
+					failureReason: null,
+					...(observedAt === undefined ? {} : { approvedAt: observedAt }),
+				},
+			}));
+		}
 		if (count > 0) {
 			logger.info(`[HydraDecommit] head approved withdrawal ${decommitTxId}; the funds have left the head`);
 		}
@@ -90,13 +143,19 @@ export async function applyDecommitOutcome(params: {
 	return false;
 }
 
+/** Postgres compares JSONB objects without key order, so this does too. */
+function isSameAssets(stored: Prisma.JsonValue | null, assets: Record<string, string>): boolean {
+	if (stored === null || typeof stored !== 'object' || Array.isArray(stored)) return false;
+	const units = Object.keys(assets);
+	return Object.keys(stored).length === units.length && units.every((unit) => stored[unit] === assets[unit]);
+}
+
 /**
- * Record that L1 has the funds.
+ * Record the node's claim that its L1 decrement was observed.
  *
- * Split out because it is the one transition the head reports anonymously.
- * DecommitFinalized carries no transaction id, so the row is found by head and
- * open status; the id it does not carry is then looked up on chain, because the
- * in-head decommit id is not a transaction any explorer has ever seen.
+ * Hydra omits the id, so each ordered socket correlates it with its preceding
+ * approval before this writer sees it. Independent payout identity and depth
+ * are still required before promoting the named row to Finalized.
  */
 async function finalizeDecommit(params: {
 	hydraHeadId: string;
@@ -107,57 +166,44 @@ async function finalizeDecommit(params: {
 }): Promise<boolean> {
 	const { hydraHeadId, decommitTxId, distributed, observedAt, now } = params;
 
+	if (decommitTxId === undefined) {
+		logger.warn(`[HydraDecommit] head ${hydraHeadId} reported an uncorrelated finalization; ignoring it`);
+		return false;
+	}
+
 	const open = await prisma.hydraDecommit.findMany({
 		where: {
 			hydraHeadId,
-			status: { in: OPEN_STATUSES },
-			...(decommitTxId === undefined ? {} : { decommitTxId }),
-			// A head replays its entire history on every reconnection, so a
-			// finalization from weeks ago arrives again alongside today's pending
-			// withdrawal. Without this the old event is attributed to the new
-			// withdrawal and reports money as paid out that is still in the head.
-			//
-			// Filtered on the approval rather than on creation: a finalization
-			// cannot precede the approval it follows, so this excludes a withdrawal
-			// that was merely requested in the seconds before the replayed event.
-			//
-			// A row whose approval was never written falls back to its creation
-			// time. `approvedAt: { lte: … }` does not match NULL, so a withdrawal
-			// whose DecommitApproved was missed — the frame arrived while the socket
-			// was down, or its write failed — could never be finalized at all: the
-			// row stayed open, the funds were already on L1, and every later
-			// withdrawal by that participant was refused as one already in flight.
-			...(observedAt === undefined
-				? {}
-				: {
-						OR: [{ approvedAt: { lte: observedAt } }, { approvedAt: null, createdAt: { lte: observedAt } }],
-					}),
+			decommitTxId,
+			// Exact identity permits a replay to repair an earlier anonymous
+			// attribution. Finalized rows stay immutable; independent L1 proof
+			// still decides when an Approved row can become Finalized.
+			OR: [{ status: { in: OPEN_STATUSES } }, EXPIRED],
 		},
 		orderBy: { createdAt: 'desc' },
 	});
-	if (open.length === 0) return false;
-	// An anonymous finalization can only be attributed when there is exactly one
-	// candidate. Normally there is, because a participant may have only one
-	// withdrawal in flight; if that ever stops holding, refusing to guess is the
-	// only safe answer, since guessing wrong marks the wrong withdrawal paid.
-	if (decommitTxId === undefined && open.length > 1) {
-		logger.warn(
-			`[HydraDecommit] head ${hydraHeadId} reported a finalization while ${open.length} withdrawals were open; ` +
-				'leaving them alone rather than attributing it to the wrong one',
-		);
-		return false;
-	}
 	const [row] = open;
 	if (!row) return false;
+	// Every history pass repeats this event. A repeat that changes nothing must not
+	// restamp the observation or start a payout scan outside the scheduled pass.
+	if (
+		row.status === HydraDecommitStatus.Approved &&
+		row.l1ObservedAt !== null &&
+		(distributed === undefined ||
+			(row.settledLovelace === distributed.lovelace && isSameAssets(row.settledAssets, distributed.assets)))
+	) {
+		return false;
+	}
 
-	// Stamp the approval too when it was never seen — a replay that starts
-	// mid-history, or a restart between the two events, would otherwise leave a
-	// finalized withdrawal claiming it was never approved.
-	await prisma.hydraDecommit.update({
-		where: { id: row.id },
+	// Stamp an absent approval time too. An Approved row can lack that time after
+	// an expired row was revived by a replayed approval without a timestamp.
+	const { count } = await prisma.hydraDecommit.updateMany({
+		// A detached payout lookup may have finalized the row since the read.
+		where: { id: row.id, OR: [{ status: { in: OPEN_STATUSES } }, EXPIRED] },
 		data: {
-			status: HydraDecommitStatus.Finalized,
-			finalizedAt: now,
+			status: HydraDecommitStatus.Approved,
+			l1ObservedAt: observedAt ?? now,
+			failureReason: null,
 			...(row.approvedAt === null ? { approvedAt: now } : {}),
 			// Beside what was asked for, never over it. The two differ routinely —
 			// a decommit takes whole outputs and the decrement's fee comes out of
@@ -168,15 +214,19 @@ async function finalizeDecommit(params: {
 				: { settledLovelace: distributed.lovelace, settledAssets: distributed.assets }),
 		},
 	});
-	logger.info(`[HydraDecommit] withdrawal ${row.id} settled on L1`);
+	if (count === 0) return false;
+	logger.info(`[HydraDecommit] withdrawal ${row.id} reported on L1; waiting for independent confirmation depth`);
 
-	// After the status, and never blocking it. Identifying the payout is a
-	// convenience for whoever reads the row; failing to identify it must not make
-	// a settled withdrawal look unsettled.
+	// A provider outage cannot promote the row. The scheduled pass retries this
+	// same proof, so an outage here does not strand the withdrawal.
 	if (distributed) {
 		void resolveDecommitPayoutTx({ decommitId: row.id, distributed }).catch((error: unknown) => {
 			logger.warn(`[HydraDecommit] could not identify the payout transaction for ${row.id}: ${String(error)}`);
 		});
+	} else {
+		logger.warn(
+			`[HydraDecommit] withdrawal ${row.id} has no distributed value; independent L1 finality needs recovery evidence`,
+		);
 	}
 	return true;
 }

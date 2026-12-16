@@ -77,7 +77,7 @@ function UpdatePaymentSourceDialog({
 }: UpdatePaymentSourceDialogProps) {
   const [isLoading, setIsLoading] = useState(false);
   const [apiKey, setApiKey] = useState(currentApiKey);
-  // Blockfrost API key is a long-lived secret. Mask by default; user reveals
+  // A provider key can be a long-lived secret. Mask by default; user reveals
   // explicitly via the eye toggle. Without this the existing key renders in
   // plaintext as the dialog opens — visible to screen-share, screenshots,
   // and over-the-shoulder readers.
@@ -119,7 +119,7 @@ function UpdatePaymentSourceDialog({
         <DialogHeader>
           <DialogTitle>Update Payment Source</DialogTitle>
           <DialogDescription>
-            Update the Blockfrost API key for this payment source.
+            Use the project ID or network marker for the provider configured on the server.
           </DialogDescription>
         </DialogHeader>
 
@@ -129,7 +129,7 @@ function UpdatePaymentSourceDialog({
               htmlFor="apiKey"
               className="text-sm font-medium leading-none peer-disabled:cursor-not-allowed peer-disabled:opacity-70"
             >
-              Blockfrost API Key
+              Provider key or network marker
             </label>
             <div className="relative">
               <Input
@@ -137,7 +137,7 @@ function UpdatePaymentSourceDialog({
                 type={showApiKey ? 'text' : 'password'}
                 value={apiKey}
                 onChange={(e) => setApiKey(e.target.value)}
-                placeholder="Enter Blockfrost API key"
+                placeholder="Enter a key or network marker"
                 autoComplete="off"
                 spellCheck={false}
                 required
@@ -207,7 +207,7 @@ export default function PaymentSourcesPage() {
   const hasV2Source = v2Sources.length > 0;
   const hasLegacyOnly = hasLegacyOnlyPaymentSources(paymentSources);
   // "A V2 row exists" is not the same as "V2 works": a source with no selling
-  // wallet, no Blockfrost key or a retired contract would still have shown the
+  // wallet, no provider configuration or a retired contract would still have shown the
   // green "ready" banner. Readiness is the backend's call; the row count only
   // decides which copy to show while it is still incomplete.
   const {

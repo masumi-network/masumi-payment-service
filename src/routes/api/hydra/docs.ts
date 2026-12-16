@@ -2,7 +2,11 @@
 // withdrawal and consolidation docs in docs-withdraw.ts.
 import { registerHydraNodeFundingPaths } from './docs-node-funding';
 import { registerHydraWithdrawPaths } from './docs-withdraw';
+import { registerHydraSnapshotRoundPaths } from './docs-snapshot-round';
+import { registerHydraL2ReservationPaths } from './docs-l2-reservations';
+import { registerHydraHostPausePaths } from './docs-host-pause';
 import { successResponse, type SwaggerRegistrarContext } from '@/utils/generator/swagger-generator/shared';
+import { EXPECTED_MAX_TX_SIZE } from '@/lib/hydra/hydra/params-drift';
 import {
 	getHeadSchemaInput,
 	getHeadSchemaOutput,
@@ -15,7 +19,8 @@ import {
 	clearHeadErrorsSchemaInput,
 	clearHeadErrorsSchemaOutput,
 } from '@/routes/api/hydra/head';
-import { lifecycleInput, lifecycleOutput, commitInput, commitOutput } from '@/routes/api/hydra/head/lifecycle';
+import { lifecycleInput, lifecycleOutput } from '@/routes/api/hydra/head/lifecycle';
+import { commitInput, commitOutput } from '@/routes/api/hydra/head/commit';
 import { closeHeadInput } from '@/routes/api/hydra/head/settlement';
 import {
 	topupInput,
@@ -144,12 +149,13 @@ export function registerHydraPaths({ registry, apiKeyAuth }: SwaggerRegistrarCon
 		path: '/hydra/invite/redeem',
 		summary: 'Redeem a counterparty invite. (admin access required)',
 		description:
-			"Verifies the issuer's signature, provisions our own node, sends our material to the issuer's Exchange Plane and records the resulting relation and head. Spends a node and a peer port, and tells the counterparty we are ready, so it is deliberate rather than automatic.",
+			"Requires an expected issuer wallet address, verifies the invite signature, provisions our node, sends our material to the issuer's Exchange Plane and records the head. The address comparison checks the operator's claim, not how they obtained it. Redemption spends a node and a peer port.",
 		tags: TAG,
 		security: secured,
 		request: { body: jsonBody(redeemInviteSchemaInput, {}) },
 		responses: {
 			200: successResponse('Invite redeemed', redeemInviteSchemaOutput, {}),
+			400: { description: 'Expected issuer wallet address is missing or does not match the invite' },
 			409: { description: 'Wrong network, already redeemed, expired, or our own invite' },
 			502: { description: "The counterparty's exchange plane refused or could not be reached" },
 			...unauthorized,
@@ -161,13 +167,14 @@ export function registerHydraPaths({ registry, apiKeyAuth }: SwaggerRegistrarCon
 		path: '/hydra/invite',
 		summary: 'Revoke an unredeemed invite. (admin access required)',
 		description:
-			'Stops the Host honouring the nonce and releases the node and peer port it reserved. Refused once redeemed: by then the reservation is a running node with a peer, and removing that is closing a head.',
+			'Stops the Host honouring the nonce and releases the node and peer port it reserved. Refused once redeemed: by then the reservation is a running node with a peer, and removing that is closing a head. Set `discardRedemption` to cancel a redemption this service could not adopt; its node is removed unless a head here claims it.',
 		tags: TAG,
 		security: secured,
 		request: { body: jsonBody(deleteInviteSchemaInput, {}) },
 		responses: {
 			200: successResponse('Invite revoked', deleteInviteSchemaOutput, {}),
-			409: { description: 'Already redeemed, or not an invite we issued' },
+			409: { description: 'Already redeemed without discardRedemption, adopted meanwhile, or not an invite we issued' },
+			502: { description: 'Revoked here, but the Host refused to remove the node or forget the redemption' },
 			...unauthorized,
 		},
 	});
@@ -242,7 +249,7 @@ export function registerHydraPaths({ registry, apiKeyAuth }: SwaggerRegistrarCon
 		path: '/hydra/host/check',
 		summary: 'Probe a Hydra Host and record its capabilities. (admin access required)',
 		description:
-			'Asks the Host which hydra-node version, script catalogue and ledger parameters it runs, and records the answer. A failed probe marks the Host Unreachable, which stops new placements without disturbing the heads already on it.',
+			'Asks the Host which hydra-node version, script catalogue and ledger parameters it runs, and records the answer. A failed probe marks the Host Unreachable, which stops new placements without disturbing the heads already on it. Every check runs, and `lastHealthError` holds one failed check per line. A Host with no free node slots still passes: only a new placement needs a free slot.',
 		tags: TAG,
 		security: secured,
 		request: { body: jsonBody(checkHydraHostSchemaInput, undefined) },
@@ -327,7 +334,7 @@ export function registerHydraPaths({ registry, apiKeyAuth }: SwaggerRegistrarCon
 		path: '/hydra/head',
 		summary: 'Enable or disable a Hydra head. (admin access required)',
 		description:
-			'Enabling re-verifies the head/participants/InitTx on L1 before re-admitting it; disabling quarantines it (drops its InitTx admission).',
+			'Enabling re-verifies the head/participants/InitTx on L1 before re-admitting it. Disabling drops its InitTx admission. A Closed or FanoutPossible head cannot be disabled while contest monitoring is required.',
 		tags: TAG,
 		security: secured,
 		request: { body: jsonBody(updateHeadSchemaInput, { id: HEAD_ID, isEnabled: true }) },
@@ -335,6 +342,7 @@ export function registerHydraPaths({ registry, apiKeyAuth }: SwaggerRegistrarCon
 			200: successResponse('Hydra head updated', updateHeadSchemaOutput, { id: HEAD_ID }),
 			...unauthorized,
 			...notFound,
+			409: { description: 'The head is retired or requires contest monitoring' },
 			502: { description: 'On-chain verification failed' },
 			503: { description: 'Independent L1 evidence not yet available' },
 		},
@@ -357,7 +365,29 @@ export function registerHydraPaths({ registry, apiKeyAuth }: SwaggerRegistrarCon
 				200: successResponse(`Head ${action} result`, lifecycleOutput, { headId: HEAD_ID, status: 'Open' }),
 				...unauthorized,
 				...notFound,
-				409: { description: `Head is not in a state that permits ${action}` },
+				...(action === 'init'
+					? {
+							409: {
+								description:
+									'Head is disabled, is not Idle, has its Hydra Host paused, is opened by the counterparty, ' +
+									`or its L2 ledger parameters are invalid or unsafe for fanout on current L1 (maxTxSize above ${EXPECTED_MAX_TX_SIZE})`,
+							},
+							400: { description: 'Invalid input, or the head has no local participant' },
+							502: { description: 'The Hydra node could not be reached, or the InitTx could not be verified' },
+							503: {
+								description:
+									'The node is behind the chain and did not post Init, current L1 protocol parameters could not be read, ' +
+									'or independent L1 evidence is not available yet',
+							},
+							504: {
+								description:
+									'The node failed to post the InitTx, Init did not confirm in time, or its outcome waits on the node catching up',
+							},
+						}
+					: {
+							409: { description: `Head is not in a state that permits ${action}` },
+							503: { description: 'The node is behind the chain and did not post the fanout' },
+						}),
 			},
 		});
 	}
@@ -404,20 +434,38 @@ export function registerHydraPaths({ registry, apiKeyAuth }: SwaggerRegistrarCon
 		security: secured,
 		request: { body: jsonBody(topupInput, { headId: HEAD_ID, assetFilter: 'ada-only', exactAmount: '50000000' }) },
 		responses: {
-			// The endpoint answers as soon as the deposit is reserved; everything
-			// about its progress is read from GET /hydra/head/topup afterwards.
+			// The endpoint answers once the top-up has a row and its first L1
+			// transaction is signed; its progress is read from GET /hydra/head/topup.
 			200: successResponse('Top-up accepted', topupOutput, { headId: HEAD_ID, accepted: true }),
 			...unauthorized,
 			...notFound,
-			// Everything the deposit itself can get wrong is reported against the
-			// top-up row and the head's errors, because it is built and submitted
-			// after this answers. These three are decided before that.
-			400: { description: 'Head has no local participant, or `exactAmount` is below the minimum a UTxO can hold' },
-			409: { description: 'Head not open, disabled, not yet identified on chain, or its node is still catching up' },
-			502: { description: 'No live connection to the head' },
+			// What fails after the answer (the carve not confirming, the node
+			// refusing the deposit) is reported against the top-up row and the
+			// head's errors. These are decided before it.
+			400: {
+				description:
+					'Head has no local participant, `exactAmount` is below the minimum a UTxO can hold, the wallet holds less than `exactAmount` on L1, or no wallet UTxO matches the filter',
+			},
+			409: {
+				description:
+					'Head not open, disabled, closing, on a paused Hydra Host, not yet identified on chain, or its node is still catching up; the wallet is busy with another transaction; or an earlier top-up is still being prepared, pending, or confirmed but not yet absorbed',
+			},
+			500: {
+				description:
+					'Preparing the top-up failed for another reason, such as a payment source without an RPC provider or an L1 read that failed',
+			},
+			502: {
+				description:
+					'No live connection to the head, the head could not be verified on chain, or the first L1 transaction could not be built',
+			},
+			503: { description: "The Hydra Host has not recently confirmed the node's chain state; retry shortly" },
+			504: { description: 'The node did not answer while the deposit was drafted. Nothing was submitted on L1' },
 		},
 	});
 	registerHydraWithdrawPaths({ registry, apiKeyAuth });
+	registerHydraSnapshotRoundPaths({ registry, apiKeyAuth });
+	registerHydraL2ReservationPaths({ registry, apiKeyAuth });
+	registerHydraHostPausePaths({ registry, apiKeyAuth });
 	registry.registerPath({
 		method: 'get',
 		path: '/hydra/head/balance',
@@ -435,7 +483,11 @@ export function registerHydraPaths({ registry, apiKeyAuth }: SwaggerRegistrarCon
 				utxoCount: 1,
 				unbackedLovelace: '0',
 				hasUnbackedUtxos: false,
+				l2MintedUtxoCount: 0,
+				l2MintedLovelace: '0',
+				l2MintChecked: true,
 				balance: [{ unit: '', quantity: '10000000' }],
+				spendableBalance: [{ unit: '', quantity: '10000000' }],
 			}),
 			...unauthorized,
 			404: { description: 'Hydra head or its local participant wallet not found' },
@@ -476,7 +528,7 @@ export function registerHydraPaths({ registry, apiKeyAuth }: SwaggerRegistrarCon
 		path: '/hydra/head/topup/recover',
 		summary: 'Recover a deposit the head never absorbed. (admin access required)',
 		description:
-			'A hydra-node only considers a deposit while it is inside its window, so a deposit can confirm on L1 and never reach the head. This asks the node to return it to the wallet it came from; it is refused before the deposit deadline has passed.',
+			'A hydra-node only considers a deposit while it is inside its window, so a deposit can confirm on L1 and never reach the head. This asks the node to return it to the wallet it came from; it is refused before the deposit deadline has passed. After a prior attempt, the operator must inspect wallet, L1, and mempool and set acknowledgePendingRecoveryRisk. The server checks fresh L1 and node state, but cannot prove the earlier recovery is absent from the mempool.',
 		tags: TAG,
 		security: secured,
 		request: { body: jsonBody(recoverTopupInput, { topupId: 'cuid_v2_auto_generated' }) },
@@ -525,7 +577,7 @@ export function registerHydraPaths({ registry, apiKeyAuth }: SwaggerRegistrarCon
 		path: '/hydra/head/errors',
 		summary: 'Clear the recorded errors for a head. (admin access required)',
 		description:
-			'Acknowledges the errors recorded against a head. It changes nothing about the head itself — it only clears what the operator has already read.',
+			'Acknowledges diagnostic errors recorded against a head. Close nonexecution proof rows remain while recovery needs them, then the reaper removes them. The head status and close admission do not change.',
 		tags: TAG,
 		security: secured,
 		// Body, not query: `src/app.ts` sets `delete: ['body', 'params']`, so a
@@ -560,7 +612,7 @@ export function registerHydraPaths({ registry, apiKeyAuth }: SwaggerRegistrarCon
 		path: '/hydra/low-balance',
 		summary: 'Create or update a Hydra in-head low-balance rule. (admin access required)',
 		description:
-			"Upserts a rule (keyed by participant + asset) that alerts when the participant's own in-head balance for the asset falls below the threshold, and optionally auto-tops-up from its assigned funding wallet.",
+			"Upserts a rule (keyed by participant + asset) that alerts when the participant's own spendable in-head balance for the asset falls below the threshold, and optionally auto-tops-up from its assigned funding wallet.",
 		tags: TAG,
 		security: secured,
 		request: {

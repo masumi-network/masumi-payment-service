@@ -14,9 +14,13 @@ import { decrypt, encrypt } from '@/utils/security/encryption';
 import { assertUsableHydraAuthToken } from '@/lib/hydra/hydra/auth';
 import { validateHydraHttpUrl } from '@/lib/hydra/hydra/node-url';
 import { getOwnString, isPlainObject } from '@masumi/payment-core/object-properties';
-import { fetchHostCapabilities, type HostCapabilities } from './client';
+import { fetchHostCapabilities, truncateError, type HostCapabilities } from './client';
 import { expectedHostCapabilitiesForNetwork } from './compatibility';
-import { assertHostCompatible } from './placement';
+import { assertHostDestinationAllowed } from './destination';
+import { listHostIncompatibilities, oneLine } from './placement';
+import { describeRelease, type DescribedRelease } from '@/services/release/release-info';
+import { getHydraConnectionManager } from '@/services/hydra-connection-manager/hydra-connection-manager.service';
+import { getHydraHostPauseState, HOST_LEASE_WAIT_MS, withHostPauseLease } from './pause';
 
 /** Shape returned to operators. Deliberately excludes both tokens. */
 export type PublicHydraHost = {
@@ -30,12 +34,16 @@ export type PublicHydraHost = {
 	publicPeerHost: string;
 	hasAdminToken: boolean;
 	hydraVersion: string | null;
+	/** Project release of the Host image, as of the last probe. */
+	release: DescribedRelease;
 	scriptCatalogueHash: string | null;
 	ledgerParamsHash: string | null;
 	status: HydraHostStatus;
 	lastHealthAt: string | null;
 	lastHealthError: string | null;
 	participantCount: number;
+	/** Set while an operator has paused the Host for maintenance. */
+	pausedAt: string | null;
 };
 
 type HostRow = {
@@ -49,11 +57,14 @@ type HostRow = {
 	publicPeerHost: string;
 	encryptedAdminToken: string | null;
 	hydraVersion: string | null;
+	releaseVersion: string | null;
+	releaseCommit: string | null;
 	scriptCatalogueHash: string | null;
 	ledgerParamsHash: string | null;
 	status: HydraHostStatus;
 	lastHealthAt: Date | null;
 	lastHealthError: string | null;
+	pausedAt: Date | null;
 	_count: { Participants: number };
 };
 
@@ -71,12 +82,14 @@ export function toPublicHydraHost(row: HostRow): PublicHydraHost {
 		// can be provisioned on, not what the credential is.
 		hasAdminToken: row.encryptedAdminToken !== null,
 		hydraVersion: row.hydraVersion,
+		release: describeRelease({ version: row.releaseVersion, commit: row.releaseCommit }),
 		scriptCatalogueHash: row.scriptCatalogueHash,
 		ledgerParamsHash: row.ledgerParamsHash,
 		status: row.status,
 		lastHealthAt: row.lastHealthAt?.toISOString() ?? null,
 		lastHealthError: row.lastHealthError,
 		participantCount: row._count.Participants,
+		pausedAt: row.pausedAt?.toISOString() ?? null,
 	};
 }
 
@@ -93,11 +106,6 @@ export function nextHostStatus(current: HydraHostStatus, probeSucceeded: boolean
 		return current;
 	}
 	return probeSucceeded ? HydraHostStatus.Active : HydraHostStatus.Unreachable;
-}
-
-/** Truncate for storage, marking that it was cut so it does not read as complete. */
-function truncateError(message: string, limit = 500): string {
-	return message.length <= limit ? message : `${message.slice(0, limit - 1)}\u2026`;
 }
 
 /** A control-plane URL must be an absolute https/http origin with no credentials. */
@@ -188,6 +196,43 @@ export function normalizeHostToken(token: string, field: string): string {
 	return trimmed;
 }
 
+/**
+ * A Host without its own user token runs on the admin token. Over HTTP that
+ * sends the fleet credential in cleartext on every node call.
+ */
+function warnAdminTokenAsRuntimeTokenOverHttp(name: string, baseUrl: string): void {
+	logger.warn(
+		`hydra: ${name} at ${baseUrl} uses its admin token for runtime calls over HTTP; every node call sends the fleet credential in cleartext. Set a separate userToken to limit the exposure`,
+	);
+}
+
+/**
+ * Whether the runtime slot will hold the admin token after this update. When
+ * the admin slot is cleared, the old admin token still works on the Host, so
+ * compare against it. Read before the write: a slot that cannot be decrypted
+ * skips the warning rather than failing an update that already committed.
+ */
+export function willRunOnAdminToken(
+	existing: { encryptedUserToken: string; encryptedAdminToken: string | null },
+	input: { userToken?: string; adminToken?: string | null },
+): boolean {
+	try {
+		const runtimeToken =
+			input.userToken === undefined
+				? decrypt(existing.encryptedUserToken)
+				: normalizeHostToken(input.userToken, 'userToken');
+		const adminToken =
+			typeof input.adminToken === 'string'
+				? normalizeHostToken(input.adminToken, 'adminToken')
+				: existing.encryptedAdminToken === null
+					? null
+					: decrypt(existing.encryptedAdminToken);
+		return runtimeToken === adminToken;
+	} catch {
+		return false;
+	}
+}
+
 function validateToken(token: string, field: string): string {
 	return encrypt(normalizeHostToken(token, field));
 }
@@ -220,6 +265,7 @@ export async function registerHydraHost(input: {
 	adminToken: string;
 }): Promise<PublicHydraHost> {
 	const baseUrl = normalizeHostBaseUrl(input.baseUrl, input.allowInsecureHttp);
+	await assertHostDestinationAllowed(baseUrl);
 	const allowInsecureHttp = new URL(baseUrl).protocol === 'http:' && input.allowInsecureHttp;
 	if (allowInsecureHttp) {
 		logger.warn(
@@ -229,10 +275,18 @@ export async function registerHydraHost(input: {
 	// The admin token satisfies every runtime call too, so a Host registered with
 	// only an admin token works completely. Storing it in both slots keeps the
 	// runtime path unchanged and leaves room to rotate a lower-privilege token in
-	// later without a migration.
+	// later without a migration. This is an accepted risk: the runtime path then
+	// carries the fleet credential (docs/security.md, Accepted Risks).
 	const encryptedAdminToken = validateToken(input.adminToken, 'adminToken');
 	const encryptedUserToken =
 		input.userToken === undefined ? encryptedAdminToken : validateToken(input.userToken, 'userToken');
+	if (
+		allowInsecureHttp &&
+		(input.userToken === undefined ||
+			normalizeHostToken(input.userToken, 'userToken') === normalizeHostToken(input.adminToken, 'adminToken'))
+	) {
+		warnAdminTokenAsRuntimeTokenOverHttp(input.name, baseUrl);
+	}
 
 	// Rely on the unique index rather than a read-then-write check: two
 	// concurrent registrations would both pass a pre-check, and the caller
@@ -289,30 +343,115 @@ export async function updateHydraHost(
 	if (input.allowInsecureHttp === true) {
 		normalizeHostBaseUrl(existing.baseUrl, true);
 	}
-
-	const updated = await prisma.hydraHost.update({
-		where: { id },
-		data: {
-			...(input.name === undefined ? {} : { name: input.name }),
-			...(input.status === undefined ? {} : { status: input.status }),
-			...(input.allowInsecureHttp === undefined
-				? {}
-				: {
-						allowInsecureHttp: new URL(existing.baseUrl).protocol === 'http:' && input.allowInsecureHttp,
-					}),
-			...(input.userToken === undefined ? {} : { encryptedUserToken: validateToken(input.userToken, 'userToken') }),
-			...(input.adminToken === undefined
-				? {}
-				: { encryptedAdminToken: input.adminToken === null ? null : validateToken(input.adminToken, 'adminToken') }),
+	const runsOnAdminToken = willRunOnAdminToken(existing, input);
+	const updateAndDisconnect = async (leaseUntil?: Date): Promise<PublicHydraHost> => {
+		// Read under the lease. A redemption may have linked a participant after
+		// the first Host read, while a provisioning call was still in progress.
+		const participants =
+			input.userToken === undefined
+				? []
+				: await prisma.hydraLocalParticipant.findMany({
+						where: { hydraHostId: id },
+						select: {
+							hydraHeadId: true,
+							HydraHead: { select: { isEnabled: true, reconciliationCompletedAt: true } },
+						},
+					});
+		// The write is fenced on the pause this rotation checks. Read it under the
+		// lease, not before the wait: a Resume and a new pause in between would
+		// otherwise refuse a valid rotation.
+		const pauseFence =
+			participants.length === 0
+				? null
+				: await prisma.hydraHost.findUnique({
+						where: { id },
+						select: { pausedAt: true, pauseStopRequestedAt: true },
+					});
+		if (participants.length > 0) {
+			const pendingUserToken = normalizeHostToken(input.userToken ?? '', 'userToken');
+			const pause = await getHydraHostPauseState(id, pendingUserToken);
+			if (pause.phase !== 'Paused') {
+				throw createHttpError(
+					409,
+					'pause the Host and wait for every node to report Stopped before rotating its user token',
+				);
+			}
+			// Close every session while the old secret is still durable. A status
+			// flush can fail before the socket closes; in that case the operator can
+			// retry without leaving a saved new secret and a live old session.
+			const manager = getHydraConnectionManager();
+			const results = await Promise.allSettled(
+				participants.map(async ({ hydraHeadId, HydraHead }) => {
+					if (hydraHeadId !== null && HydraHead?.isEnabled && HydraHead.reconciliationCompletedAt === null) {
+						await manager.queueDisconnect(hydraHeadId);
+					}
+				}),
+			);
+			const failed = results.filter((result) => result.status === 'rejected');
+			if (failed.length > 0) {
+				logger.warn('[HydraHost] Some head sessions could not disconnect before token rotation', {
+					hydraHostId: id,
+					failed: failed.map((result) =>
+						result.status === 'rejected' && result.reason instanceof Error ? result.reason.message : 'Unknown error',
+					),
+				});
+				throw createHttpError(503, 'Host token was not saved because some old head sessions could not be closed');
+			}
+		}
+		const updated = await prisma.hydraHost
+			.update({
+				where: {
+					id,
+					...(leaseUntil === undefined ? {} : { pauseLeaseUntil: leaseUntil }),
+					...(pauseFence === null
+						? {}
+						: { pausedAt: pauseFence.pausedAt, pauseStopRequestedAt: pauseFence.pauseStopRequestedAt }),
+				},
+				data: {
+					...(input.name === undefined ? {} : { name: input.name }),
+					...(input.status === undefined ? {} : { status: input.status }),
+					...(input.allowInsecureHttp === undefined
+						? {}
+						: {
+								allowInsecureHttp: new URL(existing.baseUrl).protocol === 'http:' && input.allowInsecureHttp,
+							}),
+					...(input.userToken === undefined ? {} : { encryptedUserToken: validateToken(input.userToken, 'userToken') }),
+					...(input.adminToken === undefined
+						? {}
+						: {
+								encryptedAdminToken: input.adminToken === null ? null : validateToken(input.adminToken, 'adminToken'),
+							}),
+				},
+				include: { _count: { select: { Participants: true } } },
+			})
+			.catch((error: unknown) => {
+				if (leaseUntil !== undefined && isPlainObject(error) && getOwnString(error, 'code') === 'P2025') {
+					throw createHttpError(409, 'Host pause or lease changed during token rotation; pause it and retry');
+				}
+				throw error;
+			});
+		if (input.allowInsecureHttp === true && updated.allowInsecureHttp) {
+			logger.warn(
+				`hydra: HTTP explicitly enabled for ${updated.name} at ${updated.baseUrl}; bearer tokens are not transport-encrypted`,
+			);
+		}
+		if (updated.allowInsecureHttp && runsOnAdminToken) {
+			warnAdminTokenAsRuntimeTokenOverHttp(updated.name, updated.baseUrl);
+		}
+		return toPublicHydraHost(updated);
+	};
+	if (input.userToken === undefined) return updateAndDisconnect();
+	let result: PublicHydraHost | null = null;
+	const acted = await withHostPauseLease(
+		id,
+		async (leaseUntil) => {
+			result = await updateAndDisconnect(leaseUntil);
 		},
-		include: { _count: { select: { Participants: true } } },
-	});
-	if (input.allowInsecureHttp === true && updated.allowInsecureHttp) {
-		logger.warn(
-			`hydra: HTTP explicitly enabled for ${updated.name} at ${updated.baseUrl}; bearer tokens are not transport-encrypted`,
-		);
-	}
-	return toPublicHydraHost(updated);
+		HOST_LEASE_WAIT_MS,
+	);
+	if (!acted) throw createHttpError(409, 'another Host pause action is running; retry the token update shortly');
+	if (result === null) throw createHttpError(503, 'Host token update did not complete');
+	return result;
 }
 
 export async function deleteHydraHost(id: string): Promise<void> {
@@ -400,20 +539,29 @@ export async function refreshHydraHostCapabilities(id: string): Promise<PublicHy
 		return toPublicHydraHost(
 			await recordHostProbe(id, false, {
 				lastHealthAt: new Date(),
-				lastHealthError: truncateError((error as Error).message),
+				// One line: the admin UI reads each line as a separate problem.
+				lastHealthError: truncateError(oneLine((error as Error).message)),
 			}),
 		);
 	}
 
+	// One problem per line, so the admin UI can list them. Free node slots are
+	// not checked here: a full Host is healthy, and only a new placement needs room.
 	let compatibilityError: string | null = null;
 	try {
-		assertHostCompatible(capabilities, expectedHostCapabilitiesForNetwork(host.network));
+		const problems = listHostIncompatibilities(capabilities, expectedHostCapabilitiesForNetwork(host.network));
+		// Each problem is cut on its own, so one long Host error cannot push out the rest.
+		compatibilityError = problems.length === 0 ? null : problems.map((problem) => truncateError(problem)).join('\n');
 	} catch (error) {
-		compatibilityError = (error as Error).message;
+		compatibilityError = truncateError(oneLine((error as Error).message));
 	}
 
 	const updated = await recordHostProbe(id, compatibilityError === null, {
 		hydraVersion: capabilities.hydraVersion || null,
+		// Written even when null: a Host rolled back to an image that predates
+		// reporting its release must not keep showing the newer one.
+		releaseVersion: capabilities.release.version,
+		releaseCommit: capabilities.release.commit,
 		// Kept only when the Host reports one, so a probe against an older
 		// Host does not erase a value a newer one already supplied.
 		...(capabilities.exchangePort === null ? {} : { exchangePort: capabilities.exchangePort }),
@@ -424,7 +572,7 @@ export async function refreshHydraHostCapabilities(id: string): Promise<PublicHy
 		// itself.
 		ledgerParamsHash: capabilities.ledgerParamsHash,
 		lastHealthAt: new Date(),
-		lastHealthError: compatibilityError === null ? null : truncateError(compatibilityError),
+		lastHealthError: compatibilityError,
 	});
 	return toPublicHydraHost(updated);
 }
@@ -441,7 +589,13 @@ export async function refreshHydraHostCapabilities(id: string): Promise<PublicHy
  */
 async function recordHostProbe(id: string, probeSucceeded: boolean, data: Omit<Prisma.HydraHostUpdateInput, 'status'>) {
 	return await prisma.$transaction(async (tx) => {
-		const current = await tx.hydraHost.findUniqueOrThrow({ where: { id }, select: { status: true } });
+		// Lock the status read against an operator PATCH. A plain read can see Active,
+		// then overwrite a concurrent Disabled or Draining update with Active.
+		const rows = await tx.$queryRaw<Array<{ status: HydraHostStatus }>>(
+			Prisma.sql`SELECT "status" FROM "HydraHost" WHERE "id" = ${id} FOR UPDATE`,
+		);
+		const current = rows[0];
+		if (!current) throw createHttpError(404, 'hydra host not found');
 		return await tx.hydraHost.update({
 			where: { id },
 			data: { ...data, status: nextHostStatus(current.status, probeSucceeded) },

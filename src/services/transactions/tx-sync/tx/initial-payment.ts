@@ -11,7 +11,11 @@ import {
 	TransactionStatus,
 	WalletType,
 } from '@/generated/prisma/client';
-import { checkPaymentAmountsMatch, ExtractOnChainTransactionDataOutput } from '@/services/transactions/tx-sync/util';
+import {
+	canonicalPaymentUnit,
+	checkPaymentAmountsMatch,
+	ExtractOnChainTransactionDataOutput,
+} from '@/services/transactions/tx-sync/util';
 import { DecodedV1ContractDatum } from '@/utils/converter/string-datum-convert';
 import { CONSTANTS } from '@masumi/payment-core/config';
 import { TransactionMetadata } from '@/services/transactions/tx-sync/blockchain';
@@ -23,6 +27,7 @@ import { TxSyncBeforeWrite } from '../quarantine/fenced-write';
 import { canL1ObservationOwnPaymentRequest } from '@/utils/logic/force-layer';
 import type { UpdateTransactionInput } from './types';
 import { nullableStringEquals } from './datum-verification';
+import { didTimeoutReplacePlainPaymentWait, isUnobservedLockTimeout } from '@/utils/logic/unobserved-lock-timeout';
 
 export async function updateInitialPaymentTransaction(
 	decodedNewContract: DecodedV1ContractDatum,
@@ -48,13 +53,12 @@ export async function updateInitialPaymentTransaction(
 							blockchainIdentifier: decodedNewContract.blockchainIdentifier,
 							paymentSourceId: paymentContract.id,
 							BuyerWallet: null,
-							NextAction: {
-								requestedAction: PaymentAction.WaitingForExternalAction,
-							},
 						},
 						include: {
 							RequestedFunds: true,
 							BuyerWallet: true,
+							NextAction: true,
+							TransactionHistory: { select: { txHash: true } },
 							SmartContractWallet: { where: { deletedAt: null } },
 							CurrentTransaction: {
 								include: { BlocksWallet: true },
@@ -63,6 +67,18 @@ export async function updateInitialPaymentTransaction(
 					});
 					if (dbEntry == null) {
 						//transaction is not registered with us or duplicated (therefore invalid)
+						return;
+					}
+					// A timeout recovers only when it replaced a plain wait for the buyer:
+					// the timeout writer also parks rows that already needed manual action,
+					// and restoring those would hide their error. Same rule as the Hydra sync.
+					if (
+						dbEntry.NextAction.requestedAction !== PaymentAction.WaitingForExternalAction &&
+						!(
+							isUnobservedLockTimeout(dbEntry, OnChainState.FundsLocked) &&
+							(await didTimeoutReplacePlainPaymentWait(prisma, dbEntry.id))
+						)
+					) {
 						return;
 					}
 					if (!canL1ObservationOwnPaymentRequest(dbEntry)) {
@@ -288,9 +304,13 @@ export async function updateInitialPaymentTransaction(
 						newState = OnChainState.FundsOrDatumInvalid;
 						errorNote.push(errorMessage);
 					}
-					const paymentCountMatches =
-						dbEntry.RequestedFunds.filter((x) => x.unit != '').length ==
-						output.amount.filter((x) => x.unit != '').length;
+					const requestedTokenUnits = new Set(
+						dbEntry.RequestedFunds.map((x) => canonicalPaymentUnit(x.unit)).filter((unit) => unit !== ''),
+					);
+					const lockedTokenUnits = new Set(
+						output.amount.map((x) => canonicalPaymentUnit(x.unit)).filter((unit) => unit !== ''),
+					);
+					const paymentCountMatches = requestedTokenUnits.size === lockedTokenUnits.size;
 					if (paymentCountMatches == false) {
 						const errorMessage = 'Token counts do not match. This likely is a spoofing attempt.';
 						logger.warn(errorMessage, {
