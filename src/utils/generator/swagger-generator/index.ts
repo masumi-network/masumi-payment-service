@@ -19,6 +19,9 @@ import { registerHydraHeadChainCheckPath } from '@/routes/api/hydra/docs-head-ch
 import { registerHydraHeadRetirePath } from '@/routes/api/hydra/docs-head-retire';
 import { registerHydraHeadPartialFanoutPath } from '@/routes/api/hydra/docs-head-partial-fanout';
 import { registerRailReadinessPaths } from '@/routes/api/rail-readiness/docs';
+import { registerExchainPaths } from '@/routes/api/exchain/docs';
+import { registerGuardedWalletPaths } from '@/routes/api/wallet/guarded/docs';
+import { registerGuardedHydraPaths } from '@/routes/api/wallet/guarded/hydra/docs';
 import { registerTxSyncQuarantinePaths } from '@/routes/api/tx-sync-quarantine/docs';
 import { registerRequestRepairPaths } from '@/routes/api/request-repair/docs';
 import { registerReportPaths } from '@/routes/api/reports/docs';
@@ -54,6 +57,9 @@ export function generateOpenAPI() {
 	registerHydraHeadRetirePath({ registry, apiKeyAuth });
 	registerHydraHeadPartialFanoutPath({ registry, apiKeyAuth });
 	registerRailReadinessPaths({ registry, apiKeyAuth });
+	registerExchainPaths({ registry, apiKeyAuth });
+	registerGuardedWalletPaths({ registry, apiKeyAuth });
+	registerGuardedHydraPaths({ registry, apiKeyAuth });
 	registerTxSyncQuarantinePaths({ registry, apiKeyAuth });
 	registerRequestRepairPaths({ registry, apiKeyAuth });
 	registerReportPaths({ registry, apiKeyAuth });

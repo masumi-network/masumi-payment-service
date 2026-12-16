@@ -33,6 +33,7 @@ jest.unstable_mockModule('@masumi/payment-core/db', () => ({
 		hydraHeadInvite: { findUnique: mockInviteFindUnique, findFirst: mockInviteFindFirst, create: jest.fn() },
 		hydraHost: { findMany: mockHostFindMany },
 		hydraLocalParticipant: { findFirst: jest.fn(), create: jest.fn() },
+		guardedWallet: { findUnique: jest.fn(async () => null) },
 	},
 }));
 

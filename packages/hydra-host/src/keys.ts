@@ -21,6 +21,7 @@
  */
 
 import { createPrivateKey, createPublicKey, randomBytes } from 'node:crypto';
+import { getOwnValue, isPlainObject } from './registry/json.js';
 
 /** CBOR byte-string header for a 32-byte payload, as used by Cardano envelopes. */
 const CBOR_BYTES32_PREFIX = '5820';
@@ -92,6 +93,40 @@ function keyPairFromSeed(
 export function generateHydraKeyPair(seed: Buffer = randomBytes(ED25519_SEED_BYTES)): KeyPair {
 	assertSeed(seed);
 	return keyPairFromSeed(seed, 'HydraSigningKey_ed25519', 'HydraVerificationKey_ed25519', '', '');
+}
+
+/**
+ * Rebuild a Hydra L2 key pair from an existing signing key (either a Cardano
+ * `HydraSigningKey_ed25519` text envelope JSON string, a `5820`-prefixed
+ * 32-byte CBOR hex string, or a raw 32-byte hex seed).
+ */
+export function hydraKeyPairFromSigningKey(input: string): KeyPair {
+	let raw = input.trim();
+	if (raw.startsWith('{')) {
+		let parsed: unknown;
+		try {
+			parsed = JSON.parse(raw);
+		} catch {
+			throw new KeyGenerationError('hydraSigningKey text envelope is invalid JSON');
+		}
+		if (!isPlainObject(parsed)) {
+			throw new KeyGenerationError('hydraSigningKey text envelope must be an object');
+		}
+		const envelopeType = getOwnValue(parsed, 'type');
+		if (typeof envelopeType === 'string' && !/SigningKey/i.test(envelopeType)) {
+			throw new KeyGenerationError('hydraSigningKey text envelope has the wrong key type');
+		}
+		const cborHex = getOwnValue(parsed, 'cborHex');
+		if (typeof cborHex !== 'string') {
+			throw new KeyGenerationError('hydraSigningKey text envelope omitted cborHex');
+		}
+		raw = cborHex.trim();
+	}
+	if (/^[0-9a-fA-F]{64}$/.test(raw)) raw = `${CBOR_BYTES32_PREFIX}${raw}`;
+	if (!/^5820[0-9a-fA-F]{64}$/.test(raw)) {
+		throw new KeyGenerationError('hydraSigningKey must contain a 32-byte Ed25519 signing seed');
+	}
+	return generateHydraKeyPair(Buffer.from(raw.slice(CBOR_BYTES32_PREFIX.length), 'hex'));
 }
 
 /** Node Cardano payment key pair, as produced by `cardano-cli address key-gen`. */

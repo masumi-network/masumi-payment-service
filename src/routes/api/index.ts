@@ -103,6 +103,21 @@ import {
 } from './fund-wallet';
 import { getFundDistributionEndpointGet, triggerFundDistributionEndpointPost } from './fund-distribution';
 import { railReadinessEndpointGet } from './rail-readiness';
+import { exchainReadTokenEndpointPost } from './exchain';
+import {
+	deleteGuardedWalletEndpointDelete,
+	getGuardedWalletEndpointGet,
+	postGuardedPolicyEndpointPost,
+	postGuardedWalletEndpointPost,
+} from './wallet/guarded';
+import {
+	getGuardedHydraEndpointGet,
+	postGuardedHydraDepositEndpointPost,
+	postGuardedHydraDepositSubmitEndpointPost,
+	postGuardedHydraDepositRecoverEndpointPost,
+	postGuardedHydraWithdrawEndpointPost,
+	postGuardedHydraWithdrawSubmitEndpointPost,
+} from './wallet/guarded/hydra';
 import {
 	swapTokensEndpointPost,
 	getSwapConfirmEndpointGet,
@@ -382,6 +397,24 @@ export const apiRouter: Routing = {
 			},
 			// A transfer back to itself that merges the wallet's UTxOs.
 			consolidate: { post: postWalletConsolidateEndpointPost },
+			guarded: {
+				get: getGuardedWalletEndpointGet,
+				post: postGuardedWalletEndpointPost,
+				delete: deleteGuardedWalletEndpointDelete,
+				policy: { post: postGuardedPolicyEndpointPost },
+				hydra: {
+					get: getGuardedHydraEndpointGet,
+					deposit: {
+						post: postGuardedHydraDepositEndpointPost,
+						submit: { post: postGuardedHydraDepositSubmitEndpointPost },
+						recover: { post: postGuardedHydraDepositRecoverEndpointPost },
+					},
+					withdraw: {
+						post: postGuardedHydraWithdrawEndpointPost,
+						submit: { post: postGuardedHydraWithdrawSubmitEndpointPost },
+					},
+				},
+			},
 		},
 		'payment-source-extended': {
 			get: paymentSourceExtendedEndpointGet,
@@ -660,6 +693,11 @@ export const apiRouter: Routing = {
 		},
 		'rail-readiness': {
 			get: railReadinessEndpointGet,
+		},
+		exchain: {
+			'read-token': {
+				post: exchainReadTokenEndpointPost,
+			},
 		},
 		reports: {
 			facets: {
