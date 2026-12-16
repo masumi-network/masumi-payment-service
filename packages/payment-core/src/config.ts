@@ -315,7 +315,6 @@ function parseExchainWalletId(rawValue: string | undefined): string | null {
 	}
 	return value;
 }
-
 export const CONFIG = {
 	PORT: process.env.PORT ?? '3001',
 	DATABASE_URL: process.env.DATABASE_URL,
@@ -362,8 +361,7 @@ export const CONFIG = {
 	// Node-scoped bearer token for Exchain's API. Backend only: it must never reach a browser.
 	EXCHAIN_NODE_TOKEN: process.env.EXCHAIN_COSIGN_API_KEY?.trim() || null,
 	EXCHAIN_WALLET_ID: parseExchainWalletId(process.env.EXCHAIN_WALLET_ID),
-	// Co-sign service for guarded wallets. The batch job never spends a guarded
-	// wallet without it, so an unset URL leaves guarded purchases queued.
+	// Co-sign service for guarded wallets (Cardano L1/Hydra and EVM x402).
 	EXCHAIN_COSIGN_URL: parseExchainDashboardOrigin('EXCHAIN_COSIGN_URL', process.env.EXCHAIN_COSIGN_URL),
 	EXCHAIN_NODE_ID: process.env.EXCHAIN_NODE_ID?.trim() || null,
 	EXCHAIN_ORG_ID: process.env.EXCHAIN_ORG_ID?.trim() || null,

@@ -3016,7 +3016,24 @@ export type X402Wallet = {
     createdById: string | null;
     createdAt: Date;
     updatedAt: Date;
+    guardedWallet?: X402GuardedWallet;
 };
+
+export type X402GuardedWallet = {
+    id: string;
+    createdAt: Date;
+    updatedAt: Date;
+    evmWalletId: string;
+    exchainWalletId: string;
+    safeAddress: string;
+    ownerAddress: string;
+    owners: Array<string>;
+    shadow: boolean;
+    governedAssets: Array<string>;
+    constitutionId: string;
+    mandateEnglish: string;
+    saltNonce: string | null;
+} | null;
 
 export type X402WalletCreated = X402Wallet & {
     /**
@@ -3108,6 +3125,53 @@ export type X402LowBalanceRule = {
     lastAlertedAt: Date | null;
     createdAt: Date;
     updatedAt: Date;
+};
+
+export type X402ExchainSigners = {
+    network: 'preprod' | 'mainnet';
+    chainId: number;
+    chainIds?: Array<number>;
+    signers: Array<{
+        address: string;
+        member?: string;
+        pcr0?: string;
+    }>;
+    safe: {
+        version: string;
+        singleton: string;
+        proxyFactory: string;
+        fallbackHandler: string;
+        multiSendCallOnly: string;
+        permit2: string;
+    };
+};
+
+export type X402GuardedFees = {
+    walletId: string;
+    charged: boolean;
+    bps: number;
+    settleAt: string;
+    payTo?: string;
+    accrued: string;
+    pending: string;
+    paid: string;
+    due: string;
+    settlements: Array<{
+        nonce: string;
+        amount: string;
+        validBefore?: number;
+        safeTxHash?: string;
+        status: 'pending' | 'paid' | 'void';
+    }>;
+    assets?: Array<{
+        asset: string;
+        symbol: string;
+        decimals: number;
+        accrued: string;
+        pending: string;
+        paid: string;
+        due: string;
+    }>;
 };
 
 export type FundWalletList = {
@@ -13383,6 +13447,349 @@ export type PostX402AnalyticsResponses = {
 };
 
 export type PostX402AnalyticsResponse = PostX402AnalyticsResponses[keyof PostX402AnalyticsResponses];
+
+export type GetX402ExchainSignersData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/x402/exchain/signers';
+};
+
+export type GetX402ExchainSignersResponses = {
+    /**
+     * Exchain x402 signers and Safe configuration
+     */
+    200: {
+        status: 'success';
+        data: X402ExchainSigners;
+    };
+};
+
+export type GetX402ExchainSignersResponse = GetX402ExchainSignersResponses[keyof GetX402ExchainSignersResponses];
+
+export type DeleteX402WalletsGuardedData = {
+    /**
+     * Wallet id to detach
+     */
+    body?: {
+        /**
+         * Managed EVM Purchasing wallet id
+         */
+        evmWalletId: string;
+    };
+    path?: never;
+    query?: never;
+    url: '/x402/wallets/guarded';
+};
+
+export type DeleteX402WalletsGuardedResponses = {
+    /**
+     * Guarded Safe detached
+     */
+    200: {
+        status: 'success';
+        data: {
+            evmWalletId: string;
+        };
+    };
+};
+
+export type DeleteX402WalletsGuardedResponse = DeleteX402WalletsGuardedResponses[keyof DeleteX402WalletsGuardedResponses];
+
+export type GetX402WalletsGuardedData = {
+    body?: never;
+    path?: never;
+    query: {
+        /**
+         * Managed EVM Purchasing wallet id
+         */
+        evmWalletId: string;
+    };
+    url: '/x402/wallets/guarded';
+};
+
+export type GetX402WalletsGuardedResponses = {
+    /**
+     * Guarded x402 wallet configuration
+     */
+    200: {
+        status: 'success';
+        data: {
+            guardedWallet: X402GuardedWallet;
+        };
+    };
+};
+
+export type GetX402WalletsGuardedResponse = GetX402WalletsGuardedResponses[keyof GetX402WalletsGuardedResponses];
+
+export type PostX402WalletsGuardedData = {
+    /**
+     * Exchain x402 Safe registration parameters
+     */
+    body?: {
+        /**
+         * Managed EVM Purchasing wallet id to guard
+         */
+        evmWalletId: string;
+        /**
+         * Owner module address (never a Safe owner; can exit without Exchain)
+         */
+        ownerAddress: string;
+        /**
+         * Expected Safe v1.4.1 CREATE2 address
+         */
+        walletAddress?: string;
+        /**
+         * Journal decisions on the agent EOA without Safe co-signing
+         */
+        shadow?: boolean;
+        /**
+         * Permit2 approval cap for each governed asset
+         */
+        permit2Cap?: string;
+        treasurySafe?: string;
+        sellers?: Array<{
+            domain: string;
+            keys?: Array<string>;
+        }>;
+        unsignedSellers?: 'refuse' | {
+            allowUnder: string;
+        };
+        /**
+         * EIP-191 signature by ownerAddress over the consent message returned by owner_signature_required
+         */
+        ownerSignature?: string;
+        /**
+         * Optional 32-byte CREATE2 salt nonce
+         */
+        saltNonce?: string;
+        governedAsset?: {
+            id: string;
+            decimals: 6;
+        };
+        constitution?: {
+            params: {
+                /**
+                 * Maximum single payment amount in minor units
+                 */
+                perTxCap: string;
+                /**
+                 * Rolling 24h outflow limit in minor units
+                 */
+                daily: string;
+                /**
+                 * Rolling 24h per-counterparty limit in minor units
+                 */
+                perSeller: string;
+                /**
+                 * Rolling 24h per-agent limit in minor units
+                 */
+                perAgent: string;
+                /**
+                 * Lifetime outflow limit in minor units
+                 */
+                envelope: string;
+                /**
+                 * Maximum payments per 60 seconds
+                 */
+                burstPerMinute: number;
+            };
+        } | {
+            template: 'sokosumi-coworker' | 'enterprise-pilot' | 'x402-micro';
+            params: {
+                /**
+                 * Maximum single payment amount in minor units
+                 */
+                perTxCap: string;
+                /**
+                 * Rolling 24h outflow limit in minor units
+                 */
+                daily: string;
+                /**
+                 * Rolling 24h per-counterparty limit in minor units
+                 */
+                perSeller: string;
+                /**
+                 * Rolling 24h per-agent limit in minor units
+                 */
+                perAgent: string;
+                /**
+                 * Lifetime outflow limit in minor units
+                 */
+                envelope: string;
+                /**
+                 * Maximum payments per 60 seconds
+                 */
+                burstPerMinute: number;
+            };
+        } | {
+            source: string;
+        };
+        governedAssets?: Array<{
+            id: string;
+            decimals: 6;
+            constitution: {
+                params: {
+                    /**
+                     * Maximum single payment amount in minor units
+                     */
+                    perTxCap: string;
+                    /**
+                     * Rolling 24h outflow limit in minor units
+                     */
+                    daily: string;
+                    /**
+                     * Rolling 24h per-counterparty limit in minor units
+                     */
+                    perSeller: string;
+                    /**
+                     * Rolling 24h per-agent limit in minor units
+                     */
+                    perAgent: string;
+                    /**
+                     * Lifetime outflow limit in minor units
+                     */
+                    envelope: string;
+                    /**
+                     * Maximum payments per 60 seconds
+                     */
+                    burstPerMinute: number;
+                };
+            } | {
+                template: 'sokosumi-coworker' | 'enterprise-pilot' | 'x402-micro';
+                params: {
+                    /**
+                     * Maximum single payment amount in minor units
+                     */
+                    perTxCap: string;
+                    /**
+                     * Rolling 24h outflow limit in minor units
+                     */
+                    daily: string;
+                    /**
+                     * Rolling 24h per-counterparty limit in minor units
+                     */
+                    perSeller: string;
+                    /**
+                     * Rolling 24h per-agent limit in minor units
+                     */
+                    perAgent: string;
+                    /**
+                     * Lifetime outflow limit in minor units
+                     */
+                    envelope: string;
+                    /**
+                     * Maximum payments per 60 seconds
+                     */
+                    burstPerMinute: number;
+                };
+            } | {
+                source: string;
+            };
+        }>;
+        sellerAllowList?: Array<string>;
+        sellerDenyList?: Array<string>;
+    };
+    path?: never;
+    query?: never;
+    url: '/x402/wallets/guarded';
+};
+
+export type PostX402WalletsGuardedResponses = {
+    /**
+     * Guarded Safe registration result or challenge
+     */
+    200: {
+        status: 'success';
+        data: {
+            status: 'registered';
+            guardedWallet: X402GuardedWallet;
+        } | {
+            status: 'owner_signature_required';
+            /**
+             * Consent message for ownerAddress to sign with EIP-191
+             */
+            detail: string;
+        } | {
+            status: 'not_deployed';
+            /**
+             * Safe address and deployment calldata to broadcast on-chain
+             */
+            detail: string;
+        };
+    };
+};
+
+export type PostX402WalletsGuardedResponse = PostX402WalletsGuardedResponses[keyof PostX402WalletsGuardedResponses];
+
+export type GetX402WalletsGuardedFeesData = {
+    body?: never;
+    path?: never;
+    query: {
+        /**
+         * Managed EVM Purchasing wallet id
+         */
+        evmWalletId: string;
+    };
+    url: '/x402/wallets/guarded/fees';
+};
+
+export type GetX402WalletsGuardedFeesResponses = {
+    /**
+     * Guarded x402 wallet fee status
+     */
+    200: {
+        status: 'success';
+        data: X402GuardedFees;
+    };
+};
+
+export type GetX402WalletsGuardedFeesResponse = GetX402WalletsGuardedFeesResponses[keyof GetX402WalletsGuardedFeesResponses];
+
+export type PostX402WalletsGuardedFeesData = {
+    /**
+     * Fee settlement typedData returned by Exchain 402 fee_due
+     */
+    body?: {
+        /**
+         * Managed EVM Purchasing wallet id
+         */
+        evmWalletId: string;
+        /**
+         * The fee.typedData object returned by Exchain on a 402 fee_due response
+         */
+        typedData: {
+            domain: {
+                [key: string]: string | number | boolean;
+            };
+            types: {
+                [key: string]: Array<{
+                    name: string;
+                    type: string;
+                }>;
+            };
+            primaryType: 'TransferWithAuthorization' | 'SafeTx';
+            message: {
+                [key: string]: unknown;
+            };
+        };
+    };
+    path?: never;
+    query?: never;
+    url: '/x402/wallets/guarded/fees';
+};
+
+export type PostX402WalletsGuardedFeesResponses = {
+    /**
+     * Updated Exchain fee status
+     */
+    200: {
+        status: 'success';
+        data: X402GuardedFees;
+    };
+};
+
+export type PostX402WalletsGuardedFeesResponse = PostX402WalletsGuardedFeesResponses[keyof PostX402WalletsGuardedFeesResponses];
 
 export type DeleteFundWalletData = {
     /**

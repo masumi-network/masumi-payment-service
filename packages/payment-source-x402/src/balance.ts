@@ -105,7 +105,9 @@ export async function getX402WalletBalances(input: {
 		input.ownerScope ?? X402_UNRESTRICTED,
 		input.caip2NetworkLimit ?? null,
 	);
-	const owner = wallet.address as HexAddress;
+	const owner = (
+		wallet.guardedWallet != null && !wallet.guardedWallet.shadow ? wallet.guardedWallet.safeAddress : wallet.address
+	) as HexAddress;
 
 	// A managed wallet is bound to exactly one payment source, so its balance is read on that
 	// network only. The optional caip2Network arg can further pin it (returns empty if it does
@@ -156,5 +158,5 @@ export async function getX402WalletBalances(input: {
 		}),
 	);
 
-	return { evmWalletId: wallet.id, address: wallet.address, Balances: balances };
+	return { evmWalletId: wallet.id, address: owner, Balances: balances };
 }

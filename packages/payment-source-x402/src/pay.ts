@@ -16,6 +16,7 @@ import { isAllowedCaip2Network } from '@masumi/payment-core/network';
 import { POSTGRES_BIGINT_MAX } from '@masumi/payment-core/payment-source';
 import { readAssetAmount } from './balance';
 import { restoreX402ReservedCredits, type X402CreditReservation } from './credit-refund';
+import type { ExchainJsonObject, ExchainX402Config, ExchainX402Offer } from './exchain-client';
 import { getClientForWallet } from './facilitator';
 import {
 	getManagedWalletOrThrow,
@@ -267,6 +268,51 @@ export function x402CreditUnit(caip2Network: string, asset: string): string {
 	return `${caip2Network}:${normalizeAddress(asset)}`;
 }
 
+function extractOfferFromPaymentRequired(
+	paymentRequired: PaymentRequired,
+	selectedIndex: number,
+): ExchainX402Offer | undefined {
+	const ext = paymentRequired.extensions?.['offer-receipt'];
+	if (typeof ext !== 'object' || ext == null) return undefined;
+	const info = (ext as { info?: unknown }).info;
+	if (typeof info !== 'object' || info == null) return undefined;
+	const offers = (info as { offers?: unknown }).offers;
+	if (!Array.isArray(offers)) return undefined;
+	const offerList: unknown[] = offers;
+	const matching: unknown =
+		offerList.find((item) => {
+			if (typeof item !== 'object' || item == null) return false;
+			const idx = (item as { acceptIndex?: unknown }).acceptIndex;
+			return typeof idx === 'number' && idx === selectedIndex;
+		}) ?? offerList[selectedIndex];
+	if (typeof matching !== 'object' || matching == null) return undefined;
+	const candidate = matching as {
+		format?: unknown;
+		acceptIndex?: unknown;
+		payload?: unknown;
+		signature?: unknown;
+	};
+	if (
+		(candidate.format !== 'eip712' && candidate.format !== 'jws') ||
+		typeof candidate.signature !== 'string' ||
+		candidate.signature.length === 0
+	) {
+		return undefined;
+	}
+	return {
+		format: candidate.format,
+		signature: candidate.signature,
+		...(typeof candidate.acceptIndex === 'number' &&
+		Number.isInteger(candidate.acceptIndex) &&
+		candidate.acceptIndex >= 0
+			? { acceptIndex: candidate.acceptIndex }
+			: {}),
+		...(typeof candidate.payload === 'object' && candidate.payload != null && !Array.isArray(candidate.payload)
+			? { payload: candidate.payload as ExchainJsonObject }
+			: {}),
+	};
+}
+
 export async function createX402Payment({
 	apiKeyId,
 	caip2NetworkLimit,
@@ -277,6 +323,7 @@ export async function createX402Payment({
 	paymentIdentifier,
 	ownerScope = X402_UNRESTRICTED,
 	usageLimited,
+	exchainConfigOverride,
 }: {
 	apiKeyId: string;
 	caip2NetworkLimit: string[] | null;
@@ -293,6 +340,7 @@ export async function createX402Payment({
 	 * uncapped with nothing in the type system or the logs to flag it.
 	 */
 	usageLimited: boolean;
+	exchainConfigOverride?: Partial<ExchainX402Config>;
 }) {
 	const accepts = paymentRequired.accepts;
 	if (!Array.isArray(accepts) || accepts.length === 0) {
@@ -350,7 +398,14 @@ export async function createX402Payment({
 		throw createHttpError(400, 'No forwarded x402 payment requirement matches the managed wallet network');
 	}
 
-	const { client, network, payer, publicClient } = await getClientForWallet(evmWalletId, selected.network, ownerScope);
+	const selectedIndex = accepts.findIndex((option) => requirementsMatch(option, selected));
+
+	const { client, network, payer, publicClient, setCosignContext, getCapturedReceipt } = await getClientForWallet(
+		evmWalletId,
+		selected.network,
+		ownerScope,
+		exchainConfigOverride,
+	);
 
 	// The real spend ceiling for a node-custodial wallet is its on-chain balance, so reject early
 	// when the wallet cannot cover the transfer (the authorization would otherwise fail at settle).
@@ -403,10 +458,38 @@ export async function createX402Payment({
 		requirements: selected,
 	});
 
+	setCosignContext({
+		attemptId: reservation.attemptId,
+		apiKeyId,
+		caip2Network: selected.network,
+		asset: selected.asset,
+		amount: selected.amount,
+		payTo: selected.payTo,
+		...(paymentRequired.resource?.url != null ? { resourceUrl: paymentRequired.resource.url } : {}),
+		...(paymentIdentifier != null ? { paymentIdentifier } : {}),
+		...(selectedIndex >= 0
+			? (() => {
+					const offer = extractOfferFromPaymentRequired(paymentRequired, selectedIndex);
+					return offer != null ? { offer } : {};
+				})()
+			: {}),
+	});
+
 	try {
 		// Local signing only — this service never sends the buyer's request. The agent
 		// retries its own request with the returned X-PAYMENT header.
-		const paymentPayload = await client.createPaymentPayload(paymentRequired);
+		const rawPaymentPayload = await client.createPaymentPayload(paymentRequired);
+		const exchainReceipt = getCapturedReceipt();
+		const paymentPayload: PaymentPayload =
+			exchainReceipt != null
+				? {
+						...rawPaymentPayload,
+						extensions: {
+							...(rawPaymentPayload.extensions ?? {}),
+							'exchain-guard': { receipt: exchainReceipt },
+						},
+					}
+				: rawPaymentPayload;
 		const xPaymentHeader = encodePaymentSignatureHeader(paymentPayload);
 		const paymentPayloadHash = hashX402PaymentPayload(paymentPayload);
 		const identifier = getPaymentIdentifier(paymentPayload);
@@ -427,6 +510,7 @@ export async function createX402Payment({
 				paymentPayloadHash,
 				paymentPayload: encryptPaymentPayloadForStorage(paymentPayload),
 				paymentIdentifier: identifier.id,
+				payerAddress: normalizeAddress(payer),
 				...authorizationColumns(reservation.attemptId, paymentPayload),
 			},
 		});
