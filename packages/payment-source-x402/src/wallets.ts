@@ -12,6 +12,26 @@ import {
 	type X402OwnerScopeInput,
 } from './internal';
 
+export const GUARDED_WALLET_OUTPUT_SELECT = {
+	id: true,
+	createdAt: true,
+	updatedAt: true,
+	evmWalletId: true,
+	exchainWalletId: true,
+	safeAddress: true,
+	ownerAddress: true,
+	owners: true,
+	shadow: true,
+	governedAssets: true,
+	constitutionId: true,
+	mandateEnglish: true,
+	saltNonce: true,
+} satisfies Prisma.X402GuardedWalletSelect;
+
+export type X402GuardedWalletOutput = Prisma.X402GuardedWalletGetPayload<{
+	select: typeof GUARDED_WALLET_OUTPUT_SELECT;
+}>;
+
 // The non-secret projection returned to the dashboard for every managed wallet. The
 // encrypted private key is never part of this set; the plaintext key is only ever
 // returned once, by createX402ManagedWallet, for backup. The bound network is exposed as
@@ -26,12 +46,13 @@ const WALLET_OUTPUT_SELECT = {
 	updatedAt: true,
 	createdById: true,
 	Network: { select: { caip2Id: true } },
+	GuardedWallet: { select: GUARDED_WALLET_OUTPUT_SELECT },
 } satisfies Prisma.X402EvmWalletSelect;
 
 type WalletOutputRow = Prisma.X402EvmWalletGetPayload<{ select: typeof WALLET_OUTPUT_SELECT }>;
 
-function flattenWallet({ Network, ...wallet }: WalletOutputRow) {
-	return { ...wallet, caip2Network: Network.caip2Id };
+function flattenWallet({ Network, GuardedWallet, ...wallet }: WalletOutputRow) {
+	return { ...wallet, caip2Network: Network.caip2Id, guardedWallet: GuardedWallet ?? null };
 }
 
 function assertWalletNetworkAllowed(caip2NetworkLimit: string[] | null, caip2Network: string) {

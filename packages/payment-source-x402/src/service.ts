@@ -25,6 +25,7 @@ import {
 import { getX402DatabaseNow, withFacilitatorSettleLock, withPaymentPayloadSettleClaim } from './settle-lock';
 import {
 	assertPayloadRequirementsMatchRegisteredSource,
+	signedAssetTransferMethodOf,
 	assertPaymentPayloadMatchesRegisteredResource,
 	getX402SupportedPaymentSourceOrThrow,
 	sourceToRequirements,
@@ -159,7 +160,8 @@ export async function verifyX402Payment({
 		throw createHttpError(404, 'x402 supported payment source not found');
 	}
 	assertPaymentPayloadMatchesRegisteredResource(source, paymentPayload);
-	const requirements = sourceToRequirements(source, paymentRequirements);
+	// The buyer picks EIP-3009 or Permit2 in the requirements it signed; everything else stays pinned.
+	const requirements = sourceToRequirements(source, paymentRequirements, signedAssetTransferMethodOf(paymentPayload));
 	if (!isAllowedCaip2Network(caip2NetworkLimit, requirements.network)) {
 		throw createHttpError(401, 'Unauthorized network');
 	}
@@ -251,7 +253,8 @@ export async function settleX402Payment({
 		throw createHttpError(404, 'x402 supported payment source not found');
 	}
 	assertPaymentPayloadMatchesRegisteredResource(source, paymentPayload);
-	const requirements = sourceToRequirements(source, paymentRequirements);
+	// The buyer picks EIP-3009 or Permit2 in the requirements it signed; everything else stays pinned.
+	const requirements = sourceToRequirements(source, paymentRequirements, signedAssetTransferMethodOf(paymentPayload));
 	if (!isAllowedCaip2Network(caip2NetworkLimit, requirements.network)) {
 		throw createHttpError(401, 'Unauthorized network');
 	}
@@ -338,7 +341,14 @@ export async function settleX402Payment({
 	// Validate the current facilitator before queuing, then resolve it AGAIN after the lock is
 	// acquired. A settle may wait up to two minutes; using the signer captured here would allow a
 	// retired/rotated wallet or disabled network to settle after an administrator changed it.
-	const { network: initialNetwork } = await getFacilitatorForNetwork(requirements.network);
+	const { facilitator: initialFacilitator, network: initialNetwork } = await getFacilitatorForNetwork(
+		requirements.network,
+	);
+	// Settle runs the same checks as verify before broadcasting, so a payload that cannot be verified
+	// fails here without taking the nonce lease or writing a marker. An invalid verdict still settles
+	// below, which records the Failed attempt as before. A verify that throws (a malformed payload, or
+	// a remote facilitator answering with an HTTP error) rejects here and records no attempt.
+	await initialFacilitator.verify(paymentPayload, requirements);
 	const facilitatorWalletIdAtQueueTime = initialNetwork.facilitatorWalletId;
 
 	// Self-hosted settles run under the per-facilitator wallet lock; remote facilitators have no
@@ -663,6 +673,7 @@ export async function settleX402Payment({
 		// of the HTTP response schema; the route strips it before responding.
 		webhook: {
 			attemptId: attemptIdForSettle,
+			direction: X402PaymentDirection.InboundSettle,
 			paymentPayloadHash,
 			supportedPaymentSourceId,
 			registryRequestId: source.registryRequestId,

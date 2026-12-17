@@ -12,7 +12,7 @@ export { railReadinessSchemaInput, railReadinessSchemaOutput };
  *
  * The gap this closes is mostly on the Cardano side: the payment-sources card
  * treated "a Web3CardanoV2 row exists" as "V2 is ready", so a source with no
- * selling wallet, no Blockfrost key, or a retired contract policy id still
+ * selling wallet, no provider key or marker, or a retired contract policy id still
  * rendered as configured. For x402 the win is narrower — see
  * evaluateX402Readiness — but keeping both rails behind one definition stops
  * the next consumer from inventing a third one.

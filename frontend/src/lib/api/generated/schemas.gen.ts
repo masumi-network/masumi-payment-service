@@ -373,6 +373,10 @@ export const WalletListItemSchema = {
             nullable: true,
             description: 'Optional note about this wallet. Null if not set'
         },
+        isGuarded: {
+            type: 'boolean',
+            description: 'True when purchases from this wallet lock through a guarded smart wallet'
+        },
         LowBalanceSummary: {
             type: 'object',
             properties: {
@@ -408,6 +412,7 @@ export const WalletListItemSchema = {
         'walletAddress',
         'collectionAddress',
         'note',
+        'isGuarded',
         'LowBalanceSummary'
     ]
 } as const;
@@ -1444,6 +1449,7 @@ export const PurchaseSchema = {
                         'NetworkError',
                         'InsufficientFunds',
                         'Unknown',
+                        'PolicyDenied',
                         null
                     ],
                     description: 'Type of error that occurred, if any'
@@ -1514,6 +1520,7 @@ export const PurchaseSchema = {
                             'NetworkError',
                             'InsufficientFunds',
                             'Unknown',
+                            'PolicyDenied',
                             null
                         ],
                         description: 'Type of error that occurred, if any'
@@ -4863,14 +4870,14 @@ export const PaymentSourceExtendedSchema = {
             properties: {
                 rpcProviderApiKey: {
                     type: 'string',
-                    description: 'The RPC provider API key (e.g., Blockfrost project ID). Operator secret: only returned to keys with admin access, omitted for Read/ReadAndPay keys.'
+                    description: 'The RPC project ID or network marker. Operator secret: only returned to keys with admin access, omitted for Read/ReadAndPay keys.'
                 },
                 rpcProvider: {
                     type: 'string',
                     enum: [
                         'Blockfrost'
                     ],
-                    description: 'The RPC provider type (e.g., Blockfrost)'
+                    description: 'Legacy RPC type. The server selects the provider per network.'
                 }
             },
             required: [
@@ -5749,6 +5756,9 @@ export const X402WalletSchema = {
         updatedAt: {
             type: 'string',
             format: 'date-time'
+        },
+        guardedWallet: {
+            $ref: '#/components/schemas/X402GuardedWallet'
         }
     },
     required: [
@@ -5761,6 +5771,82 @@ export const X402WalletSchema = {
         'createdById',
         'createdAt',
         'updatedAt'
+    ]
+} as const;
+
+export const X402GuardedWalletSchema = {
+    type: 'object',
+    nullable: true,
+    properties: {
+        id: {
+            type: 'string'
+        },
+        createdAt: {
+            type: 'string',
+            format: 'date-time'
+        },
+        updatedAt: {
+            type: 'string',
+            format: 'date-time'
+        },
+        evmWalletId: {
+            type: 'string'
+        },
+        exchainWalletId: {
+            type: 'string',
+            pattern: '^wal_[0-9A-HJKMNP-TV-Z]{26}$'
+        },
+        safeAddress: {
+            type: 'string',
+            pattern: '^0x[a-fA-F0-9]{40}$'
+        },
+        ownerAddress: {
+            type: 'string',
+            pattern: '^0x[a-fA-F0-9]{40}$'
+        },
+        owners: {
+            type: 'array',
+            items: {
+                type: 'string',
+                pattern: '^0x[a-fA-F0-9]{40}$'
+            }
+        },
+        shadow: {
+            type: 'boolean'
+        },
+        governedAssets: {
+            type: 'array',
+            items: {
+                type: 'string',
+                pattern: '^eip155:[0-9]+\\/erc20:0x[0-9a-f]{40}$'
+            }
+        },
+        constitutionId: {
+            type: 'string'
+        },
+        mandateEnglish: {
+            type: 'string'
+        },
+        saltNonce: {
+            type: 'string',
+            nullable: true,
+            pattern: '^0x[a-fA-F0-9]{64}$'
+        }
+    },
+    required: [
+        'id',
+        'createdAt',
+        'updatedAt',
+        'evmWalletId',
+        'exchainWalletId',
+        'safeAddress',
+        'ownerAddress',
+        'owners',
+        'shadow',
+        'governedAssets',
+        'constitutionId',
+        'mandateEnglish',
+        'saltNonce'
     ]
 } as const;
 
@@ -6075,6 +6161,224 @@ export const X402LowBalanceRuleSchema = {
         'lastAlertedAt',
         'createdAt',
         'updatedAt'
+    ]
+} as const;
+
+export const X402ExchainSignersSchema = {
+    type: 'object',
+    properties: {
+        network: {
+            type: 'string',
+            enum: [
+                'preprod',
+                'mainnet'
+            ]
+        },
+        chainId: {
+            type: 'integer',
+            minimum: 0,
+            exclusiveMinimum: true
+        },
+        chainIds: {
+            type: 'array',
+            items: {
+                type: 'integer',
+                minimum: 0,
+                exclusiveMinimum: true
+            }
+        },
+        signers: {
+            type: 'array',
+            items: {
+                type: 'object',
+                properties: {
+                    address: {
+                        type: 'string',
+                        pattern: '^0x[a-fA-F0-9]{40}$'
+                    },
+                    member: {
+                        type: 'string'
+                    },
+                    pcr0: {
+                        type: 'string'
+                    }
+                },
+                required: [
+                    'address'
+                ]
+            }
+        },
+        safe: {
+            type: 'object',
+            properties: {
+                version: {
+                    type: 'string'
+                },
+                singleton: {
+                    type: 'string',
+                    pattern: '^0x[a-fA-F0-9]{40}$'
+                },
+                proxyFactory: {
+                    type: 'string',
+                    pattern: '^0x[a-fA-F0-9]{40}$'
+                },
+                fallbackHandler: {
+                    type: 'string',
+                    pattern: '^0x[a-fA-F0-9]{40}$'
+                },
+                multiSendCallOnly: {
+                    type: 'string',
+                    pattern: '^0x[a-fA-F0-9]{40}$'
+                },
+                permit2: {
+                    type: 'string',
+                    pattern: '^0x[a-fA-F0-9]{40}$'
+                }
+            },
+            required: [
+                'version',
+                'singleton',
+                'proxyFactory',
+                'fallbackHandler',
+                'multiSendCallOnly',
+                'permit2'
+            ]
+        }
+    },
+    required: [
+        'network',
+        'chainId',
+        'signers',
+        'safe'
+    ]
+} as const;
+
+export const X402GuardedFeesSchema = {
+    type: 'object',
+    properties: {
+        walletId: {
+            type: 'string',
+            pattern: '^wal_[0-9A-HJKMNP-TV-Z]{26}$'
+        },
+        charged: {
+            type: 'boolean'
+        },
+        bps: {
+            type: 'integer'
+        },
+        settleAt: {
+            type: 'string',
+            pattern: '^\\d+$'
+        },
+        payTo: {
+            type: 'string',
+            pattern: '^0x[a-fA-F0-9]{40}$'
+        },
+        accrued: {
+            type: 'string',
+            pattern: '^\\d+$'
+        },
+        pending: {
+            type: 'string',
+            pattern: '^\\d+$'
+        },
+        paid: {
+            type: 'string',
+            pattern: '^\\d+$'
+        },
+        due: {
+            type: 'string',
+            pattern: '^\\d+$'
+        },
+        settlements: {
+            type: 'array',
+            items: {
+                type: 'object',
+                properties: {
+                    nonce: {
+                        type: 'string',
+                        pattern: '^0x[a-fA-F0-9]{64}$'
+                    },
+                    amount: {
+                        type: 'string',
+                        pattern: '^\\d+$'
+                    },
+                    validBefore: {
+                        type: 'integer'
+                    },
+                    safeTxHash: {
+                        type: 'string',
+                        pattern: '^0x[a-fA-F0-9]{64}$'
+                    },
+                    status: {
+                        type: 'string',
+                        enum: [
+                            'pending',
+                            'paid',
+                            'void'
+                        ]
+                    }
+                },
+                required: [
+                    'nonce',
+                    'amount',
+                    'status'
+                ]
+            }
+        },
+        assets: {
+            type: 'array',
+            items: {
+                type: 'object',
+                properties: {
+                    asset: {
+                        type: 'string'
+                    },
+                    symbol: {
+                        type: 'string'
+                    },
+                    decimals: {
+                        type: 'integer'
+                    },
+                    accrued: {
+                        type: 'string',
+                        pattern: '^\\d+$'
+                    },
+                    pending: {
+                        type: 'string',
+                        pattern: '^\\d+$'
+                    },
+                    paid: {
+                        type: 'string',
+                        pattern: '^\\d+$'
+                    },
+                    due: {
+                        type: 'string',
+                        pattern: '^\\d+$'
+                    }
+                },
+                required: [
+                    'asset',
+                    'symbol',
+                    'decimals',
+                    'accrued',
+                    'pending',
+                    'paid',
+                    'due'
+                ]
+            }
+        }
+    },
+    required: [
+        'walletId',
+        'charged',
+        'bps',
+        'settleAt',
+        'accrued',
+        'pending',
+        'paid',
+        'due',
+        'settlements'
     ]
 } as const;
 
@@ -7540,6 +7844,53 @@ export const RailReadinessSchema = {
     ]
 } as const;
 
+export const AgentValidationCheckSchema = {
+    type: 'object',
+    properties: {
+        id: {
+            type: 'string',
+            description: 'Stable check id, e.g. "agent.availability.type"'
+        },
+        status: {
+            type: 'string',
+            enum: [
+                'pass',
+                'warn',
+                'fail',
+                'skipped'
+            ],
+            description: 'fail = breaks registry listing or payment; warn = spec drift or risk; skipped = not applicable yet'
+        },
+        label: {
+            type: 'string',
+            description: 'What was checked'
+        },
+        detail: {
+            type: 'string',
+            nullable: true,
+            description: 'What was observed'
+        },
+        fix: {
+            type: 'string',
+            nullable: true,
+            description: 'What to change to resolve it'
+        },
+        docsUrl: {
+            type: 'string',
+            nullable: true,
+            description: 'Documentation for the fix'
+        }
+    },
+    required: [
+        'id',
+        'status',
+        'label',
+        'detail',
+        'fix',
+        'docsUrl'
+    ]
+} as const;
+
 export const TxSyncQuarantineEntrySchema = {
     type: 'object',
     properties: {
@@ -7594,7 +7945,7 @@ export const TxSyncQuarantineEntrySchema = {
             type: 'string',
             nullable: true,
             format: 'date-time',
-            description: 'Set once successfully applied or canonically confirmed rolled back. Rows are retained for audit'
+            description: 'Set once successfully applied or canonically confirmed rolled back. Resolved rows are deleted after TX_SYNC_QUARANTINE_RETENTION_DAYS (0 keeps them)'
         },
         needsOperator: {
             type: 'boolean',

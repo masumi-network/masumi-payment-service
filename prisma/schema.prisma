@@ -105,6 +105,15 @@ model UnitValue {
   // relation and makes otherwise unrelated purchases serialize against each other.
   @@index([apiKeyId])
   @@index([apiKeyId, unit])
+  // Every RequestedFunds / PaidFunds / withdrawn-funds include and every pricing
+  // load joins on one of these foreign keys.
+  @@index([agentFixedPricingId])
+  @@index([paymentRequestId])
+  @@index([purchaseRequestId])
+  @@index([buyerWithdrawnPaymentRequestId])
+  @@index([buyerWithdrawnPurchaseRequestId])
+  @@index([sellerWithdrawnPaymentRequestId])
+  @@index([sellerWithdrawnPurchaseRequestId])
 }
 
 model HotWallet {
@@ -164,6 +173,34 @@ model HotWallet {
   hydraRelations                          HydraRelation[]
   hydraLocalParticipants                  HydraLocalParticipant[]
   hydraHeadInvites                        HydraHeadInvite[]
+  GuardedWallet                           GuardedWallet?
+}
+
+/// An Exchain quorum co-signed smart wallet that funds this Purchasing hot
+/// wallet's V2 escrow locks. The hot wallet key is the smart wallet's agent key
+/// and the escrow buyer; the owner key never reaches the node. A row means the
+/// hot wallet is guarded: the batch job never spends for it without the quorum.
+model GuardedWallet {
+  id              String    @id @default(cuid())
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+  hotWalletId     String    @unique
+  ownerAddress    String
+  quorumVkhs      String[]
+  threshold       Int
+  stateTokenName  String
+  /// Cached from loadSmartWalletScript at attach; attach refuses a mismatch.
+  scriptAddress   String
+  policyId        String
+  exchainWalletId String?
+  /// The one asset agents pay in, in Exchain AssetId form: `lovelace` or `<policy>.<nameHex>`.
+  governedAsset            String    @default("lovelace")
+  /// Stable raw 32-byte Ed25519 Hydra party verification key (hex) registered with Exchain.
+  hydraPartyVkey           String?
+  /// Encrypted Hydra signing key text envelope reused across heads opened for this guarded wallet.
+  hydraSigningKeyEncrypted String?
+  HotWallet                HotWallet @relation(fields: [hotWalletId], references: [id], onDelete: Cascade)
+  HydraTransfers           GuardedHydraTransfer[]
 }
 
 model HotWalletLowBalanceRule {
@@ -261,6 +298,11 @@ model Transaction {
   /// is dead (the nudge never applied, or the row has no value floor). Like
   /// l2ReleasedByInputProofAt, a later confirmation of the body halts replay.
   l2ReleasedByOperatorAt                     DateTime?
+  /// Set when automatic recovery released an expired non-locking action because
+  /// one of its inputs was still in the node's live snapshot. It trusts the
+  /// local node, so like l2ReleasedByOperatorAt a later confirmation halts
+  /// replay and the admin re-apply can undo it.
+  l2ReleasedByUnspentInputsAt                DateTime?
   BlocksWallet                               HotWallet?
   // V2 batch txs: one Transaction row referenced from N PaymentRequests / PurchaseRequests.
   // For V1 single-item txs each list still holds at most one entry, so existing code paths are unchanged.
@@ -301,6 +343,8 @@ model Transaction {
   @@index([txHash])
   @@index([layer])
   @@index([hydraHeadId])
+  // The Hydra pending-transaction poll filters L2 rows by status.
+  @@index([layer, status])
 }
 
 model SwapTransaction {
@@ -475,6 +519,10 @@ model RegistryRequest {
   @@index([recipientHotWalletId])
   @@index([deregistrationHotWalletId])
   @@index([requestedById])
+  // Registry sync filters by source and state, the lock by wallet, failure handling by tx.
+  @@index([paymentSourceId, state])
+  @@index([smartContractWalletId])
+  @@index([currentTransactionId])
 }
 
 /// A2A (MIP-002) endpoint descriptor, split out of RegistryRequest rather than
@@ -652,12 +700,39 @@ model X402EvmWallet {
   PaymentAttempts     X402PaymentAttempt[]
   ApiKeyScopes        ApiKeyX402WalletScope[]
   LowBalanceRules     X402EvmWalletLowBalanceRule[]
+  GuardedWallet       X402GuardedWallet?
 
   @@unique([networkId, address])
   @@index([deletedAt])
   @@index([createdById])
   @@index([type])
   @@index([secretId])
+}
+
+model X402GuardedWallet {
+  id              String        @id @default(cuid())
+  createdAt       DateTime      @default(now())
+  updatedAt       DateTime      @updatedAt
+  evmWalletId     String        @unique
+  /// Exchain wallet id (`wal_...`) returned by `POST /v1/x402/wallets`.
+  exchainWalletId String
+  /// Guarded Safe v1.4.1 address (lowercased), or the agent EOA address when `shadow` is true.
+  safeAddress     String
+  /// Owner module address (never a Safe owner; can exit funds without Exchain).
+  ownerAddress    String
+  /// Safe owner addresses (`[agent, ...enclaves]`), lowercased.
+  owners          String[]
+  /// True when Exchain journals decisions against the agent EOA without Safe co-signing.
+  shadow          Boolean       @default(false)
+  /// Governed CAIP-19 ERC-20 asset ids (`eip155:<chainId>/erc20:0x...`).
+  governedAssets  String[]
+  constitutionId  String
+  mandateEnglish  String
+  saltNonce       String?
+  EvmWallet       X402EvmWallet @relation(fields: [evmWalletId], references: [id], onDelete: Cascade)
+
+  @@index([safeAddress])
+  @@index([exchainWalletId])
 }
 
 model X402EvmWalletLowBalanceRule {
@@ -717,6 +792,24 @@ model X402PaymentAttempt {
   paymentIdentifier        String?
   errorReason              String?
   errorMessage             String?
+  // Outbound only: the usage-credit unit and row the payment reserved against the key's spend
+  // cap. Null when the key was not usage limited (nothing was debited) and on legacy rows. The
+  // outbound settlement check reads these to give the reservation back when the authorization
+  // expires unused, long after the request that reserved it has returned.
+  reservedCreditUnit       String?
+  reservedCreditRowId      String?
+  // Outbound only: the signed authorization's method ('eip3009' or 'permit2'), nonce (0x bytes32
+  // for EIP-3009, a decimal uint256 for Permit2) and expiry, kept in clear (none can move funds)
+  // so the settlement check can find expired attempts without decrypting payloads.
+  authorizationMethod      String?
+  authorizationNonce       String?
+  authorizationValidBefore DateTime?
+  // Outbound only: the on-chain authorizer / payer address for this attempt (Safe address for
+  // guarded payments, EOA for unguarded or shadow payments). Null on legacy rows.
+  payerAddress             String?
+  // Outbound only: the tx that used the authorization, once the settlement check finds it.
+  // Outbound attempts own no X402Settlement row: those rows record this node's inbound income.
+  settlementTxHash         String?
   ApiKey                   ApiKey                  @relation(fields: [apiKeyId], references: [id], onDelete: Cascade)
   Network                  X402Network             @relation(fields: [networkId], references: [id], onDelete: Restrict)
   EvmWallet                X402EvmWallet?          @relation(fields: [evmWalletId], references: [id], onDelete: Restrict)
@@ -734,6 +827,7 @@ model X402PaymentAttempt {
   @@index([paymentIdentifier])
   @@index([networkId, asset])
   @@index([status, createdAt])
+  @@index([status, authorizationValidBefore])
   @@index([evmWalletId])
   @@index([counterpartyWalletId])
   // Settle dedup/crash-window guards look up attempts by paymentPayloadHash
@@ -816,6 +910,10 @@ model InboxAgentRegistrationRequest {
   @@index([recipientHotWalletId])
   @@index([deregistrationHotWalletId])
   @@index([requestedById])
+  // Registry sync filters by source and state, the lock by wallet, failure handling by tx.
+  @@index([paymentSourceId, state])
+  @@index([smartContractWalletId])
+  @@index([currentTransactionId])
 }
 
 model ExampleOutput {
@@ -950,6 +1048,8 @@ model PaymentRequest {
   @@index([unresolvedHydraTerminalTxHash])
   @@index([hydraFanoutHandoffHeadId])
   @@index([layer])
+  // Per-wallet lock queries and wallet-scoped lists filter on the contract wallet.
+  @@index([smartContractWalletId, createdAt])
 }
 
 model PaymentActionData {
@@ -966,6 +1066,9 @@ model PaymentActionData {
   PaymentRequestCurrent      PaymentRequest?   @relation("NextAction")
   paymentRequestHistoryId    String?
   PaymentRequestHistory      PaymentRequest?   @relation("PaymentActionHistory", fields: [paymentRequestHistoryId], references: [id])
+
+  // ActionHistory includes and history lookups join on this foreign key.
+  @@index([paymentRequestHistoryId])
 }
 
 model PurchaseRequest {
@@ -1072,6 +1175,8 @@ model PurchaseRequest {
   @@index([unresolvedHydraTerminalTxHash])
   @@index([hydraFanoutHandoffHeadId])
   @@index([layer])
+  // Per-wallet lock queries and wallet-scoped lists filter on the contract wallet.
+  @@index([smartContractWalletId, createdAt])
 }
 
 model PurchaseActionData {
@@ -1087,6 +1192,9 @@ model PurchaseActionData {
   PurchaseRequestCurrent     PurchaseRequest?   @relation("NextAction")
   purchaseRequestHistoryId   String?
   PurchaseRequestHistory     PurchaseRequest?   @relation("PurchaseActionHistory", fields: [purchaseRequestHistoryId], references: [id])
+
+  // ActionHistory includes and history lookups join on this foreign key.
+  @@index([purchaseRequestHistoryId])
 }
 
 model PaymentSourceIdentifiers {
@@ -1309,6 +1417,8 @@ enum PurchaseErrorType {
   NetworkError
   InsufficientFunds
   Unknown
+  /// The Exchain quorum refused to co-sign under the wallet's mandate.
+  PolicyDenied
 }
 
 enum TransactionStatus {
@@ -1601,6 +1711,11 @@ model WebhookDelivery {
   errorMessage String?
   deliveredAt  DateTime?
   durationMs   Int?
+
+  // The delivery queue polls by status and nextRetryAt; cleanup deletes by status and age.
+  @@index([status, nextRetryAt])
+  @@index([status, createdAt])
+  @@index([webhookEndpointId])
 }
 
 enum WebhookEventType {
@@ -2270,7 +2385,7 @@ model TxSyncQuarantine {
   /// Retries are due when now() >= nextRetryAt. Backs off with attempts.
   nextRetryAt              DateTime               @default(now())
   /// Set once successfully processed or independently confirmed rolled back.
-  /// Rows are retained for audit.
+  /// Resolved rows are kept for TX_SYNC_QUARANTINE_RETENTION_DAYS (0 keeps all).
   resolvedAt               DateTime?
   /// Terminal failures (e.g. a deterministic parse error) stop being retried
   /// and must be looked at by an operator.

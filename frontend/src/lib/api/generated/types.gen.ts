@@ -235,6 +235,10 @@ export type WalletListItem = {
      */
     note: string | null;
     /**
+     * True when purchases from this wallet lock through a guarded smart wallet
+     */
+    isGuarded: boolean;
+    /**
      * Aggregated low-balance status for the wallet
      */
     LowBalanceSummary: {
@@ -824,7 +828,7 @@ export type Purchase = {
         /**
          * Type of error that occurred, if any
          */
-        errorType: 'NetworkError' | 'InsufficientFunds' | 'Unknown' | null;
+        errorType: 'NetworkError' | 'InsufficientFunds' | 'Unknown' | 'PolicyDenied' | null;
         /**
          * Additional details about the error, if any
          */
@@ -857,7 +861,7 @@ export type Purchase = {
         /**
          * Type of error that occurred, if any
          */
-        errorType: 'NetworkError' | 'InsufficientFunds' | 'Unknown' | null;
+        errorType: 'NetworkError' | 'InsufficientFunds' | 'Unknown' | 'PolicyDenied' | null;
         /**
          * Additional details about the error, if any
          */
@@ -2484,11 +2488,11 @@ export type PaymentSourceExtended = {
      */
     PaymentSourceConfig: {
         /**
-         * The RPC provider API key (e.g., Blockfrost project ID). Operator secret: only returned to keys with admin access, omitted for Read/ReadAndPay keys.
+         * The RPC project ID or network marker. Operator secret: only returned to keys with admin access, omitted for Read/ReadAndPay keys.
          */
         rpcProviderApiKey?: string;
         /**
-         * The RPC provider type (e.g., Blockfrost)
+         * Legacy RPC type. The server selects the provider per network.
          */
         rpcProvider: 'Blockfrost';
     };
@@ -3012,7 +3016,24 @@ export type X402Wallet = {
     createdById: string | null;
     createdAt: Date;
     updatedAt: Date;
+    guardedWallet?: X402GuardedWallet;
 };
+
+export type X402GuardedWallet = {
+    id: string;
+    createdAt: Date;
+    updatedAt: Date;
+    evmWalletId: string;
+    exchainWalletId: string;
+    safeAddress: string;
+    ownerAddress: string;
+    owners: Array<string>;
+    shadow: boolean;
+    governedAssets: Array<string>;
+    constitutionId: string;
+    mandateEnglish: string;
+    saltNonce: string | null;
+} | null;
 
 export type X402WalletCreated = X402Wallet & {
     /**
@@ -3104,6 +3125,53 @@ export type X402LowBalanceRule = {
     lastAlertedAt: Date | null;
     createdAt: Date;
     updatedAt: Date;
+};
+
+export type X402ExchainSigners = {
+    network: 'preprod' | 'mainnet';
+    chainId: number;
+    chainIds?: Array<number>;
+    signers: Array<{
+        address: string;
+        member?: string;
+        pcr0?: string;
+    }>;
+    safe: {
+        version: string;
+        singleton: string;
+        proxyFactory: string;
+        fallbackHandler: string;
+        multiSendCallOnly: string;
+        permit2: string;
+    };
+};
+
+export type X402GuardedFees = {
+    walletId: string;
+    charged: boolean;
+    bps: number;
+    settleAt: string;
+    payTo?: string;
+    accrued: string;
+    pending: string;
+    paid: string;
+    due: string;
+    settlements: Array<{
+        nonce: string;
+        amount: string;
+        validBefore?: number;
+        safeTxHash?: string;
+        status: 'pending' | 'paid' | 'void';
+    }>;
+    assets?: Array<{
+        asset: string;
+        symbol: string;
+        decimals: number;
+        accrued: string;
+        pending: string;
+        paid: string;
+        due: string;
+    }>;
 };
 
 export type FundWalletList = {
@@ -3646,6 +3714,33 @@ export type RailReadiness = {
     }>;
 };
 
+export type AgentValidationCheck = {
+    /**
+     * Stable check id, e.g. "agent.availability.type"
+     */
+    id: string;
+    /**
+     * fail = breaks registry listing or payment; warn = spec drift or risk; skipped = not applicable yet
+     */
+    status: 'pass' | 'warn' | 'fail' | 'skipped';
+    /**
+     * What was checked
+     */
+    label: string;
+    /**
+     * What was observed
+     */
+    detail: string | null;
+    /**
+     * What to change to resolve it
+     */
+    fix: string | null;
+    /**
+     * Documentation for the fix
+     */
+    docsUrl: string | null;
+};
+
 export type TxSyncQuarantineEntry = {
     id: string;
     createdAt: Date;
@@ -3673,7 +3768,7 @@ export type TxSyncQuarantineEntry = {
      */
     nextRetryAt: Date;
     /**
-     * Set once successfully applied or canonically confirmed rolled back. Rows are retained for audit
+     * Set once successfully applied or canonically confirmed rolled back. Resolved rows are deleted after TX_SYNC_QUARANTINE_RETENTION_DAYS (0 keeps them)
      */
     resolvedAt: Date | null;
     /**
@@ -7176,7 +7271,7 @@ export type PostPurchaseErrorStateRecoveryResponses = {
                 /**
                  * Type of error that occurred, if any
                  */
-                errorType: 'NetworkError' | 'InsufficientFunds' | 'Unknown' | null;
+                errorType: 'NetworkError' | 'InsufficientFunds' | 'Unknown' | 'PolicyDenied' | null;
                 /**
                  * Additional details about the error, if any
                  */
@@ -8345,7 +8440,7 @@ export type PostPurchaseErrors = {
                 /**
                  * Type of error that occurred, if any
                  */
-                errorType: 'NetworkError' | 'InsufficientFunds' | 'Unknown' | null;
+                errorType: 'NetworkError' | 'InsufficientFunds' | 'Unknown' | 'PolicyDenied' | null;
                 /**
                  * Additional details about the error, if any
                  */
@@ -8604,7 +8699,7 @@ export type PostPurchaseResponses = {
                 /**
                  * Type of error that occurred, if any
                  */
-                errorType: 'NetworkError' | 'InsufficientFunds' | 'Unknown' | null;
+                errorType: 'NetworkError' | 'InsufficientFunds' | 'Unknown' | 'PolicyDenied' | null;
                 /**
                  * Additional details about the error, if any
                  */
@@ -9142,7 +9237,7 @@ export type PostPurchaseRequestRefundResponses = {
                 /**
                  * Type of error that occurred, if any
                  */
-                errorType: 'NetworkError' | 'InsufficientFunds' | 'Unknown' | null;
+                errorType: 'NetworkError' | 'InsufficientFunds' | 'Unknown' | 'PolicyDenied' | null;
                 /**
                  * Additional details about the error, if any
                  */
@@ -9437,7 +9532,7 @@ export type PostPurchaseCancelRefundRequestResponses = {
                 /**
                  * Type of error that occurred, if any
                  */
-                errorType: 'NetworkError' | 'InsufficientFunds' | 'Unknown' | null;
+                errorType: 'NetworkError' | 'InsufficientFunds' | 'Unknown' | 'PolicyDenied' | null;
                 /**
                  * Additional details about the error, if any
                  */
@@ -10860,7 +10955,7 @@ export type PatchPaymentSourceExtendedData = {
         id: string;
         PaymentSourceConfig?: {
             /**
-             * The rpc provider (blockfrost) api key to be used for the payment source
+             * Project ID or network marker matching the server configuration, for example preprod:koios or mainnet:iagon.
              */
             rpcProviderApiKey: string;
             /**
@@ -10961,7 +11056,7 @@ export type PostPaymentSourceExtendedData = {
         paymentSourceType?: 'Web3CardanoV1' | 'Web3CardanoV2';
         PaymentSourceConfig: {
             /**
-             * The rpc provider (blockfrost) api key to be used for the payment source
+             * Project ID or network marker matching the server configuration, for example preprod:koios or mainnet:iagon.
              */
             rpcProviderApiKey: string;
             /**
@@ -11158,7 +11253,7 @@ export type GetRpcApiKeysErrors = {
 
 export type GetRpcApiKeysResponses = {
     /**
-     * Blockfrost keys
+     * RPC source keys
      */
     200: {
         status: 'success';
@@ -13380,6 +13475,349 @@ export type PostX402AnalyticsResponses = {
 
 export type PostX402AnalyticsResponse = PostX402AnalyticsResponses[keyof PostX402AnalyticsResponses];
 
+export type GetX402ExchainSignersData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/x402/exchain/signers';
+};
+
+export type GetX402ExchainSignersResponses = {
+    /**
+     * Exchain x402 signers and Safe configuration
+     */
+    200: {
+        status: 'success';
+        data: X402ExchainSigners;
+    };
+};
+
+export type GetX402ExchainSignersResponse = GetX402ExchainSignersResponses[keyof GetX402ExchainSignersResponses];
+
+export type DeleteX402WalletsGuardedData = {
+    /**
+     * Wallet id to detach
+     */
+    body?: {
+        /**
+         * Managed EVM Purchasing wallet id
+         */
+        evmWalletId: string;
+    };
+    path?: never;
+    query?: never;
+    url: '/x402/wallets/guarded';
+};
+
+export type DeleteX402WalletsGuardedResponses = {
+    /**
+     * Guarded Safe detached
+     */
+    200: {
+        status: 'success';
+        data: {
+            evmWalletId: string;
+        };
+    };
+};
+
+export type DeleteX402WalletsGuardedResponse = DeleteX402WalletsGuardedResponses[keyof DeleteX402WalletsGuardedResponses];
+
+export type GetX402WalletsGuardedData = {
+    body?: never;
+    path?: never;
+    query: {
+        /**
+         * Managed EVM Purchasing wallet id
+         */
+        evmWalletId: string;
+    };
+    url: '/x402/wallets/guarded';
+};
+
+export type GetX402WalletsGuardedResponses = {
+    /**
+     * Guarded x402 wallet configuration
+     */
+    200: {
+        status: 'success';
+        data: {
+            guardedWallet: X402GuardedWallet;
+        };
+    };
+};
+
+export type GetX402WalletsGuardedResponse = GetX402WalletsGuardedResponses[keyof GetX402WalletsGuardedResponses];
+
+export type PostX402WalletsGuardedData = {
+    /**
+     * Exchain x402 Safe registration parameters
+     */
+    body?: {
+        /**
+         * Managed EVM Purchasing wallet id to guard
+         */
+        evmWalletId: string;
+        /**
+         * Owner module address (never a Safe owner; can exit without Exchain)
+         */
+        ownerAddress: string;
+        /**
+         * Expected Safe v1.4.1 CREATE2 address
+         */
+        walletAddress?: string;
+        /**
+         * Journal decisions on the agent EOA without Safe co-signing
+         */
+        shadow?: boolean;
+        /**
+         * Permit2 approval cap for each governed asset
+         */
+        permit2Cap?: string;
+        treasurySafe?: string;
+        sellers?: Array<{
+            domain: string;
+            keys?: Array<string>;
+        }>;
+        unsignedSellers?: 'refuse' | {
+            allowUnder: string;
+        };
+        /**
+         * EIP-191 signature by ownerAddress over the consent message returned by owner_signature_required
+         */
+        ownerSignature?: string;
+        /**
+         * Optional 32-byte CREATE2 salt nonce
+         */
+        saltNonce?: string;
+        governedAsset?: {
+            id: string;
+            decimals: 6;
+        };
+        constitution?: {
+            params: {
+                /**
+                 * Maximum single payment amount in minor units
+                 */
+                perTxCap: string;
+                /**
+                 * Rolling 24h outflow limit in minor units
+                 */
+                daily: string;
+                /**
+                 * Rolling 24h per-counterparty limit in minor units
+                 */
+                perSeller: string;
+                /**
+                 * Rolling 24h per-agent limit in minor units
+                 */
+                perAgent: string;
+                /**
+                 * Lifetime outflow limit in minor units
+                 */
+                envelope: string;
+                /**
+                 * Maximum payments per 60 seconds
+                 */
+                burstPerMinute: number;
+            };
+        } | {
+            template: 'sokosumi-coworker' | 'enterprise-pilot' | 'x402-micro';
+            params: {
+                /**
+                 * Maximum single payment amount in minor units
+                 */
+                perTxCap: string;
+                /**
+                 * Rolling 24h outflow limit in minor units
+                 */
+                daily: string;
+                /**
+                 * Rolling 24h per-counterparty limit in minor units
+                 */
+                perSeller: string;
+                /**
+                 * Rolling 24h per-agent limit in minor units
+                 */
+                perAgent: string;
+                /**
+                 * Lifetime outflow limit in minor units
+                 */
+                envelope: string;
+                /**
+                 * Maximum payments per 60 seconds
+                 */
+                burstPerMinute: number;
+            };
+        } | {
+            source: string;
+        };
+        governedAssets?: Array<{
+            id: string;
+            decimals: 6;
+            constitution: {
+                params: {
+                    /**
+                     * Maximum single payment amount in minor units
+                     */
+                    perTxCap: string;
+                    /**
+                     * Rolling 24h outflow limit in minor units
+                     */
+                    daily: string;
+                    /**
+                     * Rolling 24h per-counterparty limit in minor units
+                     */
+                    perSeller: string;
+                    /**
+                     * Rolling 24h per-agent limit in minor units
+                     */
+                    perAgent: string;
+                    /**
+                     * Lifetime outflow limit in minor units
+                     */
+                    envelope: string;
+                    /**
+                     * Maximum payments per 60 seconds
+                     */
+                    burstPerMinute: number;
+                };
+            } | {
+                template: 'sokosumi-coworker' | 'enterprise-pilot' | 'x402-micro';
+                params: {
+                    /**
+                     * Maximum single payment amount in minor units
+                     */
+                    perTxCap: string;
+                    /**
+                     * Rolling 24h outflow limit in minor units
+                     */
+                    daily: string;
+                    /**
+                     * Rolling 24h per-counterparty limit in minor units
+                     */
+                    perSeller: string;
+                    /**
+                     * Rolling 24h per-agent limit in minor units
+                     */
+                    perAgent: string;
+                    /**
+                     * Lifetime outflow limit in minor units
+                     */
+                    envelope: string;
+                    /**
+                     * Maximum payments per 60 seconds
+                     */
+                    burstPerMinute: number;
+                };
+            } | {
+                source: string;
+            };
+        }>;
+        sellerAllowList?: Array<string>;
+        sellerDenyList?: Array<string>;
+    };
+    path?: never;
+    query?: never;
+    url: '/x402/wallets/guarded';
+};
+
+export type PostX402WalletsGuardedResponses = {
+    /**
+     * Guarded Safe registration result or challenge
+     */
+    200: {
+        status: 'success';
+        data: {
+            status: 'registered';
+            guardedWallet: X402GuardedWallet;
+        } | {
+            status: 'owner_signature_required';
+            /**
+             * Consent message for ownerAddress to sign with EIP-191
+             */
+            detail: string;
+        } | {
+            status: 'not_deployed';
+            /**
+             * Safe address and deployment calldata to broadcast on-chain
+             */
+            detail: string;
+        };
+    };
+};
+
+export type PostX402WalletsGuardedResponse = PostX402WalletsGuardedResponses[keyof PostX402WalletsGuardedResponses];
+
+export type GetX402WalletsGuardedFeesData = {
+    body?: never;
+    path?: never;
+    query: {
+        /**
+         * Managed EVM Purchasing wallet id
+         */
+        evmWalletId: string;
+    };
+    url: '/x402/wallets/guarded/fees';
+};
+
+export type GetX402WalletsGuardedFeesResponses = {
+    /**
+     * Guarded x402 wallet fee status
+     */
+    200: {
+        status: 'success';
+        data: X402GuardedFees;
+    };
+};
+
+export type GetX402WalletsGuardedFeesResponse = GetX402WalletsGuardedFeesResponses[keyof GetX402WalletsGuardedFeesResponses];
+
+export type PostX402WalletsGuardedFeesData = {
+    /**
+     * Fee settlement typedData returned by Exchain 402 fee_due
+     */
+    body?: {
+        /**
+         * Managed EVM Purchasing wallet id
+         */
+        evmWalletId: string;
+        /**
+         * The fee.typedData object returned by Exchain on a 402 fee_due response
+         */
+        typedData: {
+            domain: {
+                [key: string]: string | number | boolean;
+            };
+            types: {
+                [key: string]: Array<{
+                    name: string;
+                    type: string;
+                }>;
+            };
+            primaryType: 'TransferWithAuthorization' | 'SafeTx';
+            message: {
+                [key: string]: unknown;
+            };
+        };
+    };
+    path?: never;
+    query?: never;
+    url: '/x402/wallets/guarded/fees';
+};
+
+export type PostX402WalletsGuardedFeesResponses = {
+    /**
+     * Updated Exchain fee status
+     */
+    200: {
+        status: 'success';
+        data: X402GuardedFees;
+    };
+};
+
+export type PostX402WalletsGuardedFeesResponse = PostX402WalletsGuardedFeesResponses[keyof PostX402WalletsGuardedFeesResponses];
+
 export type DeleteFundWalletData = {
     /**
      * Fund wallet to delete
@@ -15375,7 +15813,7 @@ export type GetHydraHeadL2ReservationsStalledReleaseResponses = {
                 /**
                  * Who released the reservation
                  */
-                releasedBy: 'input-proof' | 'operator';
+                releasedBy: 'input-proof' | 'operator' | 'unspent-inputs';
                 releasedAt: string;
                 /**
                  * An initial lock, or an action on an existing escrow
@@ -15761,6 +16199,10 @@ export type PostHydraHeadTopupRecoverErrors = {
      * The deposit is not recoverable yet, or has already been absorbed or recovered
      */
     409: unknown;
+    /**
+     * The recover could not be built or submitted on L1
+     */
+    502: unknown;
 };
 
 export type PostHydraHeadTopupRecoverResponses = {
@@ -16751,6 +17193,1183 @@ export type GetRailReadinessResponses = {
 };
 
 export type GetRailReadinessResponse = GetRailReadinessResponses[keyof GetRailReadinessResponses];
+
+export type PostAgentValidationProbeData = {
+    /**
+     * Which agent endpoint to probe
+     */
+    body?: {
+        /**
+         * Base URL of the agent, as it is (or will be) registered. The endpoint path is appended to it.
+         */
+        apiBaseUrl: string;
+        /**
+         * Which MIP-003 endpoint to call. The path suffix appended to apiBaseUrl is fixed per endpoint; only the base path comes from apiBaseUrl.
+         */
+        endpoint: 'availability' | 'input_schema' | 'demo' | 'start_job' | 'status' | 'provide_input';
+        /**
+         * Job id. Required for status and provide_input.
+         */
+        jobId?: string;
+        /**
+         * The nonce sent in start_job. Required for start_job and provide_input; used to recompute the MIP-004 hash.
+         */
+        identifierFromPurchaser?: string;
+        /**
+         * The input_data sent to start_job or provide_input. Defaults to an empty object.
+         */
+        inputData?: {
+            [key: string]: string | number | boolean | unknown | Array<string>;
+        };
+        /**
+         * Required for provide_input: lowercase hex SHA-256 of the canonical input_schema returned by /status. Ignored by other endpoints.
+         */
+        inputSchemaHash?: string;
+        /**
+         * The on-chain agent identifier, once the agent is registered. Enables the identifier comparisons.
+         */
+        expectedAgentIdentifier?: string;
+        /**
+         * Free agents only return an id from start_job.
+         */
+        isFreeAgent?: boolean;
+    };
+    path?: never;
+    query?: never;
+    url: '/agent-validation/probe';
+};
+
+export type PostAgentValidationProbeErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Two probes are already running. Retry later.
+     */
+    503: unknown;
+};
+
+export type PostAgentValidationProbeResponses = {
+    /**
+     * Probe result
+     */
+    200: {
+        status: 'success';
+        data: {
+            /**
+             * HTTP status of the agent response. Null when no request was sent or it failed.
+             */
+            httpStatus: number | null;
+            /**
+             * Time the request took in milliseconds
+             */
+            durationMs: number;
+            /**
+             * Where the agent redirected to. Redirects are never followed.
+             */
+            redirectedTo: string | null;
+            /**
+             * First 20 000 characters of the response body
+             */
+            bodyText: string | null;
+            /**
+             * Findings, each with the reason and the fix
+             */
+            Checks: Array<AgentValidationCheck>;
+        };
+    };
+};
+
+export type PostAgentValidationProbeResponse = PostAgentValidationProbeResponses[keyof PostAgentValidationProbeResponses];
+
+export type PostAgentValidationValidateData = {
+    /**
+     * The JSON text to check
+     */
+    body?: {
+        /**
+         * input_schema checks a MIP-003 input schema; coworker_metadata checks Sokosumi coworker metadata.
+         */
+        kind: 'input_schema' | 'coworker_metadata';
+        /**
+         * The JSON text to check
+         */
+        json: string;
+    };
+    path?: never;
+    query?: never;
+    url: '/agent-validation/validate';
+};
+
+export type PostAgentValidationValidateErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+};
+
+export type PostAgentValidationValidateResponses = {
+    /**
+     * Validation result
+     */
+    200: {
+        status: 'success';
+        data: {
+            /**
+             * Findings, each with the reason and the fix
+             */
+            Checks: Array<AgentValidationCheck>;
+        };
+    };
+};
+
+export type PostAgentValidationValidateResponse = PostAgentValidationValidateResponses[keyof PostAgentValidationValidateResponses];
+
+export type PostAgentValidationHashData = {
+    /**
+     * What to hash
+     */
+    body?: {
+        /**
+         * Which MIP-004 / MIP-003 hash to compute: the input hash, the result hash or the input schema hash.
+         */
+        kind: 'input' | 'result' | 'input_schema';
+        /**
+         * The purchaser nonce. Required for input and result.
+         */
+        identifierFromPurchaser?: string;
+        /**
+         * The input_data to hash (kind input). Defaults to an empty object.
+         */
+        inputData?: {
+            [key: string]: string | number | boolean | unknown | Array<string>;
+        };
+        /**
+         * The result text to hash (kind result).
+         */
+        result?: string;
+        /**
+         * The input_schema JSON text to hash (kind input_schema).
+         */
+        json?: string;
+    };
+    path?: never;
+    query?: never;
+    url: '/agent-validation/hash';
+};
+
+export type PostAgentValidationHashErrors = {
+    /**
+     * A field required for this kind is missing, or json is not valid JSON
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+};
+
+export type PostAgentValidationHashResponses = {
+    /**
+     * Hash
+     */
+    200: {
+        status: 'success';
+        data: {
+            /**
+             * Lowercase hex SHA-256
+             */
+            hash: string;
+            /**
+             * The exact string that was hashed, for comparing with what an agent computes character by character
+             */
+            preimage: string;
+        };
+    };
+};
+
+export type PostAgentValidationHashResponse = PostAgentValidationHashResponses[keyof PostAgentValidationHashResponses];
+
+export type PostExchainReadTokenData = {
+    /**
+     * Optionally, the guarded hot wallet whose Exchain page to show
+     */
+    body?: {
+        /**
+         * A guarded hot wallet; its registered Exchain wallet is shown. Omit to use the node's EXCHAIN_WALLET_ID
+         */
+        hotWalletId?: string;
+    };
+    path?: never;
+    query?: never;
+    url: '/exchain/read-token';
+};
+
+export type PostExchainReadTokenErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * The hot wallet is not found or has no registered Exchain wallet
+     */
+    404: unknown;
+    /**
+     * Exchain could not be reached or refused the request
+     */
+    502: unknown;
+    /**
+     * Exchain co-signing is not configured on this node
+     */
+    503: unknown;
+};
+
+export type PostExchainReadTokenResponses = {
+    /**
+     * Read token minted
+     */
+    200: {
+        status: 'success';
+        data: {
+            /**
+             * Exchain id of the guarded wallet the embedded page shows
+             */
+            walletId: string;
+            /**
+             * The embedded page URL for that wallet, read token included
+             */
+            url: string;
+            /**
+             * Read-only, wallet-scoped Exchain token. Handed to the embedded page when it asks for a refresh
+             */
+            token: string;
+            /**
+             * When the token stops working (Exchain issues 15-minute tokens)
+             */
+            expiresAt: string;
+        };
+    };
+};
+
+export type PostExchainReadTokenResponse = PostExchainReadTokenResponses[keyof PostExchainReadTokenResponses];
+
+export type DeleteWalletGuardedData = {
+    /**
+     * The hot wallet to detach
+     */
+    body?: {
+        /**
+         * The Purchasing hot wallet to detach
+         */
+        hotWalletId: string;
+    };
+    path?: never;
+    query?: never;
+    url: '/wallet/guarded';
+};
+
+export type DeleteWalletGuardedErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Hot wallet not found or not guarded
+     */
+    404: unknown;
+    /**
+     * The hot wallet is busy with a transaction
+     */
+    409: unknown;
+};
+
+export type DeleteWalletGuardedResponses = {
+    /**
+     * Guarded wallet detached
+     */
+    200: {
+        status: 'success';
+        data: {
+            id: string;
+            hotWalletId: string;
+            ownerAddress: string;
+            quorumVkhs: Array<string>;
+            threshold: number;
+            stateTokenName: string;
+            /**
+             * The smart wallet address
+             */
+            scriptAddress: string;
+            /**
+             * Policy id of the state token
+             */
+            policyId: string;
+            exchainWalletId: string | null;
+            /**
+             * The one asset agents pay in: lovelace or <policy>.<nameHex>
+             */
+            governedAsset: string;
+            /**
+             * Stable raw 32-byte Ed25519 Hydra party verification key (hex) registered with Exchain and reused across heads opened for this wallet
+             */
+            hydraPartyVkey: string | null;
+            createdAt: Date;
+            updatedAt: Date;
+        };
+    };
+};
+
+export type DeleteWalletGuardedResponse = DeleteWalletGuardedResponses[keyof DeleteWalletGuardedResponses];
+
+export type GetWalletGuardedData = {
+    body?: never;
+    path?: never;
+    query: {
+        /**
+         * The Purchasing hot wallet
+         */
+        hotWalletId: string;
+    };
+    url: '/wallet/guarded';
+};
+
+export type GetWalletGuardedErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Hot wallet not found
+     */
+    404: unknown;
+};
+
+export type GetWalletGuardedResponses = {
+    /**
+     * Guarded wallet state
+     */
+    200: {
+        status: 'success';
+        data: {
+            /**
+             * Null when the hot wallet is not guarded
+             */
+            guardedWallet: {
+                id: string;
+                hotWalletId: string;
+                ownerAddress: string;
+                quorumVkhs: Array<string>;
+                threshold: number;
+                stateTokenName: string;
+                /**
+                 * The smart wallet address
+                 */
+                scriptAddress: string;
+                /**
+                 * Policy id of the state token
+                 */
+                policyId: string;
+                exchainWalletId: string | null;
+                /**
+                 * The one asset agents pay in: lovelace or <policy>.<nameHex>
+                 */
+                governedAsset: string;
+                /**
+                 * Stable raw 32-byte Ed25519 Hydra party verification key (hex) registered with Exchain and reused across heads opened for this wallet
+                 */
+                hydraPartyVkey: string | null;
+                createdAt: Date;
+                updatedAt: Date;
+            } | null;
+            /**
+             * Null when not guarded or the chain read failed
+             */
+            chain: {
+                /**
+                 * Smart wallet balance, in lovelace
+                 */
+                lovelace: string;
+                /**
+                 * On-chain limit per period, in lovelace
+                 */
+                periodLimitLovelace: string;
+                /**
+                 * Spent in the period the datum last recorded, in lovelace
+                 */
+                spentInPeriodLovelace: string;
+                /**
+                 * Start of that period
+                 */
+                periodStart: Date;
+                /**
+                 * Period length, in milliseconds
+                 */
+                periodLengthMs: string;
+                /**
+                 * Reserve the wallet never spends below, in lovelace
+                 */
+                minBalanceLovelace: string;
+                /**
+                 * Every asset the wallet holds or limits, the state token excluded
+                 */
+                assets: Array<{
+                    /**
+                     * lovelace or <policy><nameHex>
+                     */
+                    unit: string;
+                    /**
+                     * Held by the smart wallet, in minor units
+                     */
+                    quantity: string;
+                    /**
+                     * On-chain limit per period; null when unlisted, so the asset is frozen
+                     */
+                    limit: string | null;
+                    /**
+                     * Spent in the period the datum last recorded; null when unlisted
+                     */
+                    spentInPeriod: string | null;
+                }>;
+            } | null;
+            /**
+             * Why the chain read failed
+             */
+            chainError: string | null;
+        };
+    };
+};
+
+export type GetWalletGuardedResponse = GetWalletGuardedResponses[keyof GetWalletGuardedResponses];
+
+export type PostWalletGuardedData = {
+    /**
+     * The smart wallet parameters and its Exchain registration
+     */
+    body?: {
+        /**
+         * The Purchasing hot wallet whose key is the smart wallet agent
+         */
+        hotWalletId: string;
+        /**
+         * The owner's base address. The owner key never reaches the node
+         */
+        ownerAddress: string;
+        /**
+         * Quorum key hashes baked into the script
+         */
+        quorumVkhs: Array<string>;
+        /**
+         * How many quorum keys must sign
+         */
+        threshold: number;
+        /**
+         * Asset name of the wallet state token (32-byte hex)
+         */
+        stateTokenName: string;
+        /**
+         * The one asset agents pay in: lovelace, or USDM / USDCx where the network has it. The on-chain limit must list it
+         */
+        governedAsset?: string;
+        /**
+         * Set when the wallet is already registered with Exchain
+         */
+        exchainWalletId?: string;
+        /**
+         * Register the wallet with Exchain now, with this mandate
+         */
+        register?: {
+            /**
+             * The mandate Exchain enforces. It cannot change once registered
+             */
+            mandate: {
+                /**
+                 * Largest single lock Exchain co-signs, in minor units of the governed asset
+                 */
+                perTxCap: string;
+                /**
+                 * Daily limit, in minor units of the governed asset. Must equal the wallet's on-chain period limit for it
+                 */
+                daily: string;
+                /**
+                 * Daily limit per seller, in minor units of the governed asset
+                 */
+                perSeller: string;
+                /**
+                 * Daily limit per agent, in minor units of the governed asset
+                 */
+                perAgent: string;
+                /**
+                 * Lifetime limit, in minor units of the governed asset
+                 */
+                envelope: string;
+                /**
+                 * Most payments Exchain co-signs per minute
+                 */
+                burstPerMinute: number;
+            };
+            /**
+             * Optional extra Hydra party verification keys (raw 32-byte hex) to allow for in-head co-signing. Existing local Hydra participant keys for this hot wallet are included automatically.
+             */
+            hydraParties?: Array<string>;
+        };
+    };
+    path?: never;
+    query?: never;
+    url: '/wallet/guarded';
+};
+
+export type PostWalletGuardedErrors = {
+    /**
+     * Not a Purchasing wallet on a V2 source, or the mandate does not match the chain
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Hot wallet not found
+     */
+    404: unknown;
+    /**
+     * Already guarded, or the smart wallet does not verify on chain
+     */
+    409: unknown;
+    /**
+     * Exchain refused or could not be reached
+     */
+    502: unknown;
+    /**
+     * Exchain co-signing is not configured on this node
+     */
+    503: unknown;
+};
+
+export type PostWalletGuardedResponses = {
+    /**
+     * Guarded wallet attached
+     */
+    200: {
+        status: 'success';
+        data: {
+            id: string;
+            hotWalletId: string;
+            ownerAddress: string;
+            quorumVkhs: Array<string>;
+            threshold: number;
+            stateTokenName: string;
+            /**
+             * The smart wallet address
+             */
+            scriptAddress: string;
+            /**
+             * Policy id of the state token
+             */
+            policyId: string;
+            exchainWalletId: string | null;
+            /**
+             * The one asset agents pay in: lovelace or <policy>.<nameHex>
+             */
+            governedAsset: string;
+            /**
+             * Stable raw 32-byte Ed25519 Hydra party verification key (hex) registered with Exchain and reused across heads opened for this wallet
+             */
+            hydraPartyVkey: string | null;
+            createdAt: Date;
+            updatedAt: Date;
+            /**
+             * Exchain's plain-English reading of the mandate, when it registered one
+             */
+            mandateEnglish: string | null;
+        };
+    };
+};
+
+export type PostWalletGuardedResponse = PostWalletGuardedResponses[keyof PostWalletGuardedResponses];
+
+export type PostWalletGuardedPolicyData = {
+    /**
+     * The new limits and the deposit
+     */
+    body?: {
+        /**
+         * The guarded Purchasing hot wallet
+         */
+        hotWalletId: string;
+        /**
+         * The new limit per period for every asset the wallet may move. Replaces the whole limit; must list lovelace, the payment asset and every asset the wallet holds
+         */
+        limits: Array<{
+            /**
+             * lovelace or <policy><nameHex>
+             */
+            unit: string;
+            /**
+             * Minor units (lovelace for ADA)
+             */
+            amount: string;
+        }>;
+        /**
+         * Value the owner address moves into the wallet in the same transaction. Every asset must be in limits
+         */
+        deposit?: Array<{
+            /**
+             * lovelace or <policy><nameHex>
+             */
+            unit: string;
+            /**
+             * Minor units (lovelace for ADA)
+             */
+            amount: string;
+        }>;
+    };
+    path?: never;
+    query?: never;
+    url: '/wallet/guarded/policy';
+};
+
+export type PostWalletGuardedPolicyErrors = {
+    /**
+     * The limits or deposit would leave the wallet unusable
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Hot wallet not found or not guarded
+     */
+    404: unknown;
+    /**
+     * A move or lock is open, the wallet is not on L1, or the owner cannot pay
+     */
+    409: unknown;
+};
+
+export type PostWalletGuardedPolicyResponses = {
+    /**
+     * Unsigned UpdatePolicy transaction
+     */
+    200: {
+        status: 'success';
+        data: {
+            /**
+             * The UpdatePolicy transaction. The owner signs and submits it from their wallet
+             */
+            unsignedTx: string;
+            txHash: string;
+            /**
+             * The wallet UTxO it spends (txHash#index); a purchase lock spending it first voids it
+             */
+            walletUtxoRef: string;
+        };
+    };
+};
+
+export type PostWalletGuardedPolicyResponse = PostWalletGuardedPolicyResponses[keyof PostWalletGuardedPolicyResponses];
+
+export type GetWalletGuardedHydraData = {
+    body?: never;
+    path?: never;
+    query: {
+        /**
+         * The guarded Purchasing hot wallet
+         */
+        hotWalletId: string;
+    };
+    url: '/wallet/guarded/hydra';
+};
+
+export type GetWalletGuardedHydraErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Hot wallet not found or not guarded
+     */
+    404: unknown;
+};
+
+export type GetWalletGuardedHydraResponses = {
+    /**
+     * Guarded wallet location
+     */
+    200: {
+        status: 'success';
+        data: {
+            /**
+             * L2: inside a connected head. L1: on chain. Unknown: neither could be read, e.g. while it moves
+             */
+            location: 'L1' | 'L2' | 'Unknown';
+            hydraHeadId: string | null;
+            /**
+             * The wallet UTxO inside the head (txHash#index)
+             */
+            walletUtxoRef: string | null;
+            /**
+             * The wallet datum and balance where the wallet is now
+             */
+            state: {
+                lovelace: string;
+                periodLimitLovelace: string;
+                spentInPeriodLovelace: string;
+                periodStart: Date;
+                periodLengthMs: string;
+                minBalanceLovelace: string;
+                assets: Array<{
+                    /**
+                     * lovelace or <policy><nameHex>
+                     */
+                    unit: string;
+                    /**
+                     * Held by the smart wallet, in minor units
+                     */
+                    quantity: string;
+                    /**
+                     * On-chain limit per period; null when unlisted, so the asset is frozen
+                     */
+                    limit: string | null;
+                    /**
+                     * Spent in the period the datum last recorded; null when unlisted
+                     */
+                    spentInPeriod: string | null;
+                }>;
+            } | null;
+            l1Error: string | null;
+            /**
+             * The most recent moves, newest first
+             */
+            transfers: Array<{
+                id: string;
+                direction: 'Deposit' | 'Withdraw';
+                status: 'Prepared' | 'Submitted' | 'Confirmed' | 'Expired' | 'Failed';
+                hydraHeadId: string;
+                /**
+                 * The deposit L1 transaction id, or the in-head decommit transaction id
+                 */
+                txHash: string;
+                /**
+                 * The wallet UTxO this transfer moves (txHash#index)
+                 */
+                walletUtxoRef: string;
+                /**
+                 * The owner must sign and submit before this moment
+                 */
+                signBefore: Date | null;
+                /**
+                 * Deposit only: after this an unabsorbed deposit can be recovered to L1
+                 */
+                recoverableAt: Date | null;
+                submittedAt: Date | null;
+                confirmedAt: Date | null;
+                failureReason: string | null;
+                createdAt: Date;
+            }>;
+        };
+    };
+};
+
+export type GetWalletGuardedHydraResponse = GetWalletGuardedHydraResponses[keyof GetWalletGuardedHydraResponses];
+
+export type PostWalletGuardedHydraDepositData = {
+    /**
+     * The guarded hot wallet and the target head
+     */
+    body?: {
+        /**
+         * The guarded Purchasing hot wallet
+         */
+        hotWalletId: string;
+        /**
+         * The open head the hot wallet takes part in
+         */
+        hydraHeadId: string;
+    };
+    path?: never;
+    query?: never;
+    url: '/wallet/guarded/hydra/deposit';
+};
+
+export type PostWalletGuardedHydraDepositErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Hot wallet not found, not guarded, or Hydra head not found
+     */
+    404: unknown;
+    /**
+     * The wallet is already in a head or cannot be read on L1, the head is not usable, or another transfer is open
+     */
+    409: unknown;
+    /**
+     * No connection to the Hydra head, or the node could not build the transaction
+     */
+    502: unknown;
+};
+
+export type PostWalletGuardedHydraDepositResponses = {
+    /**
+     * Deposit prepared
+     */
+    200: {
+        status: 'success';
+        data: {
+            transfer: {
+                id: string;
+                direction: 'Deposit' | 'Withdraw';
+                status: 'Prepared' | 'Submitted' | 'Confirmed' | 'Expired' | 'Failed';
+                hydraHeadId: string;
+                /**
+                 * The deposit L1 transaction id, or the in-head decommit transaction id
+                 */
+                txHash: string;
+                /**
+                 * The wallet UTxO this transfer moves (txHash#index)
+                 */
+                walletUtxoRef: string;
+                /**
+                 * The owner must sign and submit before this moment
+                 */
+                signBefore: Date | null;
+                /**
+                 * Deposit only: after this an unabsorbed deposit can be recovered to L1
+                 */
+                recoverableAt: Date | null;
+                submittedAt: Date | null;
+                confirmedAt: Date | null;
+                failureReason: string | null;
+                createdAt: Date;
+            };
+            /**
+             * Sign this with the owner key (partial sign) and send it back to the submit endpoint
+             */
+            unsignedTx: string;
+        };
+    };
+};
+
+export type PostWalletGuardedHydraDepositResponse = PostWalletGuardedHydraDepositResponses[keyof PostWalletGuardedHydraDepositResponses];
+
+export type PostWalletGuardedHydraDepositSubmitData = {
+    /**
+     * The prepared deposit with the owner witness added
+     */
+    body?: {
+        /**
+         * The Prepared transfer
+         */
+        transferId: string;
+        /**
+         * The prepared transaction with the owner witness added
+         */
+        signedTx: string;
+    };
+    path?: never;
+    query?: never;
+    url: '/wallet/guarded/hydra/deposit/submit';
+};
+
+export type PostWalletGuardedHydraDepositSubmitErrors = {
+    /**
+     * signedTx is not valid, changes the prepared body, or lacks the owner witness
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Transfer not found
+     */
+    404: unknown;
+    /**
+     * The transfer is not Prepared, or it expired before it was signed
+     */
+    409: unknown;
+    /**
+     * No connection to the Hydra head
+     */
+    502: unknown;
+};
+
+export type PostWalletGuardedHydraDepositSubmitResponses = {
+    /**
+     * Deposit submitted
+     */
+    200: {
+        status: 'success';
+        data: {
+            transfer: {
+                id: string;
+                direction: 'Deposit' | 'Withdraw';
+                status: 'Prepared' | 'Submitted' | 'Confirmed' | 'Expired' | 'Failed';
+                hydraHeadId: string;
+                /**
+                 * The deposit L1 transaction id, or the in-head decommit transaction id
+                 */
+                txHash: string;
+                /**
+                 * The wallet UTxO this transfer moves (txHash#index)
+                 */
+                walletUtxoRef: string;
+                /**
+                 * The owner must sign and submit before this moment
+                 */
+                signBefore: Date | null;
+                /**
+                 * Deposit only: after this an unabsorbed deposit can be recovered to L1
+                 */
+                recoverableAt: Date | null;
+                submittedAt: Date | null;
+                confirmedAt: Date | null;
+                failureReason: string | null;
+                createdAt: Date;
+            };
+        };
+    };
+};
+
+export type PostWalletGuardedHydraDepositSubmitResponse = PostWalletGuardedHydraDepositSubmitResponses[keyof PostWalletGuardedHydraDepositSubmitResponses];
+
+export type PostWalletGuardedHydraDepositRecoverData = {
+    /**
+     * The deposit to recover
+     */
+    body?: {
+        /**
+         * The Submitted deposit the head never took in
+         */
+        transferId: string;
+    };
+    path?: never;
+    query?: never;
+    url: '/wallet/guarded/hydra/deposit/recover';
+};
+
+export type PostWalletGuardedHydraDepositRecoverErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Deposit not found
+     */
+    404: unknown;
+    /**
+     * The deposit is not Submitted, its deadline has not passed, the head already holds the wallet, the node refused, or L1 shows the deposit already spent
+     */
+    409: unknown;
+    /**
+     * The recover could not be built or submitted on L1
+     */
+    502: unknown;
+};
+
+export type PostWalletGuardedHydraDepositRecoverResponses = {
+    /**
+     * Recovery requested
+     */
+    200: {
+        status: 'success';
+        data: {
+            transfer: {
+                id: string;
+                direction: 'Deposit' | 'Withdraw';
+                status: 'Prepared' | 'Submitted' | 'Confirmed' | 'Expired' | 'Failed';
+                hydraHeadId: string;
+                /**
+                 * The deposit L1 transaction id, or the in-head decommit transaction id
+                 */
+                txHash: string;
+                /**
+                 * The wallet UTxO this transfer moves (txHash#index)
+                 */
+                walletUtxoRef: string;
+                /**
+                 * The owner must sign and submit before this moment
+                 */
+                signBefore: Date | null;
+                /**
+                 * Deposit only: after this an unabsorbed deposit can be recovered to L1
+                 */
+                recoverableAt: Date | null;
+                submittedAt: Date | null;
+                confirmedAt: Date | null;
+                failureReason: string | null;
+                createdAt: Date;
+            };
+            /**
+             * Null when the node confirmed the request; otherwise why the outcome is not known yet
+             */
+            reason: string | null;
+        };
+    };
+};
+
+export type PostWalletGuardedHydraDepositRecoverResponse = PostWalletGuardedHydraDepositRecoverResponses[keyof PostWalletGuardedHydraDepositRecoverResponses];
+
+export type PostWalletGuardedHydraWithdrawData = {
+    /**
+     * The guarded hot wallet
+     */
+    body?: {
+        /**
+         * The guarded Purchasing hot wallet
+         */
+        hotWalletId: string;
+    };
+    path?: never;
+    query?: never;
+    url: '/wallet/guarded/hydra/withdraw';
+};
+
+export type PostWalletGuardedHydraWithdrawErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Hot wallet not found, not guarded, or Hydra head not found
+     */
+    404: unknown;
+    /**
+     * The wallet is not in a connected head, the head is not usable, the hot wallet has no collateral in the head, or another transfer is open
+     */
+    409: unknown;
+    /**
+     * No connection to the Hydra head, or the node could not build the transaction
+     */
+    502: unknown;
+};
+
+export type PostWalletGuardedHydraWithdrawResponses = {
+    /**
+     * Withdraw prepared
+     */
+    200: {
+        status: 'success';
+        data: {
+            transfer: {
+                id: string;
+                direction: 'Deposit' | 'Withdraw';
+                status: 'Prepared' | 'Submitted' | 'Confirmed' | 'Expired' | 'Failed';
+                hydraHeadId: string;
+                /**
+                 * The deposit L1 transaction id, or the in-head decommit transaction id
+                 */
+                txHash: string;
+                /**
+                 * The wallet UTxO this transfer moves (txHash#index)
+                 */
+                walletUtxoRef: string;
+                /**
+                 * The owner must sign and submit before this moment
+                 */
+                signBefore: Date | null;
+                /**
+                 * Deposit only: after this an unabsorbed deposit can be recovered to L1
+                 */
+                recoverableAt: Date | null;
+                submittedAt: Date | null;
+                confirmedAt: Date | null;
+                failureReason: string | null;
+                createdAt: Date;
+            };
+            /**
+             * Sign this with the owner key (partial sign) and send it back to the submit endpoint
+             */
+            unsignedTx: string;
+        };
+    };
+};
+
+export type PostWalletGuardedHydraWithdrawResponse = PostWalletGuardedHydraWithdrawResponses[keyof PostWalletGuardedHydraWithdrawResponses];
+
+export type PostWalletGuardedHydraWithdrawSubmitData = {
+    /**
+     * The prepared withdraw with the owner witness added
+     */
+    body?: {
+        /**
+         * The Prepared transfer
+         */
+        transferId: string;
+        /**
+         * The prepared transaction with the owner witness added
+         */
+        signedTx: string;
+    };
+    path?: never;
+    query?: never;
+    url: '/wallet/guarded/hydra/withdraw/submit';
+};
+
+export type PostWalletGuardedHydraWithdrawSubmitErrors = {
+    /**
+     * signedTx is not valid, changes the prepared body, or lacks the owner witness
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Transfer not found
+     */
+    404: unknown;
+    /**
+     * The transfer is not Prepared, or it expired before it was signed
+     */
+    409: unknown;
+    /**
+     * No connection to the Hydra head
+     */
+    502: unknown;
+};
+
+export type PostWalletGuardedHydraWithdrawSubmitResponses = {
+    /**
+     * Withdraw submitted
+     */
+    200: {
+        status: 'success';
+        data: {
+            transfer: {
+                id: string;
+                direction: 'Deposit' | 'Withdraw';
+                status: 'Prepared' | 'Submitted' | 'Confirmed' | 'Expired' | 'Failed';
+                hydraHeadId: string;
+                /**
+                 * The deposit L1 transaction id, or the in-head decommit transaction id
+                 */
+                txHash: string;
+                /**
+                 * The wallet UTxO this transfer moves (txHash#index)
+                 */
+                walletUtxoRef: string;
+                /**
+                 * The owner must sign and submit before this moment
+                 */
+                signBefore: Date | null;
+                /**
+                 * Deposit only: after this an unabsorbed deposit can be recovered to L1
+                 */
+                recoverableAt: Date | null;
+                submittedAt: Date | null;
+                confirmedAt: Date | null;
+                failureReason: string | null;
+                createdAt: Date;
+            };
+        };
+    };
+};
+
+export type PostWalletGuardedHydraWithdrawSubmitResponse = PostWalletGuardedHydraWithdrawSubmitResponses[keyof PostWalletGuardedHydraWithdrawSubmitResponses];
 
 export type DeleteTxSyncQuarantineData = {
     /**

@@ -75,3 +75,22 @@ describe('Blockfrost Init admission reader', () => {
 		expect(wasCalled).toBe(false);
 	});
 });
+
+it('reads Koios epoch parameters without using a Blockfrost credential', async () => {
+	const original = process.env;
+	process.env = { ...original, CARDANO_PROVIDER_PREPROD: 'koios', KOIOS_API_KEY_PREPROD: 'test' };
+	try {
+		let request = '';
+		const params = await readBlockfrostLatestParameters('preprod', 'missing', async (input, init) => {
+			const headers = new Headers(init?.headers);
+			request = [input, headers.get('authorization'), headers.has('project_id')].join(' ');
+			return Response.json([PARAMETERS]);
+		});
+		expect(request).toBe(
+			'https://preprod.koios.rest/api/v1/epoch_params?order=epoch_no.desc&limit=1 Bearer test false',
+		);
+		expect(params).toEqual(PARAMETERS);
+	} finally {
+		process.env = original;
+	}
+});

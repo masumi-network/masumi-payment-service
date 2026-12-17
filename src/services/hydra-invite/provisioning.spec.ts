@@ -24,6 +24,7 @@ const mockCreate = jest.fn() as AnyMock;
 const mockAcknowledge = jest.fn() as AnyMock;
 const mockProvision = jest.fn() as AnyMock;
 const mockFetchCapabilities = jest.fn() as AnyMock;
+const mockGuardedWalletFindUnique = jest.fn() as AnyMock;
 
 class HydraHostRequestError extends Error {
 	constructor(
@@ -38,6 +39,7 @@ jest.unstable_mockModule('@masumi/payment-core/db', () => ({
 	prisma: {
 		hydraHost: { findMany: mockFindMany, findUnique: mockHostFindUnique },
 		hydraLocalParticipant: { findFirst: mockFindFirst, create: mockCreate },
+		guardedWallet: { findUnique: mockGuardedWalletFindUnique },
 	},
 }));
 
@@ -88,6 +90,7 @@ beforeAll(async () => {
 
 beforeEach(() => {
 	jest.clearAllMocks();
+	mockGuardedWalletFindUnique.mockResolvedValue(null);
 	mockFetchCapabilities.mockResolvedValue({
 		exchangePort: 4600,
 		exchangeUrl: 'https://exchange.example.com:4600/exchange',
@@ -381,5 +384,58 @@ describe('reserveNodeForExchange', () => {
 	it('reads the hosts oldest first', async () => {
 		await reserveNodeForExchange(Network.Preprod, 'wallet-1', 'nonce-1', PERIODS);
 		expect(mockFindMany).toHaveBeenCalledWith(expect.objectContaining({ orderBy: { createdAt: 'asc' } }));
+	});
+
+	it('passes the guarded wallet stable hydraSigningKey when provisioning a node', async () => {
+		const stableVkey = 'ab'.repeat(32);
+		const stableSk = `5820${'cd'.repeat(32)}`;
+		mockGuardedWalletFindUnique.mockResolvedValue({
+			hydraPartyVkey: stableVkey,
+			hydraSigningKeyEncrypted: `enc:${stableSk}`,
+		});
+		mockProvision.mockResolvedValue({
+			nodeId: 'node-guarded',
+			advertise: '127.0.0.1:5001',
+			peerPort: 5001,
+			hydraVerificationKey: `5820${stableVkey}`,
+			cardanoVerificationKey: `5820${'ee'.repeat(32)}`,
+			secrets: { hydraSigningKey: stableSk, cardanoSigningKey: `5820${'ff'.repeat(32)}` },
+		});
+
+		await reserveNodeForExchange(Network.Preprod, 'wallet-1', 'nonce-1', PERIODS);
+
+		expect(mockProvision).toHaveBeenCalledWith(
+			expect.any(String),
+			expect.any(String),
+			'nonce-1',
+			expect.objectContaining({ ...PERIODS, hydraSigningKey: stableSk }),
+			expect.anything(),
+		);
+		expect(mockAcknowledge).toHaveBeenCalled();
+	});
+
+	it('refuses with 409 if an older Hydra Host ignores the guarded wallet stable hydraSigningKey', async () => {
+		const stableVkey = 'ab'.repeat(32);
+		const otherVkey = '12'.repeat(32);
+		const stableSk = `5820${'cd'.repeat(32)}`;
+		mockGuardedWalletFindUnique.mockResolvedValue({
+			hydraPartyVkey: stableVkey,
+			hydraSigningKeyEncrypted: `enc:${stableSk}`,
+		});
+		mockProvision.mockResolvedValue({
+			nodeId: 'node-old-host',
+			advertise: '127.0.0.1:5001',
+			peerPort: 5001,
+			hydraVerificationKey: `5820${otherVkey}`,
+			cardanoVerificationKey: `5820${'ee'.repeat(32)}`,
+			secrets: { hydraSigningKey: `5820${'34'.repeat(32)}`, cardanoSigningKey: `5820${'ff'.repeat(32)}` },
+		});
+
+		await expect(reserveNodeForExchange(Network.Preprod, 'wallet-1', 'nonce-1', PERIODS)).rejects.toMatchObject({
+			status: 409,
+			message: expect.stringMatching(/ignored the guarded wallet's stable Hydra party key/),
+		});
+		expect(mockCreate).not.toHaveBeenCalled();
+		expect(mockAcknowledge).not.toHaveBeenCalled();
 	});
 });

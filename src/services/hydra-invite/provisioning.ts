@@ -17,6 +17,7 @@ import createHttpError from 'http-errors';
 import { Network } from '@/generated/prisma/client';
 import { prisma } from '@masumi/payment-core/db';
 import { decrypt, encrypt } from '@/utils/security/encryption';
+import { deriveHydraVerificationKeyCborHex, hydraVerificationKeyRawHex } from '@/lib/hydra/hydra/keys';
 import {
 	HydraHostRequestError,
 	acknowledgeEscrowOnHost,
@@ -440,13 +441,31 @@ async function reserveNodeOnSelectedHost(
 	// script spend, after funds are committed.
 	assertHostCompatible(capabilities, expectedHostCapabilitiesForNetwork(network));
 
+	const guardedWallet = await prisma.guardedWallet.findUnique({
+		where: { hotWalletId: localHotWalletId },
+		select: { hydraPartyVkey: true, hydraSigningKeyEncrypted: true },
+	});
+	const stableHydraSigningKey =
+		guardedWallet?.hydraSigningKeyEncrypted != null ? decrypt(guardedWallet.hydraSigningKeyEncrypted) : undefined;
+	const expectedHydraPartyVkey =
+		stableHydraSigningKey !== undefined
+			? (guardedWallet?.hydraPartyVkey?.toLowerCase() ??
+				hydraVerificationKeyRawHex(deriveHydraVerificationKeyCborHex(stableHydraSigningKey)))
+			: null;
+
 	// Free slots are left to the Host. It looks up the nonce before it takes a
 	// port, so a replay of a node it already holds still succeeds on a full Host.
 	// A check here, from the reported slot count, refused that replay: a retried
 	// redemption could then never ack the node it had reserved.
 	let provisioned;
 	try {
-		provisioned = await provisionNodeOnHost(host.baseUrl, host.adminToken, nonce, periods, transport);
+		provisioned = await provisionNodeOnHost(
+			host.baseUrl,
+			host.adminToken,
+			nonce,
+			stableHydraSigningKey !== undefined ? { ...periods, hydraSigningKey: stableHydraSigningKey } : periods,
+			transport,
+		);
 	} catch (error) {
 		if (error instanceof HydraHostRequestError && error.status === HOST_FULL_STATUS) {
 			throw new HostIncompatibleError(
@@ -471,6 +490,15 @@ async function reserveNodeOnSelectedHost(
 			throw createHttpError(409, `the hydra host at ${host.baseUrl} refused to provision a node: ${error.message}`);
 		}
 		throw error;
+	}
+	if (
+		expectedHydraPartyVkey !== null &&
+		hydraVerificationKeyRawHex(provisioned.hydraVerificationKey) !== expectedHydraPartyVkey
+	) {
+		throw createHttpError(
+			409,
+			`the hydra host at ${host.baseUrl} ignored the guarded wallet's stable Hydra party key; upgrade hydra-host so Exchain trusts heads opened for this wallet`,
+		);
 	}
 	const urls = hostNodeUrls(host.baseUrl, provisioned.nodeId, transport);
 

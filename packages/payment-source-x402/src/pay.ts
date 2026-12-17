@@ -1,6 +1,7 @@
 import createHttpError from 'http-errors';
 import { encodePaymentSignatureHeader } from '@x402/core/http';
-import type { PaymentRequired, PaymentRequirements } from '@x402/core/types';
+import type { PaymentPayload, PaymentRequired, PaymentRequirements } from '@x402/core/types';
+import type { ExactEIP3009Payload, ExactPermit2Payload } from '@x402/evm';
 import { appendPaymentIdentifierToExtensions, PAYMENT_IDENTIFIER } from '@x402/extensions/payment-identifier';
 import {
 	X402CounterpartyRole,
@@ -14,6 +15,8 @@ import { logger } from '@masumi/payment-core/logger';
 import { isAllowedCaip2Network } from '@masumi/payment-core/network';
 import { POSTGRES_BIGINT_MAX } from '@masumi/payment-core/payment-source';
 import { readAssetAmount } from './balance';
+import { restoreX402ReservedCredits, type X402CreditReservation } from './credit-refund';
+import type { ExchainJsonObject, ExchainX402Config, ExchainX402Offer } from './exchain-client';
 import { getClientForWallet } from './facilitator';
 import {
 	getManagedWalletOrThrow,
@@ -23,7 +26,8 @@ import {
 	type X402OwnerScopeInput,
 } from './internal';
 import { encryptPaymentPayloadForStorage, getPaymentIdentifier, hashX402PaymentPayload } from './payload';
-import { EXACT_SCHEME, requirementsMatch } from './requirements';
+import { AUTHORIZATION_METHOD_EIP3009, AUTHORIZATION_METHOD_PERMIT2 } from './outbound-authorization';
+import { EXACT_SCHEME, MAX_X402_TIMEOUT_SECONDS, requirementsMatch } from './requirements';
 
 // Reserve the key's usage credits for an outbound payment and create the PaymentRequired
 // attempt in one transaction. Network is structural (networkId, already validated to match
@@ -148,6 +152,8 @@ async function reserveCreditsForAttempt({
 				asset,
 				amount,
 				payTo,
+				reservedCreditUnit: creditRowId != null ? creditUnit : null,
+				reservedCreditRowId: creditRowId,
 			},
 			select: { id: true },
 		});
@@ -159,89 +165,96 @@ async function reserveCreditsForAttempt({
 }
 
 /**
- * Undo what the reservation debited. Signing happens after the reservation has
- * committed, so a failure there leaves an attempt that is marked Failed with no
- * payment made — the key's usage credits may not stay debited for it.
+ * Mark an attempt whose signing failed as Failed and give its reservation back, in one
+ * transaction and only while the attempt is still PaymentRequired. If the Verified write did
+ * commit (the client saw an error anyway), a signed authorization is out: the outbound settlement
+ * check resolves that attempt from the chain, and refunding here too would refund twice.
+ *
+ * May not throw: a propagated error would replace the original signing error with a transient
+ * DB one. Failures are logged with full context for manual reconciliation instead.
  */
-async function refundReservation(
-	reservation: {
-		apiKeyId: string;
-		creditUnit: string | null;
-		creditRowId: string | null;
-		amount: bigint;
-	} | null,
-) {
-	if (reservation == null) return;
-	// An unlimited key debited no credits, so there is nothing to restore. Without
-	// this a signing failure would permanently burn the key's credits for a payment
-	// that never happened.
-	//
-	// May not throw out of here: a propagated error would skip the caller's
-	// Failed-status update and replace the original signing error with a transient
-	// DB one — leaving the attempt open AND the ledger debited with no trace.
-	// Failures are logged with full context for manual reconciliation instead.
-	//
-	// Pinned to the row the reservation actually debited. Matching on
-	// (apiKeyId, unit) instead would credit whichever row holds that unit now — so
-	// an admin credit reset between debit and refund would inflate the replacement
-	// balance by an amount that was never spent from it.
-	if (reservation.creditRowId != null && reservation.creditUnit != null) {
-		try {
-			const result = await prisma.unitValue.updateMany({
-				where: { id: reservation.creditRowId },
-				data: { amount: { increment: reservation.amount } },
+async function failUnsignedAttempt(reservation: X402CreditReservation & { attemptId: string }) {
+	const context = {
+		attemptId: reservation.attemptId,
+		apiKeyId: '[REDACTED]',
+		unit: reservation.creditUnit,
+		creditRowId: reservation.creditRowId,
+		amount: reservation.amount.toString(),
+	};
+	try {
+		await prisma.$transaction(async (tx) => {
+			const failed = await tx.x402PaymentAttempt.updateMany({
+				where: { id: reservation.attemptId, status: X402PaymentStatus.PaymentRequired },
+				data: {
+					status: X402PaymentStatus.Failed,
+					errorReason: 'x402_sign_failed',
+					// Generic, user-safe message only. The raw error (which can embed the
+					// configured RPC URL / request internals) is re-thrown by the caller and logged
+					// server-side by the route's error handler — it is never persisted here.
+					errorMessage: 'x402 payment signing failed',
+				},
 			});
-			if (result.count !== 1) {
-				// The pinned row is gone. Credit the key's current row for the same unit
-				// instead of dropping the refund: the debit really did reduce this key's
-				// balance for this unit, so the amount is owed to it wherever that balance
-				// now lives (a Cardano purchase consolidating duplicates, or an admin
-				// rewriting the unit, can retire the id). Scoped to (apiKeyId, unit) so it
-				// can never credit another key or another asset.
-				//
-				// Resolved to ONE row id first. Incrementing on (apiKeyId, unit) directly
-				// would credit EVERY row for that unit, and the ledger permits duplicates
-				// (which is why the reservation above consolidates them), so a two-row unit
-				// would be refunded twice — silently widening the only spend cap this key
-				// has. The count check below cannot undo that: the write already landed.
-				const replacement = await prisma.unitValue.findFirst({
-					where: { apiKeyId: reservation.apiKeyId, unit: reservation.creditUnit },
-					orderBy: { id: 'asc' },
-					select: { id: true },
-				});
-				const fallback = replacement
-					? await prisma.unitValue.updateMany({
-							where: { id: replacement.id },
-							data: { amount: { increment: reservation.amount } },
-						})
-					: { count: 0 };
-				if (fallback.count === 1) {
-					logger.warn('x402 usage-credit refund fell back to the current row for the unit (debited row retired)', {
-						apiKeyId: '[REDACTED]',
-						unit: reservation.creditUnit,
-						creditRowId: reservation.creditRowId,
-						amount: reservation.amount.toString(),
-					});
-				} else {
-					logger.error('x402 usage-credit refund failed: no row for the debited unit — needs reconciliation', {
-						apiKeyId: '[REDACTED]',
-						unit: reservation.creditUnit,
-						creditRowId: reservation.creditRowId,
-						matchedRows: fallback.count,
-						amount: reservation.amount.toString(),
-					});
-				}
+			if (failed.count !== 1) {
+				logger.warn(
+					'x402 signing failed after the attempt left PaymentRequired; the settlement check resolves it',
+					context,
+				);
+				return;
 			}
-		} catch (error) {
-			logger.error('x402 usage-credit refund threw; credits remain debited — needs manual reconciliation', {
-				apiKeyId: '[REDACTED]',
-				unit: reservation.creditUnit,
-				creditRowId: reservation.creditRowId,
-				amount: reservation.amount.toString(),
+			const result = await restoreX402ReservedCredits(tx, reservation);
+			if (result === 'fallback') {
+				logger.warn(
+					'x402 usage-credit refund fell back to the current row for the unit (debited row retired)',
+					context,
+				);
+			} else if (result === 'missing') {
+				logger.error('x402 usage-credit refund failed: no row for the debited unit — needs reconciliation', context);
+			}
+		});
+	} catch (error) {
+		logger.error(
+			'x402 could not fail the attempt and refund its reservation; credits remain debited — needs manual reconciliation',
+			{
+				...context,
 				error,
-			});
-		}
+			},
+		);
 	}
+}
+
+// The largest instant a JS Date (and so a Postgres timestamp via Prisma) can hold.
+const MAX_DATE_MS = 8.64e15;
+
+function expiryDate(unixSeconds: string | undefined): Date | null {
+	if (unixSeconds == null || !/^\d+$/.test(unixSeconds)) return null;
+	const ms = BigInt(unixSeconds) * 1000n;
+	return ms > BigInt(MAX_DATE_MS) ? null : new Date(Number(ms));
+}
+
+// The authorization method, nonce and expiry the outbound settlement check reads. Without them
+// the check never resolves the attempt, so a payload it cannot read is logged for reconciliation.
+function authorizationColumns(attemptId: string, paymentPayload: PaymentPayload) {
+	const payload = paymentPayload.payload as Partial<ExactEIP3009Payload & ExactPermit2Payload> | undefined;
+	const eip3009 = payload?.authorization;
+	const permit2 = payload?.permit2Authorization;
+	const columns =
+		eip3009 != null
+			? { method: AUTHORIZATION_METHOD_EIP3009, nonce: eip3009.nonce?.toLowerCase(), expiry: eip3009.validBefore }
+			: permit2 != null
+				? { method: AUTHORIZATION_METHOD_PERMIT2, nonce: permit2.nonce, expiry: permit2.deadline }
+				: null;
+	const validBefore = expiryDate(columns?.expiry);
+	if (columns == null || typeof columns.nonce !== 'string' || validBefore == null) {
+		logger.warn('x402 outbound payment has no readable authorization expiry; it will not be resolved automatically', {
+			attemptId,
+		});
+		return {};
+	}
+	return {
+		authorizationMethod: columns.method,
+		authorizationNonce: columns.nonce,
+		authorizationValidBefore: validBefore,
+	};
 }
 
 /**
@@ -255,6 +268,51 @@ export function x402CreditUnit(caip2Network: string, asset: string): string {
 	return `${caip2Network}:${normalizeAddress(asset)}`;
 }
 
+function extractOfferFromPaymentRequired(
+	paymentRequired: PaymentRequired,
+	selectedIndex: number,
+): ExchainX402Offer | undefined {
+	const ext = paymentRequired.extensions?.['offer-receipt'];
+	if (typeof ext !== 'object' || ext == null) return undefined;
+	const info = (ext as { info?: unknown }).info;
+	if (typeof info !== 'object' || info == null) return undefined;
+	const offers = (info as { offers?: unknown }).offers;
+	if (!Array.isArray(offers)) return undefined;
+	const offerList: unknown[] = offers;
+	const matching: unknown =
+		offerList.find((item) => {
+			if (typeof item !== 'object' || item == null) return false;
+			const idx = (item as { acceptIndex?: unknown }).acceptIndex;
+			return typeof idx === 'number' && idx === selectedIndex;
+		}) ?? offerList[selectedIndex];
+	if (typeof matching !== 'object' || matching == null) return undefined;
+	const candidate = matching as {
+		format?: unknown;
+		acceptIndex?: unknown;
+		payload?: unknown;
+		signature?: unknown;
+	};
+	if (
+		(candidate.format !== 'eip712' && candidate.format !== 'jws') ||
+		typeof candidate.signature !== 'string' ||
+		candidate.signature.length === 0
+	) {
+		return undefined;
+	}
+	return {
+		format: candidate.format,
+		signature: candidate.signature,
+		...(typeof candidate.acceptIndex === 'number' &&
+		Number.isInteger(candidate.acceptIndex) &&
+		candidate.acceptIndex >= 0
+			? { acceptIndex: candidate.acceptIndex }
+			: {}),
+		...(typeof candidate.payload === 'object' && candidate.payload != null && !Array.isArray(candidate.payload)
+			? { payload: candidate.payload as ExchainJsonObject }
+			: {}),
+	};
+}
+
 export async function createX402Payment({
 	apiKeyId,
 	caip2NetworkLimit,
@@ -265,6 +323,7 @@ export async function createX402Payment({
 	paymentIdentifier,
 	ownerScope = X402_UNRESTRICTED,
 	usageLimited,
+	exchainConfigOverride,
 }: {
 	apiKeyId: string;
 	caip2NetworkLimit: string[] | null;
@@ -281,6 +340,7 @@ export async function createX402Payment({
 	 * uncapped with nothing in the type system or the logs to flag it.
 	 */
 	usageLimited: boolean;
+	exchainConfigOverride?: Partial<ExchainX402Config>;
 }) {
 	const accepts = paymentRequired.accepts;
 	if (!Array.isArray(accepts) || accepts.length === 0) {
@@ -298,6 +358,9 @@ export async function createX402Payment({
 		const amount = BigInt(requirement.amount);
 		if (amount <= 0n || amount > POSTGRES_BIGINT_MAX) return false;
 		if (!/^eip155:\d+$/.test(requirement.network)) return false;
+		// The signed authorization stays usable (and its credits reserved) for this long, so a
+		// seller may not pick it freely. Same cap as registered sources.
+		if (requirement.maxTimeoutSeconds > MAX_X402_TIMEOUT_SECONDS) return false;
 		if (!isAllowedCaip2Network(caip2NetworkLimit, requirement.network)) return false;
 		if (preferredNetwork != null && requirement.network !== preferredNetwork) return false;
 		if (preferredAsset != null && normalizeAddress(requirement.asset) !== normalizeAddress(preferredAsset)) {
@@ -335,7 +398,14 @@ export async function createX402Payment({
 		throw createHttpError(400, 'No forwarded x402 payment requirement matches the managed wallet network');
 	}
 
-	const { client, network, payer, publicClient } = await getClientForWallet(evmWalletId, selected.network, ownerScope);
+	const selectedIndex = accepts.findIndex((option) => requirementsMatch(option, selected));
+
+	const { client, network, payer, publicClient, setCosignContext, getCapturedReceipt } = await getClientForWallet(
+		evmWalletId,
+		selected.network,
+		ownerScope,
+		exchainConfigOverride,
+	);
 
 	// The real spend ceiling for a node-custodial wallet is its on-chain balance, so reject early
 	// when the wallet cannot cover the transfer (the authorization would otherwise fail at settle).
@@ -388,10 +458,38 @@ export async function createX402Payment({
 		requirements: selected,
 	});
 
+	setCosignContext({
+		attemptId: reservation.attemptId,
+		apiKeyId,
+		caip2Network: selected.network,
+		asset: selected.asset,
+		amount: selected.amount,
+		payTo: selected.payTo,
+		...(paymentRequired.resource?.url != null ? { resourceUrl: paymentRequired.resource.url } : {}),
+		...(paymentIdentifier != null ? { paymentIdentifier } : {}),
+		...(selectedIndex >= 0
+			? (() => {
+					const offer = extractOfferFromPaymentRequired(paymentRequired, selectedIndex);
+					return offer != null ? { offer } : {};
+				})()
+			: {}),
+	});
+
 	try {
 		// Local signing only — this service never sends the buyer's request. The agent
 		// retries its own request with the returned X-PAYMENT header.
-		const paymentPayload = await client.createPaymentPayload(paymentRequired);
+		const rawPaymentPayload = await client.createPaymentPayload(paymentRequired);
+		const exchainReceipt = getCapturedReceipt();
+		const paymentPayload: PaymentPayload =
+			exchainReceipt != null
+				? {
+						...rawPaymentPayload,
+						extensions: {
+							...(rawPaymentPayload.extensions ?? {}),
+							'exchain-guard': { receipt: exchainReceipt },
+						},
+					}
+				: rawPaymentPayload;
 		const xPaymentHeader = encodePaymentSignatureHeader(paymentPayload);
 		const paymentPayloadHash = hashX402PaymentPayload(paymentPayload);
 		const identifier = getPaymentIdentifier(paymentPayload);
@@ -412,6 +510,8 @@ export async function createX402Payment({
 				paymentPayloadHash,
 				paymentPayload: encryptPaymentPayloadForStorage(paymentPayload),
 				paymentIdentifier: identifier.id,
+				payerAddress: normalizeAddress(payer),
+				...authorizationColumns(reservation.attemptId, paymentPayload),
 			},
 		});
 
@@ -428,28 +528,7 @@ export async function createX402Payment({
 			paymentIdentifier: identifier.id,
 		};
 	} catch (error) {
-		// Refund first so that a failure to record the Failed status can never leak the
-		// reserved credits; the status update is best-effort and must not mask
-		// the error.
-		await refundReservation(reservation);
-		await prisma.x402PaymentAttempt
-			.update({
-				where: { id: reservation.attemptId },
-				data: {
-					status: X402PaymentStatus.Failed,
-					errorReason: 'x402_sign_failed',
-					// Generic, user-safe message only. The raw error (which can embed the
-					// configured RPC URL / request internals) is re-thrown below and logged
-					// server-side by the route's error handler — it is never persisted here.
-					errorMessage: 'x402 payment signing failed',
-				},
-			})
-			.catch((updateError: unknown) => {
-				logger.error('x402 failed to record Failed status after refunding reservation', {
-					attemptId: reservation.attemptId,
-					error: updateError,
-				});
-			});
+		await failUnsignedAttempt(reservation);
 		// Intentional HttpErrors (e.g. a 400 validation reject thrown above) carry a
 		// safe, deliberate message and status — propagate them unchanged. Only unexpected
 		// errors (raw signing/RPC failures, which can embed the configured RPC URL) are

@@ -446,7 +446,7 @@ export async function executeHydraTopup(params: ExecuteHydraTopupParams): Promis
 		// The release is fenced on this claim's token, so it would no-op there,
 		// but there is no claim to release either.
 		// Held while a deposit of OURS is still unconfirmed on L1: the call returns
-		// on submission, and the inputs it spends read as unspent from Blockfrost
+		// on submission, and the inputs it spends read as unspent from the indexer
 		// until it lands, so a batcher that took the wallet here would build a
 		// second transaction over the same input. `reconcilePendingHydraTopups`
 		// releases it once the deposit confirms or fails.

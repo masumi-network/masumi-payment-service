@@ -4,7 +4,7 @@ import { EventEmitter } from 'node:events';
 import type { IncomingMessage, ClientRequest } from 'node:http';
 import type { RequestOptions } from 'node:https';
 
-const mockResolveWebhookDestinationAllowed = jest.fn() as jest.Mock<any>;
+const mockResolveWebhookDestinationAllowed = jest.fn() as jest.Mock<(...args: any[]) => any>;
 
 class TestWebhookDestinationPolicyError extends Error {
 	constructor(public readonly reason: string) {
@@ -248,6 +248,19 @@ describe('validateA2AAgentCardOrThrow', () => {
 		await expect(validateA2AAgentCardOrThrow('https://blocked.example/agent-card.json', ['1.0'])).rejects.toThrow(
 			'A2A agent card URL rejected',
 		);
+	});
+
+	it.each([
+		'Webhook destination resolved to a blocked address',
+		'Webhook destination could not be resolved',
+		'Hostname resolved to no addresses',
+	])('returns one message regardless of the SSRF policy reason (%s)', async (reason) => {
+		mockResolveWebhookDestinationAllowed.mockRejectedValue(new TestWebhookDestinationPolicyError(reason));
+		await expect(validateA2AAgentCardOrThrow('https://probe.example/agent-card.json', ['1.0'])).rejects.toMatchObject({
+			status: 400,
+			message: 'A2A agent card URL rejected',
+		});
+		expect(mockRequest).not.toHaveBeenCalled();
 	});
 
 	it('rejects a non-JSON content-type', async () => {

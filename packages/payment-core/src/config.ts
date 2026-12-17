@@ -29,6 +29,26 @@ function parseNumberEnv(name: string, rawValue: string | undefined, fallback: st
 	return parsed;
 }
 
+const DEFAULT_RETENTION_DAYS = 30;
+const MAX_RETENTION_DAYS = 36_500;
+
+// Whole days a cleanup job keeps finished rows before it deletes them. 0 keeps
+// all history. An empty value counts as unset. Digits only, so exponents and
+// long decimals cannot round to 0 or 1 inside Number().
+export function parseRetentionDaysEnv(name: string, rawValue: string | undefined): number | null {
+	const value = rawValue?.trim() || String(DEFAULT_RETENTION_DAYS);
+	if (!/^\d+$/.test(value)) {
+		throw new Error(`${name} must be a whole number of days (0 keeps all history)`);
+	}
+	const days = Number(value);
+	if (days === 0) return null;
+	// A fixed cap keeps every cutoff a valid Postgres timestamp, whatever the clock does.
+	if (days > MAX_RETENTION_DAYS) {
+		throw new Error(`${name} must be at most ${MAX_RETENTION_DAYS}; use 0 to keep all history`);
+	}
+	return days;
+}
+
 const batchPaymentInterval = parseNumberEnv('BATCH_PAYMENT_INTERVAL', process.env.BATCH_PAYMENT_INTERVAL, '30', 5);
 const checkTxInterval = parseNumberEnv('CHECK_TX_INTERVAL', process.env.CHECK_TX_INTERVAL, '20', 15);
 const checkCollectionInterval = parseNumberEnv(
@@ -253,6 +273,48 @@ if (checkFundTransferConfirmationInterval < 5)
 const lowBalanceDefaultRulesMainnet = parseLowBalanceDefaultRules('LOW_BALANCE_DEFAULT_RULES_MAINNET');
 const lowBalanceDefaultRulesPreprod = parseLowBalanceDefaultRules('LOW_BALANCE_DEFAULT_RULES_PREPROD');
 
+/**
+ * Origin of the partner-hosted co-sign dashboard the admin UI embeds on its
+ * demo page (MAS-596). Read from the same variable the frontend build inlines,
+ * so the iframe src and the CSP frame-src always name the same host. Unset
+ * means no third-party frame is allowed.
+ */
+function parseExchainDashboardOrigin(name: string, rawValue: string | undefined): string | null {
+	const value = rawValue?.trim();
+	if (!value) return null;
+	let url: URL;
+	try {
+		url = new URL(value);
+	} catch {
+		throw new Error(`${name} must be an absolute URL`);
+	}
+	const isLoopback = url.hostname === 'localhost' || url.hostname === '127.0.0.1' || url.hostname === '[::1]';
+	if (url.protocol !== 'https:' && !(url.protocol === 'http:' && isLoopback)) {
+		throw new Error(`${name} must use https; plain http is accepted only for localhost`);
+	}
+	if (url.username || url.password) {
+		throw new Error(`${name} must not contain credentials`);
+	}
+	return url.origin;
+}
+
+const exchainDashboardOrigin = parseExchainDashboardOrigin(
+	'NEXT_PUBLIC_EXCHAIN_DASHBOARD_URL',
+	process.env.NEXT_PUBLIC_EXCHAIN_DASHBOARD_URL,
+);
+
+/**
+ * The guarded wallet the demo page embeds, as Exchain registered it (MAS-596).
+ * Checked here so a typo fails at startup instead of as a 404 from Exchain.
+ */
+function parseExchainWalletId(rawValue: string | undefined): string | null {
+	const value = rawValue?.trim();
+	if (!value) return null;
+	if (!/^wal_[0-9A-HJKMNP-TV-Z]{26}$/.test(value)) {
+		throw new Error('EXCHAIN_WALLET_ID must be an Exchain wallet id (wal_ followed by 26 ULID characters)');
+	}
+	return value;
+}
 export const CONFIG = {
 	PORT: process.env.PORT ?? '3001',
 	DATABASE_URL: process.env.DATABASE_URL,
@@ -295,6 +357,14 @@ export const CONFIG = {
 	LOW_BALANCE_DEFAULT_RULES_PREPROD: lowBalanceDefaultRulesPreprod,
 	CHECK_FUND_TRANSFER_INTERVAL: checkFundTransferInterval,
 	CHECK_FUND_TRANSFER_CONFIRMATION_INTERVAL: checkFundTransferConfirmationInterval,
+	EXCHAIN_DASHBOARD_ORIGIN: exchainDashboardOrigin,
+	// Node-scoped bearer token for Exchain's API. Backend only: it must never reach a browser.
+	EXCHAIN_NODE_TOKEN: process.env.EXCHAIN_COSIGN_API_KEY?.trim() || null,
+	EXCHAIN_WALLET_ID: parseExchainWalletId(process.env.EXCHAIN_WALLET_ID),
+	// Co-sign service for guarded wallets (Cardano L1/Hydra and EVM x402).
+	EXCHAIN_COSIGN_URL: parseExchainDashboardOrigin('EXCHAIN_COSIGN_URL', process.env.EXCHAIN_COSIGN_URL),
+	EXCHAIN_NODE_ID: process.env.EXCHAIN_NODE_ID?.trim() || null,
+	EXCHAIN_ORG_ID: process.env.EXCHAIN_ORG_ID?.trim() || null,
 	// Prisma span filtering: only export outlier (slow) queries and cap volume
 	OTEL_PRISMA_OUTLIER_THRESHOLD_MS: parseNumberEnv(
 		'OTEL_PRISMA_OUTLIER_THRESHOLD_MS',
@@ -331,6 +401,15 @@ export const CONFIG = {
 		10,
 		parseNumberEnv('ORPHAN_ACTION_CLEANUP_BATCH_SIZE', process.env.ORPHAN_ACTION_CLEANUP_BATCH_SIZE, '500', 0),
 	),
+	// Retention in days for rows that only grow. null keeps all history.
+	WEBHOOK_DELIVERY_RETENTION_DAYS: parseRetentionDaysEnv(
+		'WEBHOOK_DELIVERY_RETENTION_DAYS',
+		process.env.WEBHOOK_DELIVERY_RETENTION_DAYS,
+	),
+	TX_SYNC_QUARANTINE_RETENTION_DAYS: parseRetentionDaysEnv(
+		'TX_SYNC_QUARANTINE_RETENTION_DAYS',
+		process.env.TX_SYNC_QUARANTINE_RETENTION_DAYS,
+	),
 };
 
 export const CONSTANTS = {
@@ -346,7 +425,7 @@ export const CONSTANTS = {
 	// Requests beyond this cap remain Pending and are picked up by a later batch.
 	FUND_DISTRIBUTION_MAX_OUTPUTS_PER_TX: 100,
 	// Grace before a submitted distribution is even checked for confirmation.
-	// Blockfrost has not indexed a tx submitted in the current cycle, and a
+	// The provider has not indexed a tx submitted in the current cycle, and a
 	// not-found there would otherwise look like a failure.
 	FUND_DISTRIBUTION_CONFIRMATION_DELAY_MS: 5 * 60 * 1000, // 5 minutes
 	// Upper bound for the configurable batch window. Also keeps the value
@@ -356,7 +435,7 @@ export const CONSTANTS = {
 	// After a distribution attempt fails pre-broadcast, wait this long before
 	// re-creating a request for the same target. Retrying is correct (the
 	// wallets are still low), but without a cooldown a persistent failure
-	// (bad Blockfrost key, malformed address) re-fired FUND_DISTRIBUTION_FAILED
+	// (invalid provider settings, malformed address) re-fired FUND_DISTRIBUTION_FAILED
 	// every 30s cycle.
 	FUND_DISTRIBUTION_FAILURE_RETRY_COOLDOWN_MS: 5 * 60 * 1000, // 5 minutes
 	// Minimum gap between "fund wallet itself is underfunded" alerts. The

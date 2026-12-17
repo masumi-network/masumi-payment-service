@@ -37,7 +37,7 @@ The Masumi Payment Service handles financial transactions and requires secure wa
 
 - VERIFIED: `packages/hydra-host/src/api/proxy.ts` parses node WebSocket commands and rejects `Init` in ordinary sessions. The limit also covers a node-derived runtime token and the optional Host-wide user token.
 - VERIFIED: `src/routes/api/hydra/head/lifecycle.ts` checks the node's L2 parameters against current L1 parameters before it calls the Host's admin-only `POST /v1/nodes/{nodeId}/init` route. The Host opens one loopback WebSocket session, sends one Init, and closes that session.
-- VERIFIED: the Host admin route also reads the node's live L2 parameters and current L1 parameters from Blockfrost. It rejects an unsafe or unavailable result before sending Init. An operator holding the Host admin token cannot bypass this admission check. Protect that token as a fleet control credential.
+- VERIFIED: the Host admin route also reads the node's live L2 parameters and current L1 parameters from the configured Cardano provider. It rejects an unsafe or unavailable result before sending Init. An operator holding the Host admin token cannot bypass this admission check. Protect that token as a fleet control credential.
 - VERIFIED: a Host registration without an admin credential cannot dispatch Init. The payment API returns 409 before dispatch. New Host registration and node provisioning require an admin credential; an existing Host can lose it through an update.
 
 ### Service Security
@@ -101,7 +101,7 @@ These behaviours are intended. Reviewers do not need to report them again.
 4. **A seed without a unique `ADMIN_KEY` creates a public admin key**
    - Where: `resolveAdminKey` in `prisma/seed.admin-key.ts` returns `DEFAULTS.DEFAULT_ADMIN_KEY` when `ADMIN_KEY` is not set. `seedAdminKey` then stores that key as an active key with `canAdmin: true`. `.env.example` publishes two more values, `ADMIN_KEY` and `ENCRYPTION_KEY`. All three are in `DEFAULTS` in `packages/payment-core/src/config.ts`. The seed and the server accept all three
    - Effect: an operator can seed an empty database without a unique `ADMIN_KEY`. If the API of that deployment is reachable, anyone who reads the source can authenticate as admin (`packages/payment-core/src/auth-middleware.ts`). An admin key has all permissions. With the example `ENCRYPTION_KEY`, a copy of the database exposes every encrypted secret, such as wallet mnemonics
-   - Why accepted: a one-off or local setup must run with no secret preparation. This is a product decision. The seed does not run by itself: the Docker image only starts the server (`CMD [ "pnpm", "run", "start" ]`), so an operator must run `pnpm run prisma:seed`. The service must also sit behind the network allowlist (see above)
+   - Why accepted: a one-off or local setup must run with no secret preparation. This is a product decision. The seed does not run by itself: the Docker image applies migrations and starts the server (`CMD [ "sh", "scripts/start.sh" ]`), but it does not seed, so an operator must run `pnpm run prisma:seed`. The service must also sit behind the network allowlist (see above)
    - Guards in place:
      - A seed in a terminal names the public values and continues only after the person types `yes` (`prisma/seed.public-secrets.ts`)
      - A seed without a terminal (CI, containers) shows the same warning and continues. This keeps automated seeds working
