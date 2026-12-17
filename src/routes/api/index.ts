@@ -103,6 +103,7 @@ import {
 } from './fund-wallet';
 import { getFundDistributionEndpointGet, triggerFundDistributionEndpointPost } from './fund-distribution';
 import { railReadinessEndpointGet } from './rail-readiness';
+import { agentValidationHashPost, agentValidationProbePost, agentValidationValidatePost } from './agent-validation';
 import { exchainReadTokenEndpointPost } from './exchain';
 import {
 	deleteGuardedWalletEndpointDelete,
@@ -693,6 +694,17 @@ export const apiRouter: Routing = {
 		},
 		'rail-readiness': {
 			get: railReadinessEndpointGet,
+		},
+		'agent-validation': {
+			probe: {
+				post: agentValidationProbePost,
+			},
+			validate: {
+				post: agentValidationValidatePost,
+			},
+			hash: {
+				post: agentValidationHashPost,
+			},
 		},
 		exchain: {
 			'read-token': {
