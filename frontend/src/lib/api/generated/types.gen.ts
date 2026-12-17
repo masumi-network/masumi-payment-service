@@ -3026,7 +3026,7 @@ export type X402GuardedWallet = {
     evmWalletId: string;
     exchainWalletId: string;
     safeAddress: string;
-    ownerAddress: string;
+    ownerAddress: string | null;
     owners: Array<string>;
     shadow: boolean;
     governedAssets: Array<string>;
@@ -13559,9 +13559,9 @@ export type PostX402WalletsGuardedData = {
          */
         evmWalletId: string;
         /**
-         * Owner module address (never a Safe owner; can exit without Exchain)
+         * Owner module address (required unless shadow is true; never a Safe owner; can exit without Exchain)
          */
-        ownerAddress: string;
+        ownerAddress?: string;
         /**
          * Expected Safe v1.4.1 CREATE2 address
          */

@@ -35,7 +35,7 @@ const mockReadContract = jest.fn<(...args: unknown[]) => Promise<unknown>>();
 
 jest.unstable_mockModule('@masumi/payment-core/config', () => ({
 	CONFIG: {
-		EXCHAIN_COSIGN_URL: 'https://cosign-preprod.exchain.network',
+		EXCHAIN_COSIGN_URL: 'https://cosign.exchain.network',
 		EXCHAIN_NODE_TOKEN: 'exchain-test-token',
 		EXCHAIN_NODE_ID: 'node-test',
 		EXCHAIN_ORG_ID: 'org-test',
@@ -239,7 +239,7 @@ describe('guarded x402 Safe co-signing payments', () => {
 				signature: COMBINED_SAFE_SIG,
 				receipt: 'eyJhbGciOiJFZERTQSJ9.eyJ2IjoxfQ.sig',
 				members: [{ purchaseId: 'att-1', outputIndex: 0, verdict: 'allowed' }],
-				journalRef: `https://cosign-preprod.exchain.network/v1/decisions/${DECISION_ID}`,
+				journalRef: `https://cosign.exchain.network/v1/decisions/${DECISION_ID}`,
 			});
 		});
 
@@ -303,7 +303,7 @@ describe('guarded x402 Safe co-signing payments', () => {
 				nonce: body.batchId,
 				signature: COMBINED_SAFE_SIG,
 				members: [{ purchaseId: 'att-1', outputIndex: 0, verdict: 'allowed' }],
-				journalRef: `https://cosign-preprod.exchain.network/v1/decisions/${DECISION_ID}`,
+				journalRef: `https://cosign.exchain.network/v1/decisions/${DECISION_ID}`,
 			});
 		});
 
@@ -336,7 +336,7 @@ describe('guarded x402 Safe co-signing payments', () => {
 					},
 				],
 				alarm: false,
-				journalRef: `https://cosign-preprod.exchain.network/v1/decisions/${DECISION_ID}`,
+				journalRef: `https://cosign.exchain.network/v1/decisions/${DECISION_ID}`,
 			}),
 		);
 
@@ -476,6 +476,72 @@ describe('registerX402GuardedWallet and settleX402GuardedWalletFees', () => {
 				constitution: { source: 'mandate' },
 			}),
 		).rejects.toMatchObject({ status: 400 });
+
+		await expect(
+			registerX402GuardedWallet({
+				evmWalletId: 'wallet-1',
+				governedAsset: { id: `eip155:84532/erc20:${USDC_ADDRESS.toLowerCase()}`, decimals: 6 },
+				constitution: { source: 'mandate' },
+			}),
+		).rejects.toMatchObject({ status: 400 });
+	});
+
+	it('allows shadow registration without ownerAddress and omits it from the Exchain payload', async () => {
+		mockWalletFindUnique.mockResolvedValue({
+			id: 'wallet-1',
+			address: AGENT_ACCOUNT.address,
+			type: 'Purchasing',
+			Network: { caip2Id: 'eip155:84532', isEnabled: true },
+			GuardedWallet: null,
+		});
+		const fetchMock = jest.fn<typeof fetch>().mockResolvedValue(
+			makeJsonResponse(201, {
+				walletId: WALLET_ID,
+				walletAddress: AGENT_ACCOUNT.address.toLowerCase(),
+				chainId: 84532,
+				shadow: true,
+				constitutionId: 'const-1',
+				mandateEnglish: 'No single payment above 1 USDC.',
+				mandateRules: [],
+			}),
+		);
+		mockGuardedCreate.mockResolvedValue({
+			id: 'gw-shadow-1',
+			createdAt: new Date('2026-12-17T12:00:00Z'),
+			updatedAt: new Date('2026-12-17T12:00:00Z'),
+			evmWalletId: 'wallet-1',
+			exchainWalletId: WALLET_ID,
+			safeAddress: AGENT_ACCOUNT.address.toLowerCase(),
+			ownerAddress: null,
+			owners: [],
+			shadow: true,
+			governedAssets: [`eip155:84532/erc20:${USDC_ADDRESS.toLowerCase()}`],
+			constitutionId: 'const-1',
+			mandateEnglish: 'No single payment above 1 USDC.',
+			saltNonce: null,
+		});
+
+		const res = await registerX402GuardedWallet({
+			evmWalletId: 'wallet-1',
+			shadow: true,
+			governedAsset: { id: `eip155:84532/erc20:${USDC_ADDRESS.toLowerCase()}`, decimals: 6 },
+			constitution: { source: 'mandate' },
+			configOverride: { fetchFn: fetchMock },
+		});
+
+		expect(res.status).toBe('registered');
+		const [, init] = fetchMock.mock.calls[0];
+		const sentBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
+		expect(sentBody).not.toHaveProperty('ownerAddress');
+		expect(sentBody.shadow).toBe(true);
+		expect(mockGuardedCreate).toHaveBeenCalledWith(
+			expect.objectContaining({
+				data: expect.objectContaining({
+					ownerAddress: null,
+					shadow: true,
+				}),
+			}),
+		);
 	});
 
 	it('validates fee settlement typedData against live Exchain fees before signing with the agent EOA', async () => {

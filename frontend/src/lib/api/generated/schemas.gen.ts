@@ -5802,6 +5802,7 @@ export const X402GuardedWalletSchema = {
         },
         ownerAddress: {
             type: 'string',
+            nullable: true,
             pattern: '^0x[a-fA-F0-9]{40}$'
         },
         owners: {

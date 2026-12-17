@@ -2,7 +2,7 @@
 // line (`@meshsdk/core-cst@1.9.1`). See docs/adr/0005-meshsdk-version-pinning-v1-v2.md.
 //
 // Client for Exchain's quorum co-signing service (`POST /v1/cosign`), speaking
-// the contract served at https://cosign-preprod.exchain.network/openapi.yaml
+// the contract served at https://cosign.exchain.network/openapi.yaml
 // (`info.version: 1.1.0`, responses carry `schemaVersion: "1.1"`).
 //
 // The co-signer only ever adds vkey witnesses to a body we froze. It can

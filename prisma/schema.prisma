@@ -718,8 +718,8 @@ model X402GuardedWallet {
   exchainWalletId String
   /// Guarded Safe v1.4.1 address (lowercased), or the agent EOA address when `shadow` is true.
   safeAddress     String
-  /// Owner module address (never a Safe owner; can exit funds without Exchain).
-  ownerAddress    String
+  /// Owner module address (never a Safe owner; can exit funds without Exchain). Null for shadow wallets registered without an owner.
+  ownerAddress    String?
   /// Safe owner addresses (`[agent, ...enclaves]`), lowercased.
   owners          String[]
   /// True when Exchain journals decisions against the agent EOA without Safe co-signing.
