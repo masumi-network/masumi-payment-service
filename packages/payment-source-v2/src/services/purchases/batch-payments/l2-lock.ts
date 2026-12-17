@@ -24,8 +24,10 @@ import { isHydraHeadOnPausedHost } from '@/services/hydra-host/pause';
 import { resolveUsableHydraHeadForPurchase } from '@/utils/hydra/resolve-hydra-head';
 import { resolveEffectiveForceLayer } from '@/utils/logic/force-layer';
 import { waitForFreeWallet } from '../../l2-pass';
-import { isHotWalletEligibleForL2Lock, isWalletHeldByExpiredL2Body } from './l2-lock-helpers';
 import { executeL2Lock, type L2PurchaseRequest } from './l2-lock-execute';
+import { isHotWalletEligibleForL2Lock, isWalletHeldByExpiredL2Body } from './l2-lock-helpers';
+import { isPackableForWallet } from './packing-eligibility';
+import { executeGuardedL2Lock, locateGuardedWalletForLock, type GuardedWalletInHead } from './l2-guarded-lock-execute';
 
 /**
  * How long an auto-routed request waits for a busy head wallet before the L1
@@ -97,6 +99,9 @@ export async function processL2PurchaseLocks(): Promise<L2LockPassResult> {
 				},
 				include: {
 					Secret: true,
+					// A guarded hot wallet locks only from its smart wallet, co-signed by the quorum,
+					// and only in a head that holds that wallet. Never from its own key.
+					GuardedWallet: true,
 					PendingTransaction: { select: { layer: true, status: true, invalidHereafterSlot: true } },
 				},
 			},
@@ -143,8 +148,13 @@ export async function processL2PurchaseLocks(): Promise<L2LockPassResult> {
 			let headAvailable = false;
 			let headResolutionIndeterminate = false;
 			let locked = false;
+			// A guarded wallet skipped only because it pays in another asset: a
+			// forced-Hydra request then fails for that reason, not "no head".
+			let isExcludedByAsset = false;
 			for (const hotWallet of paymentContract.HotWallets) {
-				if (!isHotWalletEligibleForL2Lock(request, hotWallet.id)) {
+				// Includes the asset rule: a guarded wallet only takes purchases priced in its one asset.
+				if (!isPackableForWallet(request, { walletId: hotWallet.id, guarded: hotWallet.GuardedWallet })) {
+					isExcludedByAsset ||= isHotWalletEligibleForL2Lock(request, hotWallet.id);
 					continue;
 				}
 				let head;
@@ -212,6 +222,13 @@ export async function processL2PurchaseLocks(): Promise<L2LockPassResult> {
 					if (forcedHydra) headResolutionIndeterminate = true;
 					continue;
 				}
+				// A guarded wallet not in this head is on L1, where the L1 pass locks for it.
+				if (hotWallet.GuardedWallet != null) {
+					const inHead = await tryLocateGuardedWallet(hotWallet.GuardedWallet, head.hydraHead.id);
+					// Unreadable, or here but withdrawing: neither proves the head can never serve it.
+					if (inHead === 'unknown' || inHead === 'moving') headResolutionIndeterminate = true;
+					if (inHead == null || inHead === 'unknown' || inHead === 'moving') continue;
+				}
 				// A head exists for this pair — record it BEFORE the wallet-busy check so
 				// a busy wallet never masquerades as "no head".
 				headAvailable = true;
@@ -256,8 +273,33 @@ export async function processL2PurchaseLocks(): Promise<L2LockPassResult> {
 					continue;
 				}
 
+				// Located again once the wallet is free: a lock this pass just made
+				// spent the wallet UTxO seen before the wait.
+				let guardedInHead: GuardedWalletInHead | null = null;
+				if (hotWallet.GuardedWallet != null) {
+					const inHead = await tryLocateGuardedWallet(hotWallet.GuardedWallet, head.hydraHead.id);
+					if (inHead == null || inHead === 'unknown' || inHead === 'moving') continue;
+					guardedInHead = inHead;
+				}
+
 				try {
-					const outcome = await executeL2Lock(request, paymentContract, hotWallet, head.hydraHead.id);
+					const guardedOutcome =
+						guardedInHead != null
+							? await executeGuardedL2Lock({
+									request,
+									paymentContract,
+									hotWallet,
+									hydraHeadId: head.hydraHead.id,
+									...guardedInHead,
+								})
+							: null;
+					if (guardedOutcome?.status === 'cosign-refused') {
+						// The purchase has its disposition and nothing was submitted.
+						locked = true;
+						break;
+					}
+					const outcome =
+						guardedOutcome ?? (await executeL2Lock(request, paymentContract, hotWallet, head.hydraHead.id));
 					// Accepted, accepted-but-not-finalized, and ambiguous outcomes all
 					// retain the durable pre-submit reservation, so the request is
 					// handled either way and neither another wallet nor this tick's L1
@@ -318,7 +360,12 @@ export async function processL2PurchaseLocks(): Promise<L2LockPassResult> {
 			}
 
 			if (forcedHydra && !locked && !headAvailable && !headResolutionIndeterminate) {
-				await failForcedL2Request(request, 'forceLayer=Hydra but no open head is available for this request');
+				await failForcedL2Request(
+					request,
+					isExcludedByAsset
+						? "forceLayer=Hydra but no head-bearing wallet pays in this purchase's asset"
+						: 'forceLayer=Hydra but no open head is available for this request',
+				);
 			} else if (forcedHydra && !locked && headResolutionIndeterminate) {
 				logger.info('L2 lock: Hydra availability is indeterminate; leaving forced request for retry', {
 					requestId: request.id,
@@ -363,5 +410,18 @@ async function failForcedL2Request(request: L2PurchaseRequest, reason: string): 
 			return;
 		}
 		throw error;
+	}
+}
+
+/** `locateGuardedWalletForLock`, with an unreadable snapshot reported as 'unknown' rather than thrown. */
+async function tryLocateGuardedWallet(
+	guarded: Parameters<typeof locateGuardedWalletForLock>[0],
+	hydraHeadId: string,
+): Promise<GuardedWalletInHead | 'moving' | null | 'unknown'> {
+	try {
+		return await locateGuardedWalletForLock(guarded, hydraHeadId);
+	} catch (error) {
+		logger.warn('L2 lock: could not read the head snapshot for a guarded wallet', { hydraHeadId, error });
+		return 'unknown';
 	}
 }

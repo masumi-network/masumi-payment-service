@@ -520,6 +520,14 @@ export function createControlPlane(deps: ServerDeps): Server {
 				// operator set the override, and a negative or non-numeric activation
 				// would be answered 201 instead of rejected.
 				const requestDepositActivationSeconds = numberOr(body, 'depositActivationSeconds', requestDepositPeriodSeconds);
+				const rawHydraSigningKey = isPlainObject(body) ? getOwnValue(body, 'hydraSigningKey') : undefined;
+				let hydraSigningKey: string | undefined;
+				if (rawHydraSigningKey !== undefined && rawHydraSigningKey !== null) {
+					if (typeof rawHydraSigningKey !== 'string' || rawHydraSigningKey.trim().length === 0) {
+						throw new HostApiError('hydraSigningKey must be a non-empty string', 400);
+					}
+					hydraSigningKey = rawHydraSigningKey;
+				}
 				const result = await provisionNode(
 					{
 						idempotencyKey,
@@ -548,6 +556,7 @@ export function createControlPlane(deps: ServerDeps): Server {
 						// maturity wait 4x. That wait is what rules out an L1 rollback
 						// before funds count on L2, and nothing would report it.
 						depositActivationSeconds: config.depositActivationSecondsOverride ?? requestDepositActivationSeconds,
+						...(hydraSigningKey !== undefined ? { hydraSigningKey } : {}),
 					},
 					provision,
 				);

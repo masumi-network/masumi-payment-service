@@ -1,4 +1,4 @@
-import { createPrivateKey, createPublicKey } from 'node:crypto';
+import { createPrivateKey, createPublicKey, randomBytes } from 'node:crypto';
 
 import { getOwnValue, isPlainObject } from '@masumi/payment-core/object-properties';
 import { HydraProtocolError } from './errors';
@@ -53,6 +53,10 @@ export function hydraVerificationKeyRawHex(input: string): string {
 	return normalizeHydraVerificationKeyCborHex(input).slice(HYDRA_KEY_CBOR_PREFIX.length);
 }
 
+export function hydraSigningKeyRawHex(input: string): string {
+	return normalizeHydraSigningKeyCborHex(input).slice(HYDRA_KEY_CBOR_PREFIX.length);
+}
+
 export function deriveHydraVerificationKeyCborHex(signingKey: string): string {
 	const normalizedSigningKey = normalizeHydraSigningKeyCborHex(signingKey);
 	const seed = Buffer.from(normalizedSigningKey.slice(HYDRA_KEY_CBOR_PREFIX.length), 'hex');
@@ -69,4 +73,23 @@ export function deriveHydraVerificationKeyCborHex(signingKey: string): string {
 	} catch (error) {
 		throw new HydraProtocolError('Hydra signing key could not derive an Ed25519 verification key', { cause: error });
 	}
+}
+
+/** Generate a fresh Hydra Ed25519 signing key text envelope and its raw 32-byte verification key hex. */
+export function generateHydraSigningKeyEnvelope(): {
+	signingKeyEnvelope: string;
+	verificationKeyRawHex: string;
+} {
+	const seedHex = randomBytes(32).toString('hex');
+	const signingKeyEnvelope = `${JSON.stringify(
+		{
+			type: 'HydraSigningKey_ed25519',
+			description: '',
+			cborHex: `${HYDRA_KEY_CBOR_PREFIX}${seedHex}`,
+		},
+		null,
+		2,
+	)}\n`;
+	const verificationKeyRawHex = hydraVerificationKeyRawHex(deriveHydraVerificationKeyCborHex(signingKeyEnvelope));
+	return { signingKeyEnvelope, verificationKeyRawHex };
 }

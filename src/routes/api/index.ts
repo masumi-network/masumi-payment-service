@@ -106,6 +106,22 @@ import {
 } from './fund-wallet';
 import { getFundDistributionEndpointGet, triggerFundDistributionEndpointPost } from './fund-distribution';
 import { railReadinessEndpointGet } from './rail-readiness';
+import { agentValidationHashPost, agentValidationProbePost, agentValidationValidatePost } from './agent-validation';
+import { exchainReadTokenEndpointPost } from './exchain';
+import {
+	deleteGuardedWalletEndpointDelete,
+	getGuardedWalletEndpointGet,
+	postGuardedPolicyEndpointPost,
+	postGuardedWalletEndpointPost,
+} from './wallet/guarded';
+import {
+	getGuardedHydraEndpointGet,
+	postGuardedHydraDepositEndpointPost,
+	postGuardedHydraDepositSubmitEndpointPost,
+	postGuardedHydraDepositRecoverEndpointPost,
+	postGuardedHydraWithdrawEndpointPost,
+	postGuardedHydraWithdrawSubmitEndpointPost,
+} from './wallet/guarded/hydra';
 import {
 	swapTokensEndpointPost,
 	getSwapConfirmEndpointGet,
@@ -197,6 +213,14 @@ import {
 	x402WalletBalanceGet,
 	x402WalletsCountGet,
 } from './x402';
+import {
+	detachX402GuardedWalletDelete,
+	getX402ExchainSignersGet,
+	getX402GuardedWalletFeesGet,
+	getX402GuardedWalletGet,
+	registerX402GuardedWalletPost,
+	settleX402GuardedWalletFeesPost,
+} from './x402/guarded';
 import {
 	reportExportZipEndpointPost,
 	reportFacetsEndpointGet,
@@ -377,6 +401,24 @@ export const apiRouter: Routing = {
 			},
 			// A transfer back to itself that merges the wallet's UTxOs.
 			consolidate: { post: postWalletConsolidateEndpointPost },
+			guarded: {
+				get: getGuardedWalletEndpointGet,
+				post: postGuardedWalletEndpointPost,
+				delete: deleteGuardedWalletEndpointDelete,
+				policy: { post: postGuardedPolicyEndpointPost },
+				hydra: {
+					get: getGuardedHydraEndpointGet,
+					deposit: {
+						post: postGuardedHydraDepositEndpointPost,
+						submit: { post: postGuardedHydraDepositSubmitEndpointPost },
+						recover: { post: postGuardedHydraDepositRecoverEndpointPost },
+					},
+					withdraw: {
+						post: postGuardedHydraWithdrawEndpointPost,
+						submit: { post: postGuardedHydraWithdrawSubmitEndpointPost },
+					},
+				},
+			},
 		},
 		'payment-source-extended': {
 			get: paymentSourceExtendedEndpointGet,
@@ -436,6 +478,20 @@ export const apiRouter: Routing = {
 				},
 				delete: {
 					post: deleteX402WalletPost,
+				},
+				guarded: {
+					get: getX402GuardedWalletGet,
+					post: registerX402GuardedWalletPost,
+					delete: detachX402GuardedWalletDelete,
+					fees: {
+						get: getX402GuardedWalletFeesGet,
+						post: settleX402GuardedWalletFeesPost,
+					},
+				},
+			},
+			exchain: {
+				signers: {
+					get: getX402ExchainSignersGet,
 				},
 			},
 			networks: {
@@ -652,6 +708,22 @@ export const apiRouter: Routing = {
 		},
 		'rail-readiness': {
 			get: railReadinessEndpointGet,
+		},
+		'agent-validation': {
+			probe: {
+				post: agentValidationProbePost,
+			},
+			validate: {
+				post: agentValidationValidatePost,
+			},
+			hash: {
+				post: agentValidationHashPost,
+			},
+		},
+		exchain: {
+			'read-token': {
+				post: exchainReadTokenEndpointPost,
+			},
 		},
 		reports: {
 			facets: {

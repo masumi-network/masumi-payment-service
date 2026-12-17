@@ -7,9 +7,10 @@ import { toast } from 'react-toastify';
 interface CopyButtonProps {
   value: string;
   className?: string;
+  label?: string;
 }
 
-export function CopyButton({ value, className }: CopyButtonProps) {
+export function CopyButton({ value, className, label = 'Copy to clipboard' }: CopyButtonProps) {
   const [hasCopied, setHasCopied] = useState(false);
 
   const handleCopy = async (e: React.MouseEvent<HTMLButtonElement>) => {
@@ -32,8 +33,8 @@ export function CopyButton({ value, className }: CopyButtonProps) {
       className={cn(className || 'h-8 w-8', 'relative')}
       onClick={handleCopy}
       type="button"
-      aria-label={hasCopied ? 'Copied to clipboard' : 'Copy to clipboard'}
-      title="Copy to clipboard"
+      aria-label={hasCopied ? 'Copied to clipboard' : label}
+      title={label}
     >
       <span
         className={cn(

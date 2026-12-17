@@ -297,7 +297,7 @@ export async function getManagedWalletWithSecretOrThrow(
 ) {
 	const wallet = await prisma.x402EvmWallet.findUnique({
 		where: { id: evmWalletId, deletedAt: null },
-		include: { Secret: true, Network: true },
+		include: { Secret: true, Network: true, GuardedWallet: true },
 	});
 	if (wallet == null) {
 		throw createHttpError(404, 'Managed EVM wallet not found');

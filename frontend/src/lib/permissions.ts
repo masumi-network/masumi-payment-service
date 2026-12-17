@@ -42,11 +42,15 @@ export const ADMIN_ONLY_PATHS = [
   '/setup',
   '/x402-setup',
   '/payment-sources',
+  // Registers agents and runs test purchases, so it is for the node operator.
+  '/agent-validation',
   // Every route under /api/v1/hydra is registered with the admin factory, so
   // this page has nothing a read or pay key can load.
   '/hydra-heads',
   // Chain config (RPC/facilitator) remains admin-only under Payment Sources.
   '/x402/chains',
+  // MAS-596 demo: partner dashboard for the operator's guarded treasury wallet.
+  '/cosign-demo',
 ] as const;
 
 export function isAdminOnlyPath(pathname: string): boolean {

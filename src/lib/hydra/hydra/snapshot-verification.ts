@@ -123,7 +123,7 @@ function parseFanoutReference(
 	return { txHash, outputIndex, snapshotNumber, serializedOutput };
 }
 
-function canonicalSnapshotOutputs(snapshot: HydraSnapshotVerificationFrame['snapshot']): Map<string, string> {
+export function canonicalSnapshotOutputs(snapshot: HydraSnapshotVerificationFrame['snapshot']): Map<string, string> {
 	const result = new Map<string, string>();
 	for (const utxo of [snapshot.utxo, snapshot.utxoToCommit ?? {}, snapshot.utxoToDecommit ?? {}]) {
 		for (const [reference, output] of Object.entries(utxo)) {
@@ -322,6 +322,11 @@ export function verifyHydraSnapshot(
 	return completeHydraSnapshotVerification(signed, computeHydraAccumulatorHash(signed.outputs.values()));
 }
 
+/**
+ * Every party's Ed25519 signature over the snapshot's signable bytes. The UTxO
+ * sets enter the signed payload only through the commit and decommit hashes, so
+ * a caller that checks `utxo` another way (a membership witness) may pass `{}`.
+ */
 export function verifyHydraSnapshotSignatures(
 	frame: HydraSnapshotVerificationFrame,
 	orderedVerificationKeys: readonly string[],

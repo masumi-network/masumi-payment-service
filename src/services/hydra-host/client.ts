@@ -240,6 +240,7 @@ export async function provisionNodeOnHost(
 		depositPeriodSeconds?: number;
 		unsyncedPeriodSeconds?: number;
 		depositActivationSeconds?: number;
+		hydraSigningKey?: string;
 	},
 	transport: HostTransportOptions,
 ): Promise<ProvisionedNode> {
