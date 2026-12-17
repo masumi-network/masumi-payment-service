@@ -40,3 +40,16 @@ evaluation without hiding untrusted credentials or changing ledger validity.
   is `valid`, `invalid`, or `unavailable`; `trustStatus` is `trusted`,
   `untrusted`, or `notEvaluated`. A single combined status would incorrectly
   conflate credential validity with local issuer acceptance.
+
+## Reading the results together
+
+The two results above answer whether the credential can be verified and
+whether the operator trusts the issuer for this claim. Report the
+[credential lifecycle](define-status-and-revocation.md) and
+[evidence availability](choose-evidence-location-and-privacy.md) separately.
+
+For example, a credential can have a valid signature and a trusted issuer
+but be revoked. A missing evidence package can instead leave a current
+credential with `evidenceStatus: unavailable`. Neither case changes the
+issuer rule. Reserve `notEvaluated` for a trust check that did not run.
+A completed check with no matching rule returns `untrusted`.

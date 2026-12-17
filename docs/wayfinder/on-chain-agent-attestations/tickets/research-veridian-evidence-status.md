@@ -19,6 +19,17 @@ How does the existing Veridian/KERI/ACDC approach compare with standards-based a
 
 ## Resolution
 
+> **V2 implementation guidance.** Use the [canonical W3C reference](choose-generic-attestation-envelope.md#canonical-w3c-reference)
+> for on-chain fields. The signed credential carries the status pointer and
+> [evidence references](choose-evidence-location-and-privacy.md). The status
+> checkpoints and additional metadata discussed below are research options.
+>
+> A storage operator can change where a stable URI serves the same bytes.
+> Changing a URI inside the signed credential requires reissuing it and
+> updating the anchored credential digest, even if the evidence is identical.
+> Changing only a credential mirror listed in registry metadata requires a
+> registry update and leaves the signed credential unchanged.
+
 ### Recommendation
 
 Use a method-neutral attestation anchor, with **W3C Verifiable Credentials Data Model 2.0** as the portable credential/evidence/status model and Veridian/KERI/ACDC as one supported proof profile. Do not make Veridian, OOBI resolution, or a KERI TEL mandatory for new attestations.

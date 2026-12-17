@@ -21,6 +21,12 @@ Which Cardano standards and transaction patterns should carry or anchor the atte
 
 Resolved 2026-08-16 against `dev` (`7d71365b`).
 
+> **Scope of this research.** The [canonical W3C reference](choose-generic-attestation-envelope.md#canonical-w3c-reference)
+> supersedes the broader anchor proposals below. For V2, publish only the
+> method, version, credential digest, HTTPS URI and optional mirrors.
+> Issuer keys, claims, status pointers and [evidence digests](choose-evidence-location-and-privacy.md)
+> stay off chain. Existing KERI entries keep their original format.
+
 ### Decision
 
 Use a **signed credential off chain, with a compact content-addressed anchor in the registry metadata**, for the backwards-compatible first release. The anchor should identify the protocol and issuer key, bind the credential/evidence digest to the exact agent and controller, and expose content-addressed retrieval and status information. The permissionless V2 policy allows a user-funded/user-submitted transaction, but `dev` does not expose that flow yet: today a managed service wallet builds, signs, and submits the mint, with an optional different recipient. Add an unsigned-transaction/client-builder flow for the user to sign and submit. Both the Masumi service and independent indexers must verify the issuer signature and current credential status; the V2 policy does not do so.

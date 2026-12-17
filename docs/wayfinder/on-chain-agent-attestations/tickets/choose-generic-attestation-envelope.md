@@ -75,6 +75,11 @@ This envelope extension applies only to `Web3CardanoV2` registry entries.
   `kid` resolved through issuer-controlled HTTPS JWK metadata. Signature and
   key resolution prove authorship but confer no trust: the Registry Node must
   match the canonical issuer and key against its current Issuer Trust Policy.
+- After rotation, resolve the signed `kid` against the issuer's historical
+  key binding at signing time. If that binding cannot be established, report
+  verification as `unavailable`. Never substitute the issuer's latest key.
+  The [lifecycle decision](define-status-and-revocation.md) covers retention
+  of prior keys and the separate revocation process.
 - New W3C entries use the field name `version`; legacy KERI entries retain
   `schemaVersion` unchanged. `version` identifies the Assurance Reference
   shape and verification profile, not the issuer's claim schema.

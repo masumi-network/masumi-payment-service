@@ -21,6 +21,12 @@ Resolved 2026-08-16. The standards are complementary layers, not competing
 end-to-end protocols. Masumi should standardize a small profile at each layer and
 keep the on-chain record format-neutral.
 
+> **Implementation guidance.** The [canonical W3C reference](choose-generic-attestation-envelope.md#canonical-w3c-reference)
+> defines the complete V2 metadata shape. The credential digest binds all
+> signed claims. There is no separate public claim commitment or status
+> pointer on chain. The [lifecycle decision](define-status-and-revocation.md)
+> makes `validUntil` optional.
+
 ## Recommendation
 
 Use this as the default interoperable profile for a PwC-like attester:
@@ -81,6 +87,11 @@ exact binding belongs in the subject-and-mint decision, not in the credential
 format choice.
 
 ## Layer-by-layer comparison
+
+The table preserves the original research snapshot. On 17 December 2026,
+the [IETF Datatracker](https://datatracker.ietf.org/doc/draft-ietf-oauth-status-list/)
+listed Token Status List revision 22, dated 15 December 2026, in the RFC
+Editor queue. The selected W3C profile uses Bitstring Status List 1.0.
 
 | Layer                          | Standard or option                          | Maturity on 2026-08-16                                                                          | What it solves                                                                                                                                                 | Fit and caveats                                                                                                                                                                                                                                                                  |
 | ------------------------------ | ------------------------------------------- | ----------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |

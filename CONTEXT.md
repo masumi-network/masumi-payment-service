@@ -54,6 +54,8 @@ Avoid: credential status, evidence validity.
 
 A Registry Node operator's editable rules for deciding which issuers are trusted for which Assurance Claim types; Masumi may supply defaults, but anyone can issue and the on-chain protocol does not confer trust. Rules may constrain jurisdiction, assurance level, schema version, or credential age; omission means unrestricted, while a claim-type wildcard explicitly trusts all claim types.
 
+Omission applies only to optional constraints within a matching rule. If no rule for the issuer matches the claim type, including through an explicit wildcard, the Trust Evaluation is `untrusted`.
+
 Avoid: global issuer allowlist.
 
 ### Registry Node
