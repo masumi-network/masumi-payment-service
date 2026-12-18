@@ -525,6 +525,14 @@ function parseJsonSafe(text: string): unknown {
 	}
 }
 
+function stripTrailingSlashes(value: string): string {
+	let end = value.length;
+	while (end > 0 && value.charCodeAt(end - 1) === 47) {
+		end -= 1;
+	}
+	return value.slice(0, end);
+}
+
 async function exchainRequest(
 	config: ExchainX402Config,
 	method: 'GET' | 'POST',
@@ -534,7 +542,7 @@ async function exchainRequest(
 		idempotencyKey?: string;
 	},
 ): Promise<{ status: number; json: unknown; text: string }> {
-	const base = config.baseUrl.replace(/\/+$/, '');
+	const base = stripTrailingSlashes(config.baseUrl);
 	const url = `${base}${path}`;
 	if (config.fetchFn == null) {
 		await assertSafeFacilitatorUrlResolved(url);
