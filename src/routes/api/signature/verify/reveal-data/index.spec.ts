@@ -32,6 +32,7 @@ jest.unstable_mockModule('@masumi/payment-core/db', () => ({
 			})),
 		},
 		paymentRequest: { findFirst: mockFindPayment },
+		purchaseRequest: { findFirst: async () => null },
 	},
 }));
 
@@ -63,5 +64,30 @@ describe('reveal-data address validation', () => {
 		expect(postVerifyDataRevealSchemaInput.shape.walletAddress.safeParse(PREPROD_ENTERPRISE_ADDRESS).success).toBe(
 			true,
 		);
+	});
+});
+
+describe('existing reveal verification contract', () => {
+	it.each([
+		['expired', 0],
+		['too far in the future', Number.MAX_SAFE_INTEGER],
+	] as const)('returns HTTP 400 when the signature is %s', async (_reason, validUntil) => {
+		const { responseMock } = await testEndpoint({
+			endpoint: revealDataEndpointPost,
+			requestProps: {
+				method: 'POST',
+				headers: { token: 'valid' },
+				body: {
+					signature: 'signature',
+					key: 'key',
+					walletAddress: PREPROD_ENTERPRISE_ADDRESS,
+					validUntil,
+					blockchainIdentifier: 'payment-1',
+					action: 'RevealData',
+				},
+			},
+		});
+
+		expect(responseMock.statusCode).toBe(400);
 	});
 });

@@ -10,6 +10,7 @@ import { registerRegistrySupportPaths } from './registrars/registry-support';
 import { registerRegistryInboxSupportPaths } from '@/routes/api/registry-inbox/docs';
 import { registerMonitoringPaths } from '@/routes/api/monitoring/docs';
 import { registerX402Paths } from '@/routes/api/x402/docs';
+import { registerX402GuardedPaths } from '@/routes/api/x402/guarded-docs';
 import { registerX402ManagementPaths } from '@/routes/api/x402/management-docs';
 import { registerFundWalletPaths } from '@/routes/api/fund-wallet/docs';
 import { registerFundDistributionPaths } from '@/routes/api/fund-distribution/docs';
@@ -18,6 +19,10 @@ import { registerHydraHeadChainCheckPath } from '@/routes/api/hydra/docs-head-ch
 import { registerHydraHeadRetirePath } from '@/routes/api/hydra/docs-head-retire';
 import { registerHydraHeadPartialFanoutPath } from '@/routes/api/hydra/docs-head-partial-fanout';
 import { registerRailReadinessPaths } from '@/routes/api/rail-readiness/docs';
+import { registerAgentValidationPaths } from '@/routes/api/agent-validation/docs';
+import { registerExchainPaths } from '@/routes/api/exchain/docs';
+import { registerGuardedWalletPaths } from '@/routes/api/wallet/guarded/docs';
+import { registerGuardedHydraPaths } from '@/routes/api/wallet/guarded/hydra/docs';
 import { registerTxSyncQuarantinePaths } from '@/routes/api/tx-sync-quarantine/docs';
 import { registerRequestRepairPaths } from '@/routes/api/request-repair/docs';
 import { registerReportPaths } from '@/routes/api/reports/docs';
@@ -45,6 +50,7 @@ export function generateOpenAPI() {
 	registerMonitoringPaths({ registry, apiKeyAuth });
 	registerX402Paths({ registry, apiKeyAuth });
 	registerX402ManagementPaths({ registry, apiKeyAuth });
+	registerX402GuardedPaths({ registry, apiKeyAuth });
 	registerFundWalletPaths({ registry, apiKeyAuth });
 	registerFundDistributionPaths({ registry, apiKeyAuth });
 	registerHydraPaths({ registry, apiKeyAuth });
@@ -52,6 +58,10 @@ export function generateOpenAPI() {
 	registerHydraHeadRetirePath({ registry, apiKeyAuth });
 	registerHydraHeadPartialFanoutPath({ registry, apiKeyAuth });
 	registerRailReadinessPaths({ registry, apiKeyAuth });
+	registerAgentValidationPaths({ registry, apiKeyAuth });
+	registerExchainPaths({ registry, apiKeyAuth });
+	registerGuardedWalletPaths({ registry, apiKeyAuth });
+	registerGuardedHydraPaths({ registry, apiKeyAuth });
 	registerTxSyncQuarantinePaths({ registry, apiKeyAuth });
 	registerRequestRepairPaths({ registry, apiKeyAuth });
 	registerReportPaths({ registry, apiKeyAuth });

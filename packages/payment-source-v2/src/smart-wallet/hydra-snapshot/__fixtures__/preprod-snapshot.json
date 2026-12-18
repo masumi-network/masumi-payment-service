@@ -1,0 +1,39 @@
+{
+	"source": "preprod hydra-node 2.5.0 SnapshotConfirmed, head 383ff3b8…, snapshot 1 (collateral deposit 93ed5e09… pending in utxoToCommit)",
+	"partyKeysFromL1OpenDatum": [
+		"f760bf7abf2a44f175500c235faca2ac4fc98a9844f121c1e513731d3e745ade",
+		"36c8df202f87702c50ed810a32b12401f7e551bdf5eea711aa57fc418748e7fb"
+	],
+	"confirmedSnapshot": {
+		"signatures": {
+			"multiSignature": [
+				"0d6b21b92068cf5e4c8e25874abb0068b44fbe4f12fb475fbea03297768e15b3a4df4b8eca7989dd3262123439b3964eee5c9414b5e77586be53bb946dcee70d",
+				"afc3b0aa0fb96f8b44d80dd5d763c8b8fffb7cb67909870785686c06fa5f1f02300401533e81a5b65f120ae2020a5bf4f4194f2e126765855a95ecdc0eece10b"
+			]
+		},
+		"snapshot": {
+			"accumulator": "34758143d508cf8e757b5298b216d453759175423c5987685c8c043713bebc31",
+			"appliedAccumulator": "87815fee559d75e47fc46f81a727c0f35580736d72641857213aa00509672a3a",
+			"confirmed": [],
+			"depositTxId": "93ed5e09d005c445d40253a027003a5c4601691419f325ab7af3e031d989e36e",
+			"headId": "383ff3b81fbd8c4565a3267293f504930cf91442818a48c532902729",
+			"number": 1,
+			"utxo": {},
+			"utxoToCommit": {
+				"3c8d8385e57618ddaa1fe70b9758776281f58c9872872cf663cf9e47c5c7a4a6#0": {
+					"address": "addr_test1qp6ctf8vcjxzd53et7p0hlqyncn59stnfd4g8mp978v33r6dlzjvt4s2t6wn3v993pu9aea4h3z0jeyn6lsvw6hugtesfx55dd",
+					"datum": null,
+					"datumhash": null,
+					"inlineDatum": null,
+					"inlineDatumRaw": null,
+					"referenceScript": null,
+					"value": {
+						"lovelace": 5000000
+					}
+				}
+			},
+			"utxoToDecommit": null,
+			"version": 0
+		}
+	}
+}

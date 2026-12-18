@@ -109,9 +109,11 @@ describe('fanout resolution with a deposit in flight', () => {
 		expect(resolveVerifiedHydraFanoutReferences(plain, new Map())).toBeNull();
 	});
 
-	// A decommit that has not landed leaves the funds in the head, so the fanout
-	// pays them out and the expectation must keep them.
-	it('keeps a pending decommit in the expected fanout', () => {
+	// Hydra 2.5.0 signs both owed sets (`accumulator = utxo ∪ utxoToDecommit`
+	// for CloseUnused before DecrementTx lands, and `appliedAccumulator = utxo`
+	// for CloseUsed after DecrementTx lands). Both fanouts are valid; a fanout
+	// missing `kept` is still refused.
+	it('accepts both CloseUnused and CloseUsed fanout shapes for a pending decommit', () => {
 		const withDecommit = snapshot({
 			outputs: new Map([
 				[KEPT_REF, kept],
@@ -134,6 +136,7 @@ describe('fanout resolution with a deposit in flight', () => {
 				]),
 			),
 		).toHaveLength(2);
-		expect(resolveVerifiedHydraFanoutReferences(withDecommit, new Map([[FANOUT_KEPT, kept]]))).toBeNull();
+		expect(resolveVerifiedHydraFanoutReferences(withDecommit, new Map([[FANOUT_KEPT, kept]]))).toHaveLength(1);
+		expect(resolveVerifiedHydraFanoutReferences(withDecommit, new Map([[FANOUT_DECOMMIT, leaving]]))).toBeNull();
 	});
 });

@@ -7,12 +7,11 @@
  *  - the client API always binds loopback, so a counterparty has no route to an
  *    unauthenticated API that can close a head (and `GET /config` discloses
  *    signing-key paths);
- *  - `--monitoring-port` is emitted only when monitoring is asked for, because
- *    hydra-node has no `--monitoring-host` and the Prometheus server therefore
- *    binds every interface. Under `--network host` that puts head status,
- *    snapshot numbers and peer liveness on the public IP with no auth. The
- *    binary's own help states the server is not started when the flag is
- *    absent, so omission is the only available control;
+ *  - `--monitoring-port` is emitted only when monitoring is asked for, paired
+ *    with `--monitoring-host 127.0.0.1` (added in hydra-node 2.5.0) so the
+ *    Prometheus server stays on loopback and never binds a public interface
+ *    under `--network host`. When monitoring is not asked for, both flags are
+ *    omitted and hydra-node does not start the server;
  *  - `--persistence-rotate-after` is never emitted, because the payment service
  *    permanently fail-closes a session that emits `EventLogRotated`;
  *  - `--advertise` is always explicit, since it is a participant identity on
@@ -53,12 +52,10 @@ export type HydraNodeLaunchSpec = {
 	 * Transactions that published the Hydra scripts as reference scripts.
 	 *
 	 * Empty (the default) means `--network`, which resolves upstream's
-	 * pre-published scripts from networks.json. Set when an operator has
-	 * published the scripts themselves with `hydra-node publish-scripts` —
-	 * necessary on 2.4.1, whose official preprod publication cannot be read
-	 * through Blockfrost (its change output carries empty-asset-name tokens the
-	 * reworked client rejects with `AssetNameMissing`). hydra-node treats the
-	 * two flags as alternatives, so exactly one is emitted.
+	 * pre-published scripts from networks.json (fixed for Blockfrost in 2.5.0).
+	 * Set when an operator prefers self-published scripts from
+	 * `hydra-node publish-scripts`. hydra-node treats the two flags as
+	 * alternatives, so exactly one is emitted.
 	 */
 	hydraScriptsTxIds?: string[];
 	contestationPeriodSeconds: number;
@@ -170,7 +167,7 @@ export function buildHydraNodeArgs(spec: HydraNodeLaunchSpec): string[] {
 	}
 
 	if (spec.monitoringPort !== null) {
-		args.push('--monitoring-port', String(spec.monitoringPort));
+		args.push('--monitoring-host', API_BIND_HOST, '--monitoring-port', String(spec.monitoringPort));
 	}
 
 	for (const peer of spec.peers) {

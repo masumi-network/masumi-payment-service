@@ -46,6 +46,7 @@ const OUTBOUND_ATTEMPT_SELECT = {
 	authorizationMethod: true,
 	authorizationNonce: true,
 	authorizationValidBefore: true,
+	payerAddress: true,
 	supportedPaymentSourceId: true,
 	registryRequestId: true,
 	reservedCreditUnit: true,
@@ -222,9 +223,11 @@ async function resolveNetwork(networkId: string, now: Date): Promise<X402Outboun
 		if (chain == null) break;
 
 		for (const attempt of attempts) {
+			// Every new attempt records immutable payerAddress at signing time (Safe or EOA).
+			// Legacy rows without payerAddress predated guarded Safes, so they fall back to the EOA only.
 			const authorization = parseOutboundAuthorization({
 				...attempt,
-				payerAddress: attempt.EvmWallet?.address ?? null,
+				payerAddress: attempt.payerAddress ?? attempt.EvmWallet?.address ?? null,
 			});
 			if (authorization == null) {
 				logger.warn('x402 outbound settlement check cannot read an attempt authorization; needs reconciliation', {

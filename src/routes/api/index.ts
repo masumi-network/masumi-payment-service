@@ -63,6 +63,8 @@ import { resolvePurchaseRequestPost } from './purchases/resolve-blockchain-ident
 import { unregisterAgentPost } from './registry/deregister';
 import { updateAgentPost } from './registry/update';
 import { revealDataEndpointPost } from './signature/verify/reveal-data';
+import { getDisputeDataEndpointPost } from './signature/get-data';
+import { disclosureRoutes } from './dispute-disclosure';
 import { postMonthlySignatureEndpoint } from './signature/sign/create-invoice/monthly';
 import { postVerifyAndPublishAgentSignatureEndpoint } from './signature/sign/verify-and-publish-agent';
 import { getMonthlyInvoiceListEndpoint, postGenerateMonthlyInvoiceEndpoint } from './invoice/monthly';
@@ -103,6 +105,22 @@ import {
 } from './fund-wallet';
 import { getFundDistributionEndpointGet, triggerFundDistributionEndpointPost } from './fund-distribution';
 import { railReadinessEndpointGet } from './rail-readiness';
+import { agentValidationHashPost, agentValidationProbePost, agentValidationValidatePost } from './agent-validation';
+import { exchainReadTokenEndpointPost } from './exchain';
+import {
+	deleteGuardedWalletEndpointDelete,
+	getGuardedWalletEndpointGet,
+	postGuardedPolicyEndpointPost,
+	postGuardedWalletEndpointPost,
+} from './wallet/guarded';
+import {
+	getGuardedHydraEndpointGet,
+	postGuardedHydraDepositEndpointPost,
+	postGuardedHydraDepositSubmitEndpointPost,
+	postGuardedHydraDepositRecoverEndpointPost,
+	postGuardedHydraWithdrawEndpointPost,
+	postGuardedHydraWithdrawSubmitEndpointPost,
+} from './wallet/guarded/hydra';
 import {
 	swapTokensEndpointPost,
 	getSwapConfirmEndpointGet,
@@ -144,6 +162,7 @@ import {
 	deleteHydraHostDelete,
 	checkHydraHostPost,
 	hydraHostPauseStateGet,
+	hydraHostMigrationReadinessGet,
 	pauseHydraHostPost,
 	resumeHydraHostPost,
 	listHydraWalletBasesGet,
@@ -194,6 +213,14 @@ import {
 	x402WalletBalanceGet,
 	x402WalletsCountGet,
 } from './x402';
+import {
+	detachX402GuardedWalletDelete,
+	getX402ExchainSignersGet,
+	getX402GuardedWalletFeesGet,
+	getX402GuardedWalletGet,
+	registerX402GuardedWalletPost,
+	settleX402GuardedWalletFeesPost,
+} from './x402/guarded';
 import {
 	reportExportZipEndpointPost,
 	reportFacetsEndpointGet,
@@ -374,6 +401,24 @@ export const apiRouter: Routing = {
 			},
 			// A transfer back to itself that merges the wallet's UTxOs.
 			consolidate: { post: postWalletConsolidateEndpointPost },
+			guarded: {
+				get: getGuardedWalletEndpointGet,
+				post: postGuardedWalletEndpointPost,
+				delete: deleteGuardedWalletEndpointDelete,
+				policy: { post: postGuardedPolicyEndpointPost },
+				hydra: {
+					get: getGuardedHydraEndpointGet,
+					deposit: {
+						post: postGuardedHydraDepositEndpointPost,
+						submit: { post: postGuardedHydraDepositSubmitEndpointPost },
+						recover: { post: postGuardedHydraDepositRecoverEndpointPost },
+					},
+					withdraw: {
+						post: postGuardedHydraWithdrawEndpointPost,
+						submit: { post: postGuardedHydraWithdrawSubmitEndpointPost },
+					},
+				},
+			},
 		},
 		'payment-source-extended': {
 			get: paymentSourceExtendedEndpointGet,
@@ -433,6 +478,20 @@ export const apiRouter: Routing = {
 				},
 				delete: {
 					post: deleteX402WalletPost,
+				},
+				guarded: {
+					get: getX402GuardedWalletGet,
+					post: registerX402GuardedWalletPost,
+					delete: detachX402GuardedWalletDelete,
+					fees: {
+						get: getX402GuardedWalletFeesGet,
+						post: settleX402GuardedWalletFeesPost,
+					},
+				},
+			},
+			exchain: {
+				signers: {
+					get: getX402ExchainSignersGet,
 				},
 			},
 			networks: {
@@ -499,6 +558,9 @@ export const apiRouter: Routing = {
 					post: revealDataEndpointPost,
 				},
 			},
+			'get-data': {
+				post: getDisputeDataEndpointPost,
+			},
 			sign: {
 				'create-invoice': {
 					monthly: {
@@ -510,6 +572,7 @@ export const apiRouter: Routing = {
 				},
 			},
 		},
+		'dispute-disclosure': disclosureRoutes,
 		webhooks: {
 			get: listWebhooksGet,
 			post: registerWebhookPost,
@@ -559,6 +622,7 @@ export const apiRouter: Routing = {
 				check: { post: checkHydraHostPost },
 				pause: { get: hydraHostPauseStateGet, post: pauseHydraHostPost },
 				resume: { post: resumeHydraHostPost },
+				'migration-readiness': { get: hydraHostMigrationReadinessGet },
 			},
 			'wallet-base': {
 				get: listHydraWalletBasesGet,
@@ -638,6 +702,22 @@ export const apiRouter: Routing = {
 		},
 		'rail-readiness': {
 			get: railReadinessEndpointGet,
+		},
+		'agent-validation': {
+			probe: {
+				post: agentValidationProbePost,
+			},
+			validate: {
+				post: agentValidationValidatePost,
+			},
+			hash: {
+				post: agentValidationHashPost,
+			},
+		},
+		exchain: {
+			'read-token': {
+				post: exchainReadTokenEndpointPost,
+			},
 		},
 		reports: {
 			facets: {

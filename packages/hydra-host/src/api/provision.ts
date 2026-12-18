@@ -22,7 +22,13 @@ import { randomUUID } from 'node:crypto';
 import { mainnetPeriodFloorViolation } from '../config.js';
 import { fsyncDir, writeFileAtomic } from '../registry/atomic-write.js';
 import { isPeerKeyGeneration, peerKeyDirectory } from '../registry/peer-key-directory.js';
-import { generateCardanoKeyPair, generateHydraKeyPair, serializeEnvelope } from '../keys.js';
+import {
+	generateCardanoKeyPair,
+	generateHydraKeyPair,
+	hydraKeyPairFromSigningKey,
+	KeyGenerationError,
+	serializeEnvelope,
+} from '../keys.js';
 import { parsePeerAdvertise } from '../peer-address.js';
 import type { PeerTargetCheck } from '../peer-target-policy.js';
 import type { PortAllocator } from '../registry/ports.js';
@@ -53,6 +59,12 @@ export type ProvisionRequest = {
 	 * the other periods.
 	 */
 	depositActivationSeconds: number;
+	/**
+	 * Optional reusable Hydra Ed25519 signing key (text envelope or 32-byte seed hex).
+	 * Used by guarded wallets so every head they open shares one stable Hydra party
+	 * verification key registered with Exchain. When omitted, a fresh key pair is generated.
+	 */
+	hydraSigningKey?: string;
 };
 
 export type ProvisionSecrets = {
@@ -161,6 +173,16 @@ export function provisionNode(request: ProvisionRequest, deps: ProvisionDeps): P
 }
 
 async function runProvision(request: ProvisionRequest, deps: ProvisionDeps): Promise<ProvisionResult> {
+	let requestedHydra = null;
+	if (request.hydraSigningKey !== undefined) {
+		try {
+			requestedHydra = hydraKeyPairFromSigningKey(request.hydraSigningKey);
+		} catch (error) {
+			if (error instanceof KeyGenerationError) throw new ProvisionError(error.message, 400);
+			throw error;
+		}
+	}
+
 	// The scan below deliberately uses the strict listing, which throws on a
 	// damaged record. Failing closed is correct here: if we cannot read every
 	// record we cannot prove this idempotency key is unused, and guessing would
@@ -177,6 +199,9 @@ async function runProvision(request: ProvisionRequest, deps: ProvisionDeps): Pro
 				['depositPeriodSeconds', existing.depositPeriodSeconds, request.depositPeriodSeconds],
 				['unsyncedPeriodSeconds', existing.unsyncedPeriodSeconds, request.unsyncedPeriodSeconds],
 				['depositActivationSeconds', existing.depositActivationSeconds, request.depositActivationSeconds],
+				...(requestedHydra !== null
+					? ([['hydraSigningKey', existing.hydraVerificationKey, requestedHydra.verificationKey.cborHex]] as const)
+					: []),
 			] as const
 		).filter(([, stored, requested]) => stored !== requested);
 
@@ -203,7 +228,7 @@ async function runProvision(request: ProvisionRequest, deps: ProvisionDeps): Pro
 		const nodeDir = await deps.store.ensureLayout(nodeId);
 		const keysDir = path.join(nodeDir, 'keys');
 
-		const hydra = generateHydraKeyPair();
+		const hydra = requestedHydra ?? generateHydraKeyPair();
 		const cardano = generateCardanoKeyPair();
 
 		// All writers must finish before rollback removes the directory. Promise.all

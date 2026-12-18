@@ -20,7 +20,7 @@ const getPublicErrorMessage = (error: HttpError): string =>
 // and Hydra invite codes (preview/redeem take `code`, redeemable until used).
 // Redact sensitive-looking keys so their values are not logged with the request payload.
 const SENSITIVE_KEY_PATTERN =
-	/mnemonic|passphrase|password|secret|private[_-]?key|signing[_-]?key|seed|encryption[_-]?key|api[_-]?key|token|signature|authoriz|auth(?!or)|credential|bearer|x[_-]?payment[_-]?header|^code$|invite[_-]?code/i;
+	/disputeEvidence|inputData|resultData|mnemonic|passphrase|password|secret|private[_-]?key|signing[_-]?key|seed|encryption[_-]?key|api[_-]?key|token|signature|authoriz|auth(?!or)|credential|bearer|x[_-]?payment[_-]?header|^code$|invite[_-]?code/i;
 
 const redactSensitive = (value: RuntimePropertyValue): RuntimePropertyValue => {
 	if (Array.isArray(value)) {

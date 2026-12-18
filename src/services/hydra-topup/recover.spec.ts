@@ -1,5 +1,6 @@
 import { beforeAll, beforeEach, describe, expect, it, jest } from '@jest/globals';
 import type { Mock } from 'jest-mock';
+import { HydraTopupStatus } from '@/generated/prisma/client';
 import { HydraTransportAmbiguousError, HydraTransportError } from '@/lib/hydra/hydra/errors';
 import {
 	BigInt as CardanoBigInt,
@@ -32,6 +33,7 @@ const mockNodeGet = jest.fn() as AnyMock;
 const mockGetNode = jest.fn() as AnyMock;
 const mockTxsCbor = jest.fn() as AnyMock;
 const mockTxsUtxos = jest.fn() as AnyMock;
+const mockRecoverOnL1 = jest.fn() as AnyMock;
 
 jest.unstable_mockModule('@/utils/blockfrost', () => ({
 	getBlockfrostInstance: () => ({ txsCbor: mockTxsCbor, txsUtxos: mockTxsUtxos }),
@@ -45,6 +47,9 @@ jest.unstable_mockModule('@masumi/payment-core/logger', () => ({
 }));
 jest.unstable_mockModule('@/services/hydra-connection-manager/hydra-connection-manager.service', () => ({
 	getHydraConnectionManager: () => ({ getNode: mockGetNode }),
+}));
+jest.unstable_mockModule('@/services/hydra-deposit-recovery/recover-on-l1', () => ({
+	recoverDepositWithoutNode: mockRecoverOnL1,
 }));
 jest.unstable_mockModule('@/services/hydra-host/pause', () => ({
 	assertHydraHeadHostNotPaused: mockAssertNotPaused,
@@ -67,13 +72,19 @@ beforeEach(() => {
 		status: 'Failed',
 		hydraHeadId: 'head-1',
 		nodeDeadline: null,
-		HydraHead: { status: 'Open' },
+		recoveryRequestedAt: null,
+		HydraHead: { status: 'Open', headIdentifier: HEAD_ID },
+		LocalParticipant: {
+			walletId: 'hw-1',
+			Wallet: { PaymentSource: { network: 'Preprod', PaymentSourceConfig: { rpcProviderApiKey: 'preprod-key' } } },
+		},
 	});
 	mockTopupUpdateMany.mockResolvedValue({ count: 1 });
 	mockAssertNotPaused.mockResolvedValue(undefined);
 	mockAssertNotStopping.mockResolvedValue(undefined);
 	mockGetNode.mockReturnValue({ delete: mockNodeDelete, get: mockNodeGet });
 	mockNodeDelete.mockResolvedValue(undefined);
+	mockRecoverOnL1.mockResolvedValue({ recoverTxHash: 'ef'.repeat(32) });
 	mockTxsCbor.mockResolvedValue({ cbor: RETRY_DEPOSIT_CBOR });
 	mockTxsUtxos.mockResolvedValue({
 		outputs: [{ output_index: 0, address: RETRY_DEPOSIT_ADDRESS, consumed_by_tx: null }],
@@ -465,5 +476,43 @@ describe('recoverHydraDeposit', () => {
 
 		await expect(recoverHydraDeposit('topup-1')).resolves.toMatchObject({ requested: false });
 		expect(mockNodeDelete).not.toHaveBeenCalled();
+	});
+
+	describe('without a live node (L1 fallback)', () => {
+		it('posts the recover on L1 with the participant wallet when no node is live', async () => {
+			mockGetNode.mockReturnValue(null);
+			const result = await recoverHydraDeposit('topup-1');
+			expect(mockRecoverOnL1).toHaveBeenCalledWith({
+				hotWalletId: 'hw-1',
+				depositTxHash: DEPOSIT_TX,
+				headIdentifier: HEAD_ID,
+			});
+			expect(result).toMatchObject({ requested: true, depositTxHash: DEPOSIT_TX });
+			expect(result.reason).toMatch(new RegExp('ef'.repeat(32)));
+			expect(mockTopupUpdateMany).toHaveBeenCalled();
+		});
+
+		it('does not post on L1 for a deposit the head absorbed', async () => {
+			mockGetNode.mockReturnValue(null);
+			mockTopupFindUnique.mockResolvedValue({
+				id: 'topup-1',
+				depositTxHash: DEPOSIT_TX,
+				status: HydraTopupStatus.Absorbed,
+				hydraHeadId: 'head-1',
+				nodeDeadline: null,
+				recoveryRequestedAt: null,
+				HydraHead: { status: 'Open', headIdentifier: HEAD_ID },
+				LocalParticipant: { walletId: 'hw-1' },
+			});
+			await expect(recoverHydraDeposit('topup-1')).resolves.toMatchObject({ requested: false });
+			expect(mockRecoverOnL1).not.toHaveBeenCalled();
+		});
+
+		it('leaves a refused L1 recover unrecorded', async () => {
+			mockGetNode.mockReturnValue(null);
+			mockRecoverOnL1.mockRejectedValue(Object.assign(new Error('spent'), { status: 409 }));
+			await expect(recoverHydraDeposit('topup-1')).rejects.toMatchObject({ status: 409 });
+			expect(mockTopupUpdateMany).not.toHaveBeenCalled();
+		});
 	});
 });

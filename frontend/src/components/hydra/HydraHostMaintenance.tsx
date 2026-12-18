@@ -8,12 +8,14 @@
  */
 
 import { useEffect, useState } from 'react';
-import { ExternalLink, Loader2, PauseCircle, PlayCircle } from 'lucide-react';
+import { ExternalLink, Loader2, PauseCircle, PlayCircle, ShieldCheck } from 'lucide-react';
 import { toast } from 'react-toastify';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { ConfirmDialog } from '@/components/ui/confirm-dialog';
 import { HydraNotice } from '@/components/hydra/HydraNotice';
+import { HydraHostMigrationDialog } from '@/components/hydra/HydraHostMigrationDialog';
+import { useHydraHostMigrationReadiness } from '@/lib/hooks/useHydraHostMigrationReadiness';
 import { useAppContext } from '@/lib/contexts/AppContext';
 import { useResync } from '@/lib/hooks/useResync';
 import { useReleaseStatus } from '@/lib/hooks/useReleaseStatus';
@@ -67,7 +69,10 @@ export function HydraHostMaintenance({ host }: { host: HydraHost }) {
   const resync = useResync();
   const { releaseStatus } = useReleaseStatus();
   const { pauseState, lastReadAt, readFailed } = useHydraHostPause(host.id);
+  const { hosts: migrationHosts } = useHydraHostMigrationReadiness({ hostId: host.id });
+  const migrationReadiness = migrationHosts[0] ?? null;
   const [confirming, setConfirming] = useState<'pause' | 'force' | null>(null);
+  const [migrationDialogOpen, setMigrationDialogOpen] = useState(false);
   const [isBusy, setIsBusy] = useState(false);
 
   const phase = pauseState?.phase ?? (host.pausedAt === null ? 'Active' : 'Draining');
@@ -105,6 +110,19 @@ export function HydraHostMaintenance({ host }: { host: HydraHost }) {
               <ExternalLink className="h-3 w-3" />
             </Badge>
           </a>
+        )}
+        {(migrationReadiness?.needsMigration ||
+          migrationReadiness?.stage === 'verify_after_redeploy') && (
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            className="ml-auto h-7 gap-1.5 border-amber-500/60 text-xs text-amber-700 hover:bg-amber-50 dark:text-amber-300 dark:hover:bg-amber-950/30"
+            onClick={() => setMigrationDialogOpen(true)}
+          >
+            <ShieldCheck className="h-3.5 w-3.5" />
+            Migration readiness
+          </Button>
         )}
       </div>
 
@@ -218,6 +236,12 @@ export function HydraHostMaintenance({ host }: { host: HydraHost }) {
             `${host.name} is pausing`,
           )
         }
+      />
+      <HydraHostMigrationDialog
+        open={migrationDialogOpen}
+        onOpenChange={setMigrationDialogOpen}
+        network={host.network}
+        initialHostId={host.id}
       />
     </section>
   );

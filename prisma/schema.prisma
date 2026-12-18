@@ -173,6 +173,34 @@ model HotWallet {
   hydraRelations                          HydraRelation[]
   hydraLocalParticipants                  HydraLocalParticipant[]
   hydraHeadInvites                        HydraHeadInvite[]
+  GuardedWallet                           GuardedWallet?
+}
+
+/// An Exchain quorum co-signed smart wallet that funds this Purchasing hot
+/// wallet's V2 escrow locks. The hot wallet key is the smart wallet's agent key
+/// and the escrow buyer; the owner key never reaches the node. A row means the
+/// hot wallet is guarded: the batch job never spends for it without the quorum.
+model GuardedWallet {
+  id              String    @id @default(cuid())
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+  hotWalletId     String    @unique
+  ownerAddress    String
+  quorumVkhs      String[]
+  threshold       Int
+  stateTokenName  String
+  /// Cached from loadSmartWalletScript at attach; attach refuses a mismatch.
+  scriptAddress   String
+  policyId        String
+  exchainWalletId String?
+  /// The one asset agents pay in, in Exchain AssetId form: `lovelace` or `<policy>.<nameHex>`.
+  governedAsset            String    @default("lovelace")
+  /// Stable raw 32-byte Ed25519 Hydra party verification key (hex) registered with Exchain.
+  hydraPartyVkey           String?
+  /// Encrypted Hydra signing key text envelope reused across heads opened for this guarded wallet.
+  hydraSigningKeyEncrypted String?
+  HotWallet                HotWallet @relation(fields: [hotWalletId], references: [id], onDelete: Cascade)
+  HydraTransfers           GuardedHydraTransfer[]
 }
 
 model HotWalletLowBalanceRule {
@@ -672,12 +700,39 @@ model X402EvmWallet {
   PaymentAttempts     X402PaymentAttempt[]
   ApiKeyScopes        ApiKeyX402WalletScope[]
   LowBalanceRules     X402EvmWalletLowBalanceRule[]
+  GuardedWallet       X402GuardedWallet?
 
   @@unique([networkId, address])
   @@index([deletedAt])
   @@index([createdById])
   @@index([type])
   @@index([secretId])
+}
+
+model X402GuardedWallet {
+  id              String        @id @default(cuid())
+  createdAt       DateTime      @default(now())
+  updatedAt       DateTime      @updatedAt
+  evmWalletId     String        @unique
+  /// Exchain wallet id (`wal_...`) returned by `POST /v1/x402/wallets`.
+  exchainWalletId String
+  /// Guarded Safe v1.4.1 address (lowercased), or the agent EOA address when `shadow` is true.
+  safeAddress     String
+  /// Owner module address (never a Safe owner; can exit funds without Exchain).
+  ownerAddress    String
+  /// Safe owner addresses (`[agent, ...enclaves]`), lowercased.
+  owners          String[]
+  /// True when Exchain journals decisions against the agent EOA without Safe co-signing.
+  shadow          Boolean       @default(false)
+  /// Governed CAIP-19 ERC-20 asset ids (`eip155:<chainId>/erc20:0x...`).
+  governedAssets  String[]
+  constitutionId  String
+  mandateEnglish  String
+  saltNonce       String?
+  EvmWallet       X402EvmWallet @relation(fields: [evmWalletId], references: [id], onDelete: Cascade)
+
+  @@index([safeAddress])
+  @@index([exchainWalletId])
 }
 
 model X402EvmWalletLowBalanceRule {
@@ -749,6 +804,9 @@ model X402PaymentAttempt {
   authorizationMethod      String?
   authorizationNonce       String?
   authorizationValidBefore DateTime?
+  // Outbound only: the on-chain authorizer / payer address for this attempt (Safe address for
+  // guarded payments, EOA for unguarded or shadow payments). Null on legacy rows.
+  payerAddress             String?
   // Outbound only: the tx that used the authorization, once the settlement check finds it.
   // Outbound attempts own no X402Settlement row: those rows record this node's inbound income.
   settlementTxHash         String?
@@ -891,6 +949,7 @@ model AgentFixedPricing {
 }
 
 model PaymentRequest {
+  SellerDisputeEvidence                         SellerDisputeEvidence[]
   id                                            String              @id @default(cuid())
   createdAt                                     DateTime            @default(now())
   updatedAt                                     DateTime            @updatedAt
@@ -992,6 +1051,42 @@ model PaymentRequest {
   @@index([layer])
   // Per-wallet lock queries and wallet-scoped lists filter on the contract wallet.
   @@index([smartContractWalletId, createdAt])
+}
+
+/// Private seller opt-in. Never exposed through the signed disclosure read API.
+/// Keep the previous result available while a replacement awaits confirmation.
+model SellerDisputeEvidence {
+  paymentRequestId String
+  PaymentRequest   PaymentRequest @relation(fields: [paymentRequestId], references: [id], onDelete: Cascade)
+  resultHash       String
+  encryptedData    String
+  nextAttemptAt    DateTime       @default(now())
+  attempts         Int            @default(0)
+  deliveredTxHash  String?
+
+  @@id([paymentRequestId, resultHash])
+  @@index([nextAttemptAt])
+}
+
+/// Encrypted plaintext input/result for disputed V2 escrow review.
+/// Hashes remain on PaymentRequest / PurchaseRequest; this table holds
+/// optional disclosure payloads verified at upload time.
+model DisputeDisclosure {
+  id                   String   @id @default(cuid())
+  createdAt            DateTime @default(now())
+  updatedAt            DateTime @updatedAt
+  blockchainIdentifier String   @unique
+  encryptedInputData   String?
+  encryptedResultData  String?
+}
+
+model RevealSignatureUsage {
+  id         String   @id @default(cuid())
+  createdAt  DateTime @default(now())
+  digest     String   @unique
+  validUntil DateTime
+
+  @@index([validUntil])
 }
 
 model PaymentActionData {
@@ -1359,6 +1454,8 @@ enum PurchaseErrorType {
   NetworkError
   InsufficientFunds
   Unknown
+  /// The Exchain quorum refused to co-sign under the wallet's mandate.
+  PolicyDenied
 }
 
 enum TransactionStatus {

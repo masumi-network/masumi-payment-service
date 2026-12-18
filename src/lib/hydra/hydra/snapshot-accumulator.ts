@@ -29,17 +29,19 @@ import { MAX_HYDRA_SNAPSHOT_OUTPUTS } from './snapshot-limits';
 
 const BLS_SCALAR_ORDER = bls12_381.fields.Fr.ORDER;
 const BLS_SCALAR_GENERATOR = 7n;
-const TRUSTED_SETUP_POINT_HEX_LENGTH = 96;
-const TRUSTED_SETUP_SHA256 = '08797579f6cfd5788eddc1a215d64dcfabd04acbcaf2953fb2c1afb830f43315';
-const TRUSTED_SETUP_G1_HEX =
-	HYDRA_KZG_G1_0 +
-	HYDRA_KZG_G1_1 +
-	HYDRA_KZG_G1_2 +
-	HYDRA_KZG_G1_3 +
-	HYDRA_KZG_G1_4 +
-	HYDRA_KZG_G1_5 +
-	HYDRA_KZG_G1_6 +
-	HYDRA_KZG_G1_7;
+const TRUSTED_SETUP_POINT_COUNT = 32768;
+const TRUSTED_SETUP_POINT_BYTES = 48;
+const TRUSTED_SETUP_SHA256 = 'e55607d39649fbec38c5c4e4df70b0c8316f77c84dd23c1fc92feb3580145752';
+const TRUSTED_SETUP_G1_CHUNKS = [
+	HYDRA_KZG_G1_0,
+	HYDRA_KZG_G1_1,
+	HYDRA_KZG_G1_2,
+	HYDRA_KZG_G1_3,
+	HYDRA_KZG_G1_4,
+	HYDRA_KZG_G1_5,
+	HYDRA_KZG_G1_6,
+	HYDRA_KZG_G1_7,
+] as const;
 
 function mod(value: bigint): bigint {
 	const reduced = value % BLS_SCALAR_ORDER;
@@ -124,41 +126,52 @@ function polynomialFromRoots(roots: bigint[]): bigint[] {
 	return polynomials[0];
 }
 
-let trustedSetupChecked = false;
+let trustedSetupBytes: Buffer | null = null;
 const trustedSetupPoints: Array<ReturnType<typeof bls12_381.G1.ProjectivePoint.fromHex>> = [];
 
 function getTrustedSetupPoints(count: number) {
-	if (!trustedSetupChecked) {
-		const setupBytes = Buffer.from(TRUSTED_SETUP_G1_HEX, 'hex');
+	if (trustedSetupBytes === null) {
+		const setupBytes = Buffer.concat(TRUSTED_SETUP_G1_CHUNKS.map((chunk) => Buffer.from(chunk, 'base64')));
 		if (
-			TRUSTED_SETUP_G1_HEX.length !== 4096 * TRUSTED_SETUP_POINT_HEX_LENGTH ||
+			setupBytes.length !== TRUSTED_SETUP_POINT_COUNT * TRUSTED_SETUP_POINT_BYTES ||
 			createHash('sha256').update(setupBytes).digest('hex') !== TRUSTED_SETUP_SHA256
 		) {
 			throw new HydraProtocolError('Bundled Hydra KZG trusted setup failed its integrity check');
 		}
-		trustedSetupChecked = true;
+		trustedSetupBytes = setupBytes;
 	}
 	while (trustedSetupPoints.length < count) {
 		const index = trustedSetupPoints.length;
-		const pointHex = TRUSTED_SETUP_G1_HEX.slice(
-			index * TRUSTED_SETUP_POINT_HEX_LENGTH,
-			(index + 1) * TRUSTED_SETUP_POINT_HEX_LENGTH,
+		const pointBytes = trustedSetupBytes.subarray(
+			index * TRUSTED_SETUP_POINT_BYTES,
+			(index + 1) * TRUSTED_SETUP_POINT_BYTES,
 		);
-		trustedSetupPoints.push(bls12_381.G1.ProjectivePoint.fromHex(pointHex));
+		trustedSetupPoints.push(bls12_381.G1.ProjectivePoint.fromHex(pointBytes));
 	}
 	return trustedSetupPoints.slice(0, count);
 }
 
-export function computeHydraAccumulatorHash(serializedOutputs: Iterable<string>): string {
+/** An output's root in the accumulator polynomial: blake2b-224(sha256(Plutus TxOut bytes)) as an integer. */
+export function hydraAccumulatorRoot(serializedOutput: string): bigint {
+	const outputHash = createHash('sha256').update(Buffer.from(serializedOutput, 'hex')).digest();
+	return BigInt(`0x${Buffer.from(blake2b(outputHash, 28)).toString('hex')}`);
+}
+
+/** The signed accumulator field: blake2b-256 of the compressed G1 commitment. */
+export function hydraAccumulatorHashOfCommitment(commitment: Uint8Array): string {
+	return Buffer.from(blake2b(commitment, 32)).toString('hex');
+}
+
+function rootsOf(serializedOutputs: Iterable<string>): bigint[] {
 	const outputs = [...serializedOutputs];
 	if (outputs.length > MAX_HYDRA_SNAPSHOT_OUTPUTS) {
 		throw new HydraProtocolError(`Hydra snapshot exceeded the ${MAX_HYDRA_SNAPSHOT_OUTPUTS}-output KZG limit`);
 	}
-	const roots = outputs.map((output) => {
-		const outputHash = createHash('sha256').update(Buffer.from(output, 'hex')).digest();
-		return BigInt(`0x${Buffer.from(blake2b(outputHash, 28)).toString('hex')}`);
-	});
-	const coefficients = polynomialFromRoots(roots);
+	return outputs.map(hydraAccumulatorRoot);
+}
+
+/** [p(τ)]₁ for coefficients lowest first. */
+function commitPolynomial(coefficients: bigint[]): Uint8Array {
 	const points = getTrustedSetupPoints(coefficients.length);
 	const nonzeroPoints = [];
 	const nonzeroScalars = [];
@@ -167,6 +180,40 @@ export function computeHydraAccumulatorHash(serializedOutputs: Iterable<string>)
 		nonzeroPoints.push(points[index]);
 		nonzeroScalars.push(coefficients[index]);
 	}
-	const commitment = bls12_381.G1.ProjectivePoint.msm(nonzeroPoints, nonzeroScalars);
-	return Buffer.from(blake2b(commitment.toRawBytes(true), 32)).toString('hex');
+	return bls12_381.G1.ProjectivePoint.msm(nonzeroPoints, nonzeroScalars).toRawBytes(true);
+}
+
+export function computeHydraAccumulatorHash(serializedOutputs: Iterable<string>): string {
+	return hydraAccumulatorHashOfCommitment(commitPolynomial(polynomialFromRoots(rootsOf(serializedOutputs))));
+}
+
+/**
+ * The commitment C = [P(τ)]₁ with P(x) = ∏(x + rᵢ) over every output, and the
+ * KZG witness π = [P(x) / (x + r)]₁ that one output is among them. The same
+ * check Hydra's head contract runs for a partial fanout (Hydra 2.4.1
+ * `hydra-plutus/src/Hydra/Contract/CRS.hs` `checkMembershipPairing`), so a
+ * verifier needs C, π and the one output instead of the whole UTxO set.
+ * Throws when `serializedMember` is not among `serializedOutputs`.
+ */
+export function computeHydraMembershipWitness(
+	serializedOutputs: Iterable<string>,
+	serializedMember: string,
+): { commitment: string; witness: string } {
+	const coefficients = polynomialFromRoots(rootsOf(serializedOutputs));
+	const root = hydraAccumulatorRoot(serializedMember);
+	// Synthetic division by (x + r), highest coefficient first.
+	const degree = coefficients.length - 1;
+	const quotient = Array<bigint>(Math.max(degree, 0)).fill(0n);
+	let carry = 0n;
+	for (let index = degree; index >= 1; index--) {
+		carry = mod(coefficients[index] - root * carry);
+		quotient[index - 1] = carry;
+	}
+	if (mod(coefficients[0] - root * carry) !== 0n) {
+		throw new HydraProtocolError('The member output is not in the accumulated UTxO set');
+	}
+	return {
+		commitment: Buffer.from(commitPolynomial(coefficients)).toString('hex'),
+		witness: Buffer.from(commitPolynomial(quotient)).toString('hex'),
+	};
 }

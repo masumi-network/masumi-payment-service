@@ -98,6 +98,7 @@
 		"helmet": "^8.3.0",
 		"http-errors": "2.0.1",
 		"json-bigint": "1.0.0",
+		"json-canonicalize": "3.0.1",
 		"jspdf": "^4.2.1",
 		"jspdf-autotable": "5.0.9",
 		"lucid-cardano": "0.10.7",

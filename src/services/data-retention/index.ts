@@ -48,6 +48,17 @@ export async function deleteRowsPastRetention(
 }
 
 export async function cleanupRowsPastRetention(): Promise<void> {
+	// A replacement or rollback can still need the old result until the payment settles.
+	await deleteRowsPastRetention('SellerDisputeEvidence', CONFIG.SELLER_EVIDENCE_RETENTION_DAYS, (cutoff) =>
+		prisma.sellerDisputeEvidence.deleteMany({
+			where: {
+				PaymentRequest: {
+					onChainState: { in: ['Withdrawn', 'RefundWithdrawn', 'DisputedWithdrawn'] },
+					onChainStateOrResultLastChangedAt: { lt: cutoff },
+				},
+			},
+		}),
+	);
 	// Only resolved rows. Unresolved rows are ordering barriers for tx-sync.
 	await deleteRowsPastRetention('TxSyncQuarantine', CONFIG.TX_SYNC_QUARANTINE_RETENTION_DAYS, (cutoff) =>
 		prisma.txSyncQuarantine.deleteMany({ where: { resolvedAt: { lt: cutoff } } }),

@@ -9,6 +9,7 @@ import { generateOpenAPI } from '@/utils/generator/swagger-generator';
 import { cleanupDB, initDB, prisma } from '@masumi/payment-core/db';
 import { ApiKeyStatus } from '@/generated/prisma/client';
 import path from 'path';
+import { sellerEvidenceParser } from '@/services/dispute-disclosure/body-parser';
 import { requestTiming } from '@/utils/middleware/request-timing';
 import { DEFAULTS } from '@masumi/payment-core/config';
 import { requestLogger } from '@/utils/middleware/request-logger';
@@ -132,6 +133,9 @@ export async function startApp() {
 							// calls them directly — reachability and balances are checked server-side.
 							connectSrc: ["'self'", 'https://*.blockfrost.io', 'https://api.coingecko.com'],
 							fontSrc: ["'self'", 'data:'],
+							// Frames the admin UI may embed: our own pages (the OpenAPI docs), plus the
+							// partner co-sign dashboard on the MAS-596 demo page when one is configured.
+							frameSrc: ["'self'", ...(CONFIG.EXCHAIN_DASHBOARD_ORIGIN ? [CONFIG.EXCHAIN_DASHBOARD_ORIGIN] : [])],
 							frameAncestors: ["'none'"],
 							imgSrc: ["'self'", 'data:'],
 							objectSrc: ["'none'"],
@@ -159,6 +163,7 @@ export async function startApp() {
 			);
 
 			app.use(robotsNoindex);
+			app.use(sellerEvidenceParser());
 			app.get('/robots.txt', serveRobotsTxt);
 
 			const replacer = (_key: string, value: unknown): unknown => {

@@ -6,16 +6,12 @@ import { hydraVerificationKeyRawHex } from './keys';
 export const HYDRA_HEAD_V2_ASSET_NAME_HEX = '4879647261486561645632';
 
 /**
- * `vHead` hash from the Hydra script catalogue used by this deployment.
- *
- * Upstream's `hydra-chain-observer/script-hashes.json` at tag 2.4.1 lists the
- * two 2.4.x hashes the other way round (this one under `depositScriptHashes`).
- * The chain says otherwise: on preprod the InitTx of the recorded 2.4.1 head
- * (`29519fad…`, the first tx of its `HydraHeadV2` token) pays its head output to
- * this script, and the deposit tx `63fc758a…` pays its deposit output to
- * `DEFAULT_HYDRA_DEPOSIT_SCRIPT_HASH`. Do not swap these to match that file.
+ * `vHead` hash from the Hydra 2.5.0 script catalogue used by this deployment.
+ * Verified directly from `hydra-node --hydra-script-catalogue` (`2.5.0-d72a30e6`).
  */
-export const DEFAULT_HYDRA_HEAD_SCRIPT_HASH = '1d511733200df551c8cd8cddb3160ed39087af815638be37a1b80ffd';
+export const DEFAULT_HYDRA_HEAD_SCRIPT_HASH = '89b3a80b70c0978c01c6123c6b685cda7adb4540e3693e58c207480b';
+
+const HYDRA_23_HEAD_SCRIPT_HASH = '2b91a7e666575a2465b8c7f6a7f960d5870cf13694a67f3215e014c5';
 
 /**
  * Script hashes of head versions this deployment has EVER opened a real head
@@ -28,7 +24,8 @@ export const DEFAULT_HYDRA_HEAD_SCRIPT_HASH = '1d511733200df551c8cd8cddb3160ed39
  * `knownHydraHeadScriptHashes`.
  */
 export const LEGACY_HYDRA_HEAD_SCRIPT_HASHES: readonly string[] = [
-	'2b91a7e666575a2465b8c7f6a7f960d5870cf13694a67f3215e014c5', // hydra-node 2.3.0 vHead
+	HYDRA_23_HEAD_SCRIPT_HASH, // hydra-node 2.3.0 vHead (7-field OpenDatum)
+	'1d511733200df551c8cd8cddb3160ed39087af815638be37a1b80ffd', // hydra-node 2.4.1 vHead (8-field OpenDatum)
 ];
 
 /** Every head script hash an observation path must still accept: the current pin plus every legacy one. */
@@ -40,6 +37,8 @@ type HydraHeadChainOutput = {
 	address: string;
 	amount: Array<{ unit: string; quantity: string }>;
 	inline_datum: string | null;
+	/** The transaction that spent this output, when the observer reports it (Blockfrost does). */
+	consumed_by_tx?: string | null;
 };
 
 export type HydraHeadChainObserver = {
@@ -102,7 +101,7 @@ export async function observeHydraHeadIsOpenOnChain(options: {
 	headId: string;
 	headScriptHash?: string;
 	observerTimeoutMs?: number;
-}): Promise<{ state: HydraHeadChainState; latestTxHash: string }> {
+}): Promise<{ state: HydraHeadChainState; latestTxHash: string; headOutputSpentBy: string | null }> {
 	const headId = normalizeHex(options.headId, 56, 'Hydra head id');
 	const acceptedHeadScriptHashes = knownHydraHeadScriptHashes(options.headScriptHash);
 	const stateToken = `${headId}${HYDRA_HEAD_V2_ASSET_NAME_HEX}`;
@@ -136,16 +135,21 @@ export async function observeHydraHeadIsOpenOnChain(options: {
 			output.amount.some(({ unit, quantity }) => unit.toLowerCase() === stateToken && quantity === '1'),
 	);
 	// No head output: the state token was burnt (fanout) or left the script.
-	if (!headOutput) return { state: 'gone', latestTxHash };
+	if (!headOutput) return { state: 'gone', latestTxHash, headOutputSpentBy: null };
 	let datum: PlutusData | null = null;
 	try {
 		datum = headOutput.inline_datum ? PlutusData.from_hex(headOutput.inline_datum) : null;
 	} catch {
 		datum = null;
 	}
+	const spentBy = headOutput.consumed_by_tx?.toLowerCase() ?? null;
 	// Anything at the head script that is not a readable Open datum counts as
 	// closed: the operator then checks that the node runs, the safe side.
-	return { state: datum != null && isOpenStateDatum(datum) ? 'open' : 'closed', latestTxHash };
+	return {
+		state: datum != null && isOpenStateDatum(datum) ? 'open' : 'closed',
+		latestTxHash,
+		headOutputSpentBy: spentBy !== null && /^[0-9a-f]{64}$/.test(spentBy) ? spentBy : null,
+	};
 }
 
 /** `Open OpenDatum` is constructor 0 with one field, itself constructor 0 (see `validateOpenDatum`). */
@@ -320,7 +324,7 @@ export async function verifyHydraHeadInitOnChain(options: {
 		headId,
 		expectedParties,
 		contestationPeriodMilliseconds: options.contestationPeriodSeconds * 1000n,
-		layout: LEGACY_HYDRA_HEAD_SCRIPT_HASHES.includes(matchedScriptHash) ? 'hydra-2.3' : 'hydra-2.4',
+		layout: matchedScriptHash === HYDRA_23_HEAD_SCRIPT_HASH ? 'hydra-2.3' : 'hydra-2.4',
 		expectedDepositPeriodMilliseconds:
 			options.depositPeriodSeconds === undefined ? undefined : options.depositPeriodSeconds * 1000n,
 	});

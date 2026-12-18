@@ -42,6 +42,7 @@ export type HydraSnapshotVerificationFrame = {
 		version: number;
 		number: number;
 		accumulator: string;
+		appliedAccumulator: string;
 		confirmed: HydraTransaction[];
 		utxo: SnapshotUtxo;
 		utxoToCommit: SnapshotUtxo | null;
@@ -123,7 +124,7 @@ function parseFanoutReference(
 	return { txHash, outputIndex, snapshotNumber, serializedOutput };
 }
 
-function canonicalSnapshotOutputs(snapshot: HydraSnapshotVerificationFrame['snapshot']): Map<string, string> {
+export function canonicalSnapshotOutputs(snapshot: HydraSnapshotVerificationFrame['snapshot']): Map<string, string> {
 	const result = new Map<string, string>();
 	for (const utxo of [snapshot.utxo, snapshot.utxoToCommit ?? {}, snapshot.utxoToDecommit ?? {}]) {
 		for (const [reference, output] of Object.entries(utxo)) {
@@ -171,15 +172,33 @@ function numberMapsEqual(left: ReadonlyMap<string, number>, right: ReadonlyMap<s
  * head stayed pinned to in-head UTxOs that no longer exist, on a head already
  * Final with no protocol action left to unstick it.
  */
-function expectedFanoutMultisets(snapshot: VerifiedHydraSnapshot): Array<ReadonlyMap<string, number>> {
-	if (snapshot.committedOutputs.size === 0) return [snapshot.outputMultiset];
-	const withoutCommitted = new Map(snapshot.outputMultiset);
-	for (const serializedOutput of snapshot.committedOutputs.values()) {
-		const remaining = (withoutCommitted.get(serializedOutput) ?? 0) - 1;
-		if (remaining > 0) withoutCommitted.set(serializedOutput, remaining);
-		else withoutCommitted.delete(serializedOutput);
+function subtractMultiset(base: ReadonlyMap<string, number>, removed: Iterable<string>): Map<string, number> {
+	const result = new Map(base);
+	for (const serializedOutput of removed) {
+		const remaining = (result.get(serializedOutput) ?? 0) - 1;
+		if (remaining > 0) result.set(serializedOutput, remaining);
+		else result.delete(serializedOutput);
 	}
-	return [snapshot.outputMultiset, withoutCommitted];
+	return result;
+}
+
+function expectedFanoutMultisets(snapshot: VerifiedHydraSnapshot): Array<ReadonlyMap<string, number>> {
+	// Hydra 2.4.2+ (GHSA-f825-9gwc-h5xq): Close/Contest commits to exactly one of
+	// two owed sets — `utxo ∪ utxoToDecommit` (head still at snapshot version;
+	// pending L1 action not applied) or `utxo ∪ utxoToCommit` (head version moved
+	// past snapshot; pending L1 action applied).
+	const owedPreApplied =
+		snapshot.committedOutputs.size > 0
+			? subtractMultiset(snapshot.outputMultiset, snapshot.committedOutputs.values())
+			: snapshot.outputMultiset;
+	const owedApplied =
+		snapshot.decommitOutputs.size > 0
+			? subtractMultiset(snapshot.outputMultiset, snapshot.decommitOutputs.values())
+			: snapshot.outputMultiset;
+	if (snapshot.committedOutputs.size === 0 && snapshot.decommitOutputs.size === 0) {
+		return [snapshot.outputMultiset];
+	}
+	return [owedApplied, owedPreApplied];
 }
 
 /**
@@ -312,16 +331,57 @@ export function resolveVerifiedHydraFanoutReference(
 export type SignedHydraSnapshot = {
 	frame: HydraSnapshotVerificationFrame;
 	outputs: Map<string, string>;
+	/** Outputs committed by `snapshot.accumulator` (`utxo ∪ utxoToDecommit`). */
+	preAppliedOutputs: Map<string, string>;
+	/** Outputs committed by `snapshot.appliedAccumulator` (`utxo ∪ utxoToCommit`). */
+	appliedOutputs: Map<string, string>;
 };
+
+export function canonicalSnapshotPartitions(snapshot: HydraSnapshotVerificationFrame['snapshot']): {
+	outputs: Map<string, string>;
+	preAppliedOutputs: Map<string, string>;
+	appliedOutputs: Map<string, string>;
+} {
+	const outputs = canonicalSnapshotOutputs(snapshot);
+	const preAppliedOutputs = new Map<string, string>();
+	const appliedOutputs = new Map<string, string>();
+	for (const reference of Object.keys(snapshot.utxo)) {
+		const key = reference.toLowerCase();
+		const serialized = outputs.get(key)!;
+		preAppliedOutputs.set(key, serialized);
+		appliedOutputs.set(key, serialized);
+	}
+	for (const reference of Object.keys(snapshot.utxoToDecommit ?? {})) {
+		const key = reference.toLowerCase();
+		preAppliedOutputs.set(key, outputs.get(key)!);
+	}
+	for (const reference of Object.keys(snapshot.utxoToCommit ?? {})) {
+		const key = reference.toLowerCase();
+		appliedOutputs.set(key, outputs.get(key)!);
+	}
+	return { outputs, preAppliedOutputs, appliedOutputs };
+}
 
 export function verifyHydraSnapshot(
 	frame: HydraSnapshotVerificationFrame,
 	orderedVerificationKeys: readonly string[],
 ): VerifiedHydraSnapshot {
 	const signed = verifyHydraSnapshotSignatures(frame, orderedVerificationKeys);
-	return completeHydraSnapshotVerification(signed, computeHydraAccumulatorHash(signed.outputs.values()));
+	const computedAccumulator = computeHydraAccumulatorHash(signed.preAppliedOutputs.values());
+	const hasPending =
+		Object.keys(frame.snapshot.utxoToCommit ?? {}).length > 0 ||
+		Object.keys(frame.snapshot.utxoToDecommit ?? {}).length > 0;
+	const computedAppliedAccumulator = hasPending
+		? computeHydraAccumulatorHash(signed.appliedOutputs.values())
+		: computedAccumulator;
+	return completeHydraSnapshotVerification(signed, computedAccumulator, computedAppliedAccumulator);
 }
 
+/**
+ * Every party's Ed25519 signature over the snapshot's signable bytes. The UTxO
+ * sets enter the signed payload only through the commit and decommit hashes, so
+ * a caller that checks `utxo` another way (a membership witness) may pass `{}`.
+ */
 export function verifyHydraSnapshotSignatures(
 	frame: HydraSnapshotVerificationFrame,
 	orderedVerificationKeys: readonly string[],
@@ -358,16 +418,21 @@ export function verifyHydraSnapshotSignatures(
 	// KZG recomputation is intentionally after the cheap Ed25519 gate. An
 	// unauthenticated websocket peer must not be able to force polynomial/MSM
 	// work with arbitrary maximum-size states.
-	return { frame, outputs: canonicalSnapshotOutputs(frame.snapshot) };
+	const { outputs, preAppliedOutputs, appliedOutputs } = canonicalSnapshotPartitions(frame.snapshot);
+	return { frame, outputs, preAppliedOutputs, appliedOutputs };
 }
 
-/** Accept a signature-verified snapshot whose accumulator `computedAccumulator` was computed from its outputs. */
+/** Accept a signature-verified snapshot whose accumulators match both owed UTxO sets. */
 export function completeHydraSnapshotVerification(
 	{ frame, outputs }: SignedHydraSnapshot,
 	computedAccumulator: string,
+	computedAppliedAccumulator: string,
 ): VerifiedHydraSnapshot {
 	if (computedAccumulator !== frame.snapshot.accumulator.toLowerCase()) {
-		throw new HydraProtocolError('SnapshotConfirmed accumulator did not match its full canonical UTxO state');
+		throw new HydraProtocolError('SnapshotConfirmed accumulator did not match its canonical pre-applied UTxO state');
+	}
+	if (computedAppliedAccumulator !== frame.snapshot.appliedAccumulator.toLowerCase()) {
+		throw new HydraProtocolError('SnapshotConfirmed appliedAccumulator did not match its canonical applied UTxO state');
 	}
 	return {
 		headId: frame.snapshot.headId,

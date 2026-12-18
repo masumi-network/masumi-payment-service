@@ -373,6 +373,10 @@ export const WalletListItemSchema = {
             nullable: true,
             description: 'Optional note about this wallet. Null if not set'
         },
+        isGuarded: {
+            type: 'boolean',
+            description: 'True when purchases from this wallet lock through a guarded smart wallet'
+        },
         LowBalanceSummary: {
             type: 'object',
             properties: {
@@ -408,6 +412,7 @@ export const WalletListItemSchema = {
         'walletAddress',
         'collectionAddress',
         'note',
+        'isGuarded',
         'LowBalanceSummary'
     ]
 } as const;
@@ -1444,6 +1449,7 @@ export const PurchaseSchema = {
                         'NetworkError',
                         'InsufficientFunds',
                         'Unknown',
+                        'PolicyDenied',
                         null
                     ],
                     description: 'Type of error that occurred, if any'
@@ -1514,6 +1520,7 @@ export const PurchaseSchema = {
                             'NetworkError',
                             'InsufficientFunds',
                             'Unknown',
+                            'PolicyDenied',
                             null
                         ],
                         description: 'Type of error that occurred, if any'
@@ -5749,6 +5756,9 @@ export const X402WalletSchema = {
         updatedAt: {
             type: 'string',
             format: 'date-time'
+        },
+        guardedWallet: {
+            $ref: '#/components/schemas/X402GuardedWallet'
         }
     },
     required: [
@@ -5761,6 +5771,82 @@ export const X402WalletSchema = {
         'createdById',
         'createdAt',
         'updatedAt'
+    ]
+} as const;
+
+export const X402GuardedWalletSchema = {
+    type: 'object',
+    nullable: true,
+    properties: {
+        id: {
+            type: 'string'
+        },
+        createdAt: {
+            type: 'string',
+            format: 'date-time'
+        },
+        updatedAt: {
+            type: 'string',
+            format: 'date-time'
+        },
+        evmWalletId: {
+            type: 'string'
+        },
+        exchainWalletId: {
+            type: 'string',
+            pattern: '^wal_[0-9A-HJKMNP-TV-Z]{26}$'
+        },
+        safeAddress: {
+            type: 'string',
+            pattern: '^0x[a-fA-F0-9]{40}$'
+        },
+        ownerAddress: {
+            type: 'string',
+            pattern: '^0x[a-fA-F0-9]{40}$'
+        },
+        owners: {
+            type: 'array',
+            items: {
+                type: 'string',
+                pattern: '^0x[a-fA-F0-9]{40}$'
+            }
+        },
+        shadow: {
+            type: 'boolean'
+        },
+        governedAssets: {
+            type: 'array',
+            items: {
+                type: 'string',
+                pattern: '^eip155:[0-9]+\\/erc20:0x[0-9a-f]{40}$'
+            }
+        },
+        constitutionId: {
+            type: 'string'
+        },
+        mandateEnglish: {
+            type: 'string'
+        },
+        saltNonce: {
+            type: 'string',
+            nullable: true,
+            pattern: '^0x[a-fA-F0-9]{64}$'
+        }
+    },
+    required: [
+        'id',
+        'createdAt',
+        'updatedAt',
+        'evmWalletId',
+        'exchainWalletId',
+        'safeAddress',
+        'ownerAddress',
+        'owners',
+        'shadow',
+        'governedAssets',
+        'constitutionId',
+        'mandateEnglish',
+        'saltNonce'
     ]
 } as const;
 
@@ -6075,6 +6161,224 @@ export const X402LowBalanceRuleSchema = {
         'lastAlertedAt',
         'createdAt',
         'updatedAt'
+    ]
+} as const;
+
+export const X402ExchainSignersSchema = {
+    type: 'object',
+    properties: {
+        network: {
+            type: 'string',
+            enum: [
+                'preprod',
+                'mainnet'
+            ]
+        },
+        chainId: {
+            type: 'integer',
+            minimum: 0,
+            exclusiveMinimum: true
+        },
+        chainIds: {
+            type: 'array',
+            items: {
+                type: 'integer',
+                minimum: 0,
+                exclusiveMinimum: true
+            }
+        },
+        signers: {
+            type: 'array',
+            items: {
+                type: 'object',
+                properties: {
+                    address: {
+                        type: 'string',
+                        pattern: '^0x[a-fA-F0-9]{40}$'
+                    },
+                    member: {
+                        type: 'string'
+                    },
+                    pcr0: {
+                        type: 'string'
+                    }
+                },
+                required: [
+                    'address'
+                ]
+            }
+        },
+        safe: {
+            type: 'object',
+            properties: {
+                version: {
+                    type: 'string'
+                },
+                singleton: {
+                    type: 'string',
+                    pattern: '^0x[a-fA-F0-9]{40}$'
+                },
+                proxyFactory: {
+                    type: 'string',
+                    pattern: '^0x[a-fA-F0-9]{40}$'
+                },
+                fallbackHandler: {
+                    type: 'string',
+                    pattern: '^0x[a-fA-F0-9]{40}$'
+                },
+                multiSendCallOnly: {
+                    type: 'string',
+                    pattern: '^0x[a-fA-F0-9]{40}$'
+                },
+                permit2: {
+                    type: 'string',
+                    pattern: '^0x[a-fA-F0-9]{40}$'
+                }
+            },
+            required: [
+                'version',
+                'singleton',
+                'proxyFactory',
+                'fallbackHandler',
+                'multiSendCallOnly',
+                'permit2'
+            ]
+        }
+    },
+    required: [
+        'network',
+        'chainId',
+        'signers',
+        'safe'
+    ]
+} as const;
+
+export const X402GuardedFeesSchema = {
+    type: 'object',
+    properties: {
+        walletId: {
+            type: 'string',
+            pattern: '^wal_[0-9A-HJKMNP-TV-Z]{26}$'
+        },
+        charged: {
+            type: 'boolean'
+        },
+        bps: {
+            type: 'integer'
+        },
+        settleAt: {
+            type: 'string',
+            pattern: '^\\d+$'
+        },
+        payTo: {
+            type: 'string',
+            pattern: '^0x[a-fA-F0-9]{40}$'
+        },
+        accrued: {
+            type: 'string',
+            pattern: '^\\d+$'
+        },
+        pending: {
+            type: 'string',
+            pattern: '^\\d+$'
+        },
+        paid: {
+            type: 'string',
+            pattern: '^\\d+$'
+        },
+        due: {
+            type: 'string',
+            pattern: '^\\d+$'
+        },
+        settlements: {
+            type: 'array',
+            items: {
+                type: 'object',
+                properties: {
+                    nonce: {
+                        type: 'string',
+                        pattern: '^0x[a-fA-F0-9]{64}$'
+                    },
+                    amount: {
+                        type: 'string',
+                        pattern: '^\\d+$'
+                    },
+                    validBefore: {
+                        type: 'integer'
+                    },
+                    safeTxHash: {
+                        type: 'string',
+                        pattern: '^0x[a-fA-F0-9]{64}$'
+                    },
+                    status: {
+                        type: 'string',
+                        enum: [
+                            'pending',
+                            'paid',
+                            'void'
+                        ]
+                    }
+                },
+                required: [
+                    'nonce',
+                    'amount',
+                    'status'
+                ]
+            }
+        },
+        assets: {
+            type: 'array',
+            items: {
+                type: 'object',
+                properties: {
+                    asset: {
+                        type: 'string'
+                    },
+                    symbol: {
+                        type: 'string'
+                    },
+                    decimals: {
+                        type: 'integer'
+                    },
+                    accrued: {
+                        type: 'string',
+                        pattern: '^\\d+$'
+                    },
+                    pending: {
+                        type: 'string',
+                        pattern: '^\\d+$'
+                    },
+                    paid: {
+                        type: 'string',
+                        pattern: '^\\d+$'
+                    },
+                    due: {
+                        type: 'string',
+                        pattern: '^\\d+$'
+                    }
+                },
+                required: [
+                    'asset',
+                    'symbol',
+                    'decimals',
+                    'accrued',
+                    'pending',
+                    'paid',
+                    'due'
+                ]
+            }
+        }
+    },
+    required: [
+        'walletId',
+        'charged',
+        'bps',
+        'settleAt',
+        'accrued',
+        'pending',
+        'paid',
+        'due',
+        'settlements'
     ]
 } as const;
 
@@ -7153,6 +7457,228 @@ export const HydraHostPauseStateSchema = {
     ]
 } as const;
 
+export const HydraHostMigrationReadinessSchema = {
+    type: 'object',
+    properties: {
+        hostId: {
+            type: 'string'
+        },
+        hostName: {
+            type: 'string'
+        },
+        network: {
+            type: 'string',
+            enum: [
+                'Preprod',
+                'Mainnet'
+            ]
+        },
+        hostStatus: {
+            type: 'string',
+            enum: [
+                'Active',
+                'Draining',
+                'Unreachable',
+                'Disabled'
+            ]
+        },
+        hasAdminToken: {
+            type: 'boolean'
+        },
+        isDrainingNewHeads: {
+            type: 'boolean'
+        },
+        currentHydraVersion: {
+            type: 'string',
+            nullable: true
+        },
+        expectedHydraVersion: {
+            type: 'string'
+        },
+        currentScriptCatalogueHash: {
+            type: 'string',
+            nullable: true
+        },
+        expectedScriptCatalogueHash: {
+            type: 'string'
+        },
+        versionMatches: {
+            type: 'boolean'
+        },
+        scriptCatalogueMatches: {
+            type: 'boolean'
+        },
+        neverProbed: {
+            type: 'boolean'
+        },
+        needsMigration: {
+            type: 'boolean'
+        },
+        stage: {
+            type: 'string',
+            enum: [
+                'up_to_date',
+                'needs_probe',
+                'blocked_by_heads',
+                'blocked_by_work',
+                'ready_to_pause',
+                'pausing',
+                'ready_to_redeploy',
+                'verify_after_redeploy'
+            ]
+        },
+        pausePhase: {
+            type: 'string',
+            enum: [
+                'Active',
+                'Draining',
+                'Stopping',
+                'Paused'
+            ]
+        },
+        pausedAt: {
+            type: 'string',
+            nullable: true
+        },
+        inFlight: {
+            type: 'object',
+            properties: {
+                l2Transactions: {
+                    type: 'integer'
+                },
+                topups: {
+                    type: 'integer'
+                },
+                withdrawals: {
+                    type: 'integer'
+                },
+                closingHeads: {
+                    type: 'integer'
+                }
+            },
+            required: [
+                'l2Transactions',
+                'topups',
+                'withdrawals',
+                'closingHeads'
+            ]
+        },
+        blockingHeads: {
+            type: 'array',
+            items: {
+                $ref: '#/components/schemas/HydraMigrationBlockingHead'
+            }
+        },
+        openInvites: {
+            type: 'integer'
+        },
+        readyToPause: {
+            type: 'boolean'
+        },
+        readyToRedeploy: {
+            type: 'boolean'
+        },
+        canResume: {
+            type: 'boolean'
+        },
+        clearsScriptsTxIdsOnPreprod: {
+            type: 'boolean'
+        }
+    },
+    required: [
+        'hostId',
+        'hostName',
+        'network',
+        'hostStatus',
+        'hasAdminToken',
+        'isDrainingNewHeads',
+        'currentHydraVersion',
+        'expectedHydraVersion',
+        'currentScriptCatalogueHash',
+        'expectedScriptCatalogueHash',
+        'versionMatches',
+        'scriptCatalogueMatches',
+        'neverProbed',
+        'needsMigration',
+        'stage',
+        'pausePhase',
+        'pausedAt',
+        'inFlight',
+        'blockingHeads',
+        'openInvites',
+        'readyToPause',
+        'readyToRedeploy',
+        'canResume',
+        'clearsScriptsTxIdsOnPreprod'
+    ]
+} as const;
+
+export const HydraMigrationBlockingHeadSchema = {
+    type: 'object',
+    properties: {
+        id: {
+            type: 'string'
+        },
+        headIdentifier: {
+            type: 'string',
+            nullable: true
+        },
+        status: {
+            type: 'string',
+            enum: [
+                'Disconnected',
+                'Connected',
+                'Connecting',
+                'Idle',
+                'Initializing',
+                'Open',
+                'Closed',
+                'FanoutPossible',
+                'FanningOut',
+                'Final'
+            ]
+        },
+        isEnabled: {
+            type: 'boolean'
+        },
+        isClosing: {
+            type: 'boolean'
+        },
+        initTxHash: {
+            type: 'string',
+            nullable: true
+        },
+        contestationDeadline: {
+            type: 'string',
+            nullable: true
+        },
+        walletAddress: {
+            type: 'string',
+            nullable: true
+        },
+        recommendedAction: {
+            type: 'string',
+            enum: [
+                'close',
+                'fanout',
+                'wait',
+                'inspect'
+            ]
+        }
+    },
+    required: [
+        'id',
+        'headIdentifier',
+        'status',
+        'isEnabled',
+        'isClosing',
+        'initTxHash',
+        'contestationDeadline',
+        'walletAddress',
+        'recommendedAction'
+    ]
+} as const;
+
 export const HydraLowBalanceRuleSchema = {
     type: 'object',
     properties: {
@@ -7537,6 +8063,53 @@ export const RailReadinessSchema = {
     required: [
         'network',
         'Rails'
+    ]
+} as const;
+
+export const AgentValidationCheckSchema = {
+    type: 'object',
+    properties: {
+        id: {
+            type: 'string',
+            description: 'Stable check id, e.g. "agent.availability.type"'
+        },
+        status: {
+            type: 'string',
+            enum: [
+                'pass',
+                'warn',
+                'fail',
+                'skipped'
+            ],
+            description: 'fail = breaks registry listing or payment; warn = spec drift or risk; skipped = not applicable yet'
+        },
+        label: {
+            type: 'string',
+            description: 'What was checked'
+        },
+        detail: {
+            type: 'string',
+            nullable: true,
+            description: 'What was observed'
+        },
+        fix: {
+            type: 'string',
+            nullable: true,
+            description: 'What to change to resolve it'
+        },
+        docsUrl: {
+            type: 'string',
+            nullable: true,
+            description: 'Documentation for the fix'
+        }
+    },
+    required: [
+        'id',
+        'status',
+        'label',
+        'detail',
+        'fix',
+        'docsUrl'
     ]
 } as const;
 
