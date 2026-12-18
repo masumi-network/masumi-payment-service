@@ -1,7 +1,16 @@
-import { afterAll, describe, expect, it } from '@jest/globals';
+import { afterAll, describe, expect, it, jest } from '@jest/globals';
 import { Credential, EnterpriseAddress, FixedTransaction, PrivateKey } from '@emurgo/cardano-serialization-lib-nodejs';
 import { randomBytes, randomUUID } from 'node:crypto';
-import { DEFAULT_PROTOCOL_PARAMETERS, DEFAULT_V3_COST_MODEL_LIST } from '@meshsdk/core';
+import { generateOfflineWallet } from '@/utils/generator/wallet-generator';
+import { generateHash } from '@/utils/crypto';
+import { encrypt } from '@/utils/security/encryption';
+import {
+	DEFAULT_PROTOCOL_PARAMETERS,
+	DEFAULT_V3_COST_MODEL_LIST,
+	MeshWallet,
+	resolvePaymentKeyHash,
+	checkSignature,
+} from '@meshsdk/core';
 import cbor from 'cbor';
 import { generateBlockchainIdentifier } from '@masumi/payment-core/blockchain-identifier';
 import { intentHash, hasQuorum, readDecision } from './decision';
@@ -26,7 +35,10 @@ function identity() {
 	};
 }
 
-const buyer = identity(),
+const words = MeshWallet.brew(false);
+const mnemonic = typeof words === 'string' ? words.split(' ') : words;
+const walletAddress = (await generateOfflineWallet('Preprod', mnemonic).getUnusedAddresses())[0];
+const buyer = { walletAddress, walletVkey: resolvePaymentKeyHash(walletAddress) },
 	seller = identity(),
 	admin = identity();
 const ownRef = { txHash: '11'.repeat(32), outputIndex: 0 };
@@ -105,10 +117,17 @@ it('tags the relayer residual without changing signed minima', async () => {
 });
 
 (url ? describe : describe.skip)('confirmed Hydra dispute', () => {
+	const previousTargets = process.env.DISPUTE_EVIDENCE_TARGETS;
 	afterAll(async () => {
+		if (previousTargets === undefined) delete process.env.DISPUTE_EVIDENCE_TARGETS;
+		else process.env.DISPUTE_EVIDENCE_TARGETS = previousTargets;
+		jest.restoreAllMocks();
 		await cleanupDB();
 	});
 	it('parks a short payment and records a full refund for both parties only with valid tagged outputs', async () => {
+		process.env.DISPUTE_EVIDENCE_TARGETS = JSON.stringify([
+			{ network: 'Preprod', smartContractAddress: source.smartContractAddress, origin: 'https://disputes.example' },
+		]);
 		const paymentSourceId = (
 			await prisma.paymentSource.create({
 				data: {
@@ -123,7 +142,7 @@ it('tags the relayer residual without changing signed minima', async () => {
 				},
 			})
 		).id;
-		const wallet = async (w: ReturnType<typeof identity>, type: 'Buyer' | 'Seller') => {
+		const wallet = async (w: typeof buyer, type: 'Buyer' | 'Seller') => {
 			const fields = {
 				PaymentSource: { connect: { id: paymentSourceId } },
 				walletAddress: w.walletAddress,
@@ -134,7 +153,7 @@ it('tags the relayer residual without changing signed minima', async () => {
 				data: {
 					...fields,
 					type: type === 'Buyer' ? 'Purchasing' : 'Selling',
-					Secret: { create: { encryptedMnemonic: 'unused' } },
+					Secret: { create: { encryptedMnemonic: type === 'Buyer' ? encrypt(mnemonic.join(' ')) : 'unused' } },
 				},
 			});
 			return { base, hot };
@@ -150,6 +169,20 @@ it('tags the relayer residual without changing signed minima', async () => {
 				HydraRelation: { create: { network: 'Preprod', localHotWalletId: b.hot.id, remoteWalletId: s.base.id } },
 			},
 		});
+		// An evicted producer is recoverable by hash in its head alone, with no plaintext in the database.
+		const { retainEscrowTransaction, archivedEscrowTransaction } = await import('./archive');
+		const cbor = await build();
+		const txHash = FixedTransaction.from_hex(cbor).transaction_hash().to_hex();
+		await prisma.$transaction(async (tx) => {
+			await retainEscrowTransaction(tx, head.id, txHash, cbor, 'Preprod', source.smartContractAddress);
+			await retainEscrowTransaction(tx, head.id, txHash, cbor, 'Preprod', source.smartContractAddress);
+		});
+		const archive = await prisma.hydraEscrowTransaction.findUniqueOrThrow({
+			where: { hydraHeadId_txHash: { hydraHeadId: head.id, txHash } },
+		});
+		expect(archive.encryptedCbor).not.toContain(cbor);
+		expect(await archivedEscrowTransaction(head.id, txHash)).toBe(cbor);
+		expect(await archivedEscrowTransaction('different-head', txHash)).toBeUndefined();
 		const owner = await prisma.apiKey.create({
 			data: {
 				token: randomUUID(),
@@ -238,7 +271,37 @@ it('tags the relayer residual without changing signed minima', async () => {
 				txId: evidence.txHash,
 				transactionEvidence: evidence,
 			});
+			const receipt = await prisma.hydraDisputeReceipt.findUnique({
+				where: { hydraHeadId_blockchainIdentifier: { hydraHeadId: head.id, blockchainIdentifier } },
+			});
+			expect(receipt?.resolvedTxHash).toBe(valid ? tx.txHash : undefined);
 			if (valid) {
+				// Exactly one worker may report settlement, and only the payment
+				// wallet can attest the actual confirmed transaction hash.
+				const { publishDisputeNotifications } = await import('./head-notifications');
+				const post = jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce(Response.json({ recorded: true }));
+				await Promise.all([publishDisputeNotifications(), publishDisputeNotifications()]);
+				await publishDisputeNotifications();
+				expect(post).toHaveBeenCalledTimes(1);
+				const sent = JSON.parse(String(post.mock.calls[0][1]!.body)) as {
+					action: string;
+					validUntil: number;
+					proof: { key: string; signature: string };
+				};
+				expect(sent.action).toBe('settled');
+				const digest = generateHash(
+					JSON.stringify([
+						'masumi-settled-v1',
+						'Preprod',
+						source.smartContractAddress,
+						head.headIdentifier,
+						blockchainIdentifier,
+						tx.txHash,
+						walletAddress,
+						sent.validUntil,
+					]),
+				);
+				expect(await checkSignature(digest, sent.proof, walletAddress)).toBe(true);
 				// Final handoff keeps the confirmed terminal tx in history.
 				const settled = await prisma.purchaseRequest.findUniqueOrThrow({ where: { blockchainIdentifier } });
 				await prisma.purchaseRequest.update({

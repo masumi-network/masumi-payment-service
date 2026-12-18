@@ -12,6 +12,7 @@
  * connection manager imports this endpoint of the flow directly.
  */
 
+import { queueSettlementReceipt } from '@/services/dispute-disclosure/archive';
 import { verifyDecision, readDecision, decisionPayouts } from '@/services/dispute-disclosure/decision';
 import { settleSupersededHydraReservation } from './hydra-datum-observation';
 import type { PaymentSource } from '@masumi/payment-core/db';
@@ -440,6 +441,7 @@ export async function applyTerminalHydraSpends(params: {
 					previousState: request.onChainState,
 					newState,
 				});
+				if (payouts) await queueSettlementReceipt(tx, hydraHeadId, request.blockchainIdentifier, txId, source);
 				const newAction = convertNewPaymentActionAndError(request.NextAction.requestedAction, newState);
 				await tx.paymentRequest.update({
 					where: { id: request.id },
@@ -625,6 +627,7 @@ export async function applyTerminalHydraSpends(params: {
 					previousState: request.onChainState,
 					newState,
 				});
+				if (payouts) await queueSettlementReceipt(tx, hydraHeadId, request.blockchainIdentifier, txId, source);
 				const newAction = convertNewPurchasingActionAndError(request.NextAction.requestedAction, newState);
 				await tx.purchaseRequest.update({
 					where: { id: request.id },

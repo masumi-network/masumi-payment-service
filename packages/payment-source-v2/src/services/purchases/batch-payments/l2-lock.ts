@@ -273,6 +273,28 @@ export async function processL2PurchaseLocks(): Promise<L2LockPassResult> {
 					continue;
 				}
 
+				// Defer before either builder can reserve or sign the buyer's funds.
+				// A forced head retries. Auto retains its normal bounded L1 fallback.
+				if (process.env.DISPUTE_EVIDENCE_TARGETS && process.env.DISPUTE_EVIDENCE_TARGETS !== '[]') {
+					try {
+						const { disputeHeadReady } = await import('@/services/dispute-disclosure/head-ready');
+						if (
+							!(await disputeHeadReady(
+								paymentContract,
+								head.hydraHead.headIdentifier,
+								hotWallet,
+								request.SellerWallet.walletAddress,
+							))
+						)
+							continue;
+					} catch {
+						logger.warn('L2 lock deferred while dispute wallet bindings are unavailable', {
+							hydraHeadId: head.hydraHead.id,
+						});
+						continue;
+					}
+				}
+
 				// Located again once the wallet is free: a lock this pass just made
 				// spent the wallet UTxO seen before the wait.
 				let guardedInHead: GuardedWalletInHead | null = null;
@@ -354,7 +376,7 @@ export async function processL2PurchaseLocks(): Promise<L2LockPassResult> {
 				Date.now() - request.createdAt.getTime() < AUTO_L2_DEFER_WINDOW_MS
 			) {
 				deferredRequestIds.push(request.id);
-				logger.info('L2 lock: head is open but its wallet is busy; holding the request off L1 for now', {
+				logger.info('L2 lock: waiting for head or wallet readiness before L1 fallback', {
 					requestId: request.id,
 				});
 			}

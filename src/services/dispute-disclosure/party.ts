@@ -4,12 +4,13 @@ import { type z } from '@masumi/payment-core/zod';
 import { getPaymentScriptFromPaymentSourceV2 } from '@masumi/payment-source-v2';
 import createHttpError from 'http-errors';
 import { type decisionInput, pendingSchema } from '@/routes/api/dispute-disclosure/schemas';
-import { generateHash } from '@/utils/crypto';
+import { disputeMessageHash } from './signing';
+import { buildDisputeProof } from './hydra-proof';
 import { generateOfflineWallet } from '@/utils/generator/wallet-generator';
 import { decrypt } from '@/utils/security/encryption';
 import { buildWalletScopeFilter } from '@/utils/shared/wallet-scope';
 import { type Decision, verifyDecision } from './decision';
-import { evidenceTargets } from './destination';
+import { disputeHeaders, evidenceTargets } from './destination';
 import { confirmedDispute } from './observation';
 
 type PartyInput = z.infer<typeof decisionInput>;
@@ -120,26 +121,25 @@ export async function partyDecision(ctx: AuthContext, input: PartyInput, command
 	const { action } = command;
 	const headIdentifier = observed?.headIdentifier ?? current.HydraHead?.headIdentifier ?? undefined;
 	const disputeOutputIndex = observed?.utxo.outputIndex;
+	const hydraProof = observed ? await buildDisputeProof(network, observed) : undefined;
 	const validUntil = Date.now() + 120000;
-	const hash = generateHash(
-		JSON.stringify([
-			'masumi-dispute-v1',
-			action,
-			network,
-			smartContractAddress,
-			blockchainIdentifier,
-			disputeTxHash,
-			headIdentifier ?? null,
-			disputeOutputIndex ?? null,
-			validUntil,
-		]),
-	);
+	const hash = disputeMessageHash({
+		action,
+		network,
+		smartContractAddress,
+		blockchainIdentifier,
+		disputeTxHash,
+		headIdentifier,
+		disputeOutputIndex,
+		validUntil,
+		hydraProof,
+	});
 	const proof = await wallet.signData(hash, walletAddress);
 	const response = await fetch(target.origin + '/api/v1/disputed-payment/decision', {
 		method: 'POST',
 		redirect: 'error',
 		signal: AbortSignal.timeout(20000),
-		headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + target.token },
+		headers: disputeHeaders(target),
 		body: JSON.stringify({
 			network,
 			smartContractAddress,
@@ -151,6 +151,7 @@ export async function partyDecision(ctx: AuthContext, input: PartyInput, command
 			validUntil,
 			walletAddress,
 			proof,
+			hydraProof,
 		}),
 	});
 	if (response.status !== 200) {

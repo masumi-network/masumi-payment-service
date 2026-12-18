@@ -266,6 +266,7 @@ async function syncHydraDatumStateFromConfirmedTx(
 				newOnChainState: decodedOutput.state,
 				outputAmounts: decodedOutput.output.output.amount,
 				outputReference: decodedOutput.output.input,
+				confirmedCbor: resolvedConfirmedTransaction?.cborHex,
 				transactionEvidence,
 				confirmationTimeMs,
 				l2MintCheck,

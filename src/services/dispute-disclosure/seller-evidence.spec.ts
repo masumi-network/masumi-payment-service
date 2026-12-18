@@ -118,3 +118,49 @@ describe('automatic seller evidence', () => {
 		);
 	});
 });
+
+it('requires both pre-registered wallets for a tokenless head and scopes the readiness cache to the head and party pair', async () => {
+	const { MeshWallet, checkSignature } = await import('@meshsdk/core');
+	const { generateOfflineWallet } = await import('@/utils/generator/wallet-generator');
+	const { encrypt } = await import('@/utils/security/encryption');
+	const { disputeHeadReady } = await import('./head-ready');
+	const words = MeshWallet.brew(false);
+	const mnemonic = typeof words === 'string' ? words.split(' ') : words;
+	const walletAddress = (await generateOfflineWallet(Network.Preprod, mnemonic).getUnusedAddresses())[0];
+	const buyer = { walletAddress, Secret: { encryptedMnemonic: encrypt(mnemonic.join(' ')) } };
+	const head = '01'.repeat(28);
+	const { network, smartContractAddress, origin } = target;
+	process.env.DISPUTE_EVIDENCE_TARGETS = JSON.stringify([
+		{ network, smartContractAddress, origin },
+		{ network, smartContractAddress: 'other', origin },
+	]);
+	const fetcher = jest
+		.spyOn(globalThis, 'fetch')
+		.mockResolvedValueOnce(Response.json({ ready: true }))
+		.mockResolvedValueOnce(Response.json({ ready: false }))
+		.mockResolvedValueOnce(new Response(null, { status: 409 }));
+	await expect(disputeHeadReady(target, head, buyer, 'seller')).resolves.toBe(true);
+	const init = fetcher.mock.calls[0][1]!;
+	expect(init.headers).toEqual({ 'Content-Type': 'application/json' });
+	const sent = JSON.parse(String(init.body)) as { proof: { key: string; signature: string }; validUntil: number };
+	const hash = generateHash(
+		JSON.stringify([
+			'masumi-head-ready-v1',
+			network,
+			smartContractAddress,
+			head,
+			walletAddress,
+			'seller',
+			sent.validUntil,
+		]),
+	);
+	expect(await checkSignature(hash, sent.proof, walletAddress)).toBe(true);
+	await expect(disputeHeadReady(target, head, buyer, 'seller')).resolves.toBe(true);
+	await expect(disputeHeadReady(target, head, buyer, 'different-seller')).resolves.toBe(false);
+	await expect(disputeHeadReady(target, '02'.repeat(28), buyer, 'seller')).resolves.toBe(false);
+	expect(fetcher).toHaveBeenCalledTimes(3);
+	process.env.DISPUTE_EVIDENCE_TARGETS = JSON.stringify([target]);
+	fetcher.mockResolvedValueOnce(new Response(null, { status: 409 }));
+	await expect(disputeHeadReady(target, '03'.repeat(28), buyer, 'seller')).resolves.toBe(false);
+	expect(fetcher.mock.calls[3][1]?.headers).toMatchObject({ Authorization: 'Bearer ' + target.token });
+});

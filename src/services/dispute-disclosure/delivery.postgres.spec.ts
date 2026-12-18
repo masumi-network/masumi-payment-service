@@ -100,5 +100,54 @@ postgres('seller evidence delivery', () => {
 		});
 		await deliverDisputeEvidence();
 		expect(post).toHaveBeenCalledTimes(2);
+
+		// A wallet-authenticated seller can deliver without any dashboard credential.
+		const { MeshWallet, checkSignature, resolvePaymentKeyHash } = await import('@meshsdk/core');
+		const { generateOfflineWallet } = await import('@/utils/generator/wallet-generator');
+		const { encrypt } = await import('@/utils/security/encryption');
+		const words = MeshWallet.brew(false);
+		const mnemonic = typeof words === 'string' ? words.split(' ') : words;
+		const walletAddress = (await generateOfflineWallet('Preprod', mnemonic).getUnusedAddresses())[0];
+		const seller = await prisma.hotWallet.create({
+			data: {
+				PaymentSource: { connect: { id: source.id } },
+				type: 'Selling',
+				walletAddress,
+				walletVkey: resolvePaymentKeyHash(walletAddress),
+				Secret: { create: { encryptedMnemonic: encrypt(mnemonic.join(' ')) } },
+			},
+		});
+		const nextHash = 'b'.repeat(64);
+		process.env.DISPUTE_EVIDENCE_TARGETS = JSON.stringify([
+			{ network: target.network, smartContractAddress, origin: target.origin },
+		]);
+		await prisma.paymentRequest.update({ where, data: { resultHash, smartContractWalletId: seller.id } });
+		post.mockResolvedValueOnce(Response.json({ stored: true, disputeTxHash: nextHash }));
+		await deliverDisputeEvidence();
+		expect(post).toHaveBeenCalledTimes(3);
+		const init = post.mock.calls[2][1]!;
+		expect(init.headers).toEqual({ 'Content-Type': 'application/json' });
+		const sent = JSON.parse(String(init.body)) as {
+			proof: { key: string; signature: string };
+			validUntil: number;
+			walletAddress: string;
+		};
+		expect(sent.walletAddress).toBe(walletAddress);
+		const digest = generateHash(
+			JSON.stringify([
+				'masumi-dispute-v1',
+				'evidence',
+				'Preprod',
+				smartContractAddress,
+				payment.blockchainIdentifier,
+				nextHash,
+				null,
+				null,
+				sent.validUntil,
+				inputHash,
+				resultHash,
+			]),
+		);
+		expect(await checkSignature(digest, sent.proof, walletAddress)).toBe(true);
 	}, 15000);
 });

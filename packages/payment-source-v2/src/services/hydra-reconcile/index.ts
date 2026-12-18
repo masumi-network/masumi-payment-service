@@ -662,6 +662,7 @@ async function reconcileEscrowUtxo(
 		newOnChainState: newState,
 		outputAmounts,
 		outputReference: utxo.input,
+		confirmedCbor: confirmedTransaction.cborHex,
 		transactionEvidence,
 		confirmationTimeMs,
 		skipPendingCurrentTransaction: true,

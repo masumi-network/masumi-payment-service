@@ -1,3 +1,4 @@
+import { archivedEscrowTransaction } from './archive';
 import { FixedTransaction } from '@emurgo/cardano-serialization-lib-nodejs';
 import { deserializeDatum } from '@meshsdk/core';
 import { type Network, type Transaction, type HydraHead, prisma } from '@masumi/payment-core/db';
@@ -61,11 +62,11 @@ export async function confirmedDispute(request: Escrow) {
 	)
 		throw createHttpError(409, 'Verified open head required');
 	const snapshot = node.getVerifiedCurrentOutput(txHash + '#' + outputIndex, node.verifiedSnapshotNumber);
-	const tx = node.getConfirmedTransaction(txHash);
-	if (!snapshot || !tx) throw createHttpError(409, 'Disputed output is no longer available');
-	const evidence = parseHydraTransactionEvidence(tx.cborHex);
+	const cborHex = node.getConfirmedTransaction(txHash)?.cborHex ?? (await archivedEscrowTransaction(head.id, txHash));
+	if (!snapshot || !cborHex) throw createHttpError(409, 'Disputed output is no longer available');
+	const evidence = parseHydraTransactionEvidence(cborHex);
 	const output = evidence?.outputs.find((o) => o.outputIndex === outputIndex);
-	const body = FixedTransaction.from_hex(tx.cborHex);
+	const body = FixedTransaction.from_hex(cborHex);
 	if (
 		!body.is_valid() ||
 		evidence?.txHash !== txHash ||

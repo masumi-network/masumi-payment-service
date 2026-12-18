@@ -5,14 +5,14 @@ A seller can supply the original input and output when submitting a result. The 
 ## Configure the destination
 
 1. Have the network admins set up the [evidence receiver](https://github.com/masumi-network/masumi-admin) for their V2 contract. Confirm the dashboard origin and contract address with the admins. The script commits to the ordered admin keys, threshold and cooldown. It supplies no URL.
-2. Apply the seller evidence migration with the service's normal migration process. Set the following variable in each participating payment service's secret store and restart the API and scheduler. Replace the placeholders with the actual address and a dedicated random credential provided by the dashboard operator.
+2. Apply the seller evidence and `20261218193000_hydra_escrow_transactions` migrations through the normal service migration process. Configure both payment nodes before locking funds. Replace the contract placeholder and restart each API and scheduler.
 
 ```dotenv
-DISPUTE_EVIDENCE_TARGETS='[{"network":"Preprod","smartContractAddress":"<contract>","origin":"https://admin.example.org","token":"<evidence-only-token>"}]'
+DISPUTE_EVIDENCE_TARGETS='[{"network":"Preprod","smartContractAddress":"<contract>","origin":"https://disputes.masumi.network"}]'
 SELLER_EVIDENCE_RETENTION_DAYS=30
 ```
 
-Use a single HTTPS origin per network and contract, without path, trailing slash or credentials. Each token must be unique and contain 32 to 128 URL-safe letters, digits, underscores or hyphens. An empty array disables delivery. Removing a destination pauses pending deliveries. Reconfiguring it can send already staged evidence to the new origin.
+Use a single HTTPS origin per network and contract, without path, trailing slash or credentials. The local payment wallet signs requests, including the hashes of both strings for an evidence upload. No dashboard API key is needed. A legacy L1 receiver can still use an optional `token` of 32 to 128 URL-safe letters, digits, underscores or hyphens, unique per target. This retains bearer authentication for L1 uploads and still requires both wallet bindings before a new Hydra lock. Hydra disputes and fanouts still require signatures. An empty array disables delivery. Removing a destination pauses pending deliveries. Reconfiguring it can send already staged evidence to the new origin.
 
 The dashboard is a trusted recipient. Its database stores the plaintext in the same fields as manual submissions. Dashboard users with read access to that network can see it. Only stage data that may be shared with those users. Keep request bodies and authorization headers out of proxy logs.
 
@@ -38,7 +38,7 @@ For a result already on chain in `ResultSubmitted` or `Disputed`, send the same 
 
 ## Delivery and retention
 
-Each minute the worker checks up to ten eligible payments per destination. It derives the contract address from the V2 admin slots, verifies the current hashes and transaction, then posts to `/api/v1/disputed-payment/evidence`. It refuses redirects. If indexing lags or the dashboard does not acknowledge the transaction, retries back off from one to 32 minutes while the dispute is active. The dashboard checks L1 cases against its own index. For Hydra, an upload can open a case only after the configured observer confirms the dispute. Uploading data grants no payout rights.
+Each minute the worker checks up to ten eligible payments per destination. It derives the contract address from the V2 admin slots, verifies the current hashes and transaction, then posts to `/api/v1/disputed-payment/evidence`. It refuses redirects. If indexing lags or the dashboard does not acknowledge the transaction, retries back off from one to 32 minutes while the dispute is active. The dashboard checks L1 cases against its own index. For Hydra, the dashboard verifies the head, signed snapshot and escrow transactions sent by the payment node. Uploading data grants no payout rights.
 
 Supply fresh evidence with each changed result. A previous result stays eligible only while its hash is still current. The worker records the acknowledged dispute transaction separately for each result hash. Delivery failures log the local payment ID and attempt count.
 
@@ -55,8 +55,15 @@ Use the pay key that owns the purchase or sale, with the appropriate network and
 
 Once requested, missing evidence blocks new payouts during the window. Timely evidence restores normal review. After a missed deadline, admins may sign only a full refund of every escrow asset to the buyer. A late upload does not reopen the window. The dashboard enforces this policy. V2 still requires admin quorum and cannot revoke a signature package already released for the same unspent output.
 
-## Hydra operator setup
+## Hydra 2.5 operator setup
 
-In masumi-admin, configure `DISPUTE_HYDRA_OBSERVERS` with the network, contract, head ID, trusted participating payment node's HTTPS origin and a separate read token scoped to the network and relevant wallets. The dashboard trusts that node to verify signed snapshots. It calls `POST /api/v1/dispute-disclosure/observation` and checks the address and datum independently.
+Use the same destination on both nodes. Use heads opened on Hydra 2.5.0. Older heads must close and fan out before switching versions. The dashboard needs independent L1 access to verify the head. It needs no read token or inbound connection to a payment node.
 
-If the head closes before payout, wait for confirmed fanout. Keep the observer configured while the dashboard verifies the new output on L1. The original request deadline and matching evidence carry over. Admins must sign the new L1 reference and the usual L1 transaction flow applies. A Hydra decision cannot be reused on L1.
+1. For each enabled open head, each node checks the pinned session, the L1 Init transaction and the V2 contract. Its payment wallet signs a binding between its buyer or seller role, the head ID, its Hydra verification key and the Cardano key hash of its Hydra node. Those node keys can differ from the payment wallet. The scheduler retries registration each minute and refreshes successful registrations every six hours.
+2. Before a new L2 lock, the buyer checks that the dashboard has both wallets registered for that contract and head. A successful answer is cached for two minutes per head and wallet pair. Failed checks retry after ten seconds. Automatic routing can fall back to L1 after the usual two-minute wait. Forced Hydra purchases wait for readiness subject to their payment deadline.
+3. After a confirmed dispute, either party can send proof without further cooperation. The node sends both snapshot signatures, an escrow membership witness for each distinct accumulator, and the producing transactions from the buyer-signed lock through the disputed output. The wallet signature covers the proof. A signed snapshot proves a state existed. It cannot prove that no newer snapshot exists. A settlement signature applies only to the exact disputed output reference, and the relay verifies it against the current head.
+4. Only a verified in-head settlement queues a signed receipt. Each party can query the result locally. The dashboard waits for matching receipts from both nodes before marking the in-head case settled.
+
+The node stores verified escrow transactions encrypted for the lifetime of the local head record while a destination is configured. These records have separate retention from seller evidence. The proof omits the full head UTxO set. Complete producer transactions can still contain change outputs, other payments and metadata. The limit is 64 transactions of up to 256 KiB each and 4 MiB for the serialized proof. A node missing older transactions cannot produce a complete proof. Configure both nodes before the first lock.
+
+If the head closes before payout, wait for confirmed fanout. A party can then send a signed request identifying the head and the L1 transaction. The dashboard checks the L1 output. The original deadline and matching evidence carry over. Admins must sign the new L1 reference.
