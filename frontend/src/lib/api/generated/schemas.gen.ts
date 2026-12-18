@@ -7457,6 +7457,228 @@ export const HydraHostPauseStateSchema = {
     ]
 } as const;
 
+export const HydraHostMigrationReadinessSchema = {
+    type: 'object',
+    properties: {
+        hostId: {
+            type: 'string'
+        },
+        hostName: {
+            type: 'string'
+        },
+        network: {
+            type: 'string',
+            enum: [
+                'Preprod',
+                'Mainnet'
+            ]
+        },
+        hostStatus: {
+            type: 'string',
+            enum: [
+                'Active',
+                'Draining',
+                'Unreachable',
+                'Disabled'
+            ]
+        },
+        hasAdminToken: {
+            type: 'boolean'
+        },
+        isDrainingNewHeads: {
+            type: 'boolean'
+        },
+        currentHydraVersion: {
+            type: 'string',
+            nullable: true
+        },
+        expectedHydraVersion: {
+            type: 'string'
+        },
+        currentScriptCatalogueHash: {
+            type: 'string',
+            nullable: true
+        },
+        expectedScriptCatalogueHash: {
+            type: 'string'
+        },
+        versionMatches: {
+            type: 'boolean'
+        },
+        scriptCatalogueMatches: {
+            type: 'boolean'
+        },
+        neverProbed: {
+            type: 'boolean'
+        },
+        needsMigration: {
+            type: 'boolean'
+        },
+        stage: {
+            type: 'string',
+            enum: [
+                'up_to_date',
+                'needs_probe',
+                'blocked_by_heads',
+                'blocked_by_work',
+                'ready_to_pause',
+                'pausing',
+                'ready_to_redeploy',
+                'verify_after_redeploy'
+            ]
+        },
+        pausePhase: {
+            type: 'string',
+            enum: [
+                'Active',
+                'Draining',
+                'Stopping',
+                'Paused'
+            ]
+        },
+        pausedAt: {
+            type: 'string',
+            nullable: true
+        },
+        inFlight: {
+            type: 'object',
+            properties: {
+                l2Transactions: {
+                    type: 'integer'
+                },
+                topups: {
+                    type: 'integer'
+                },
+                withdrawals: {
+                    type: 'integer'
+                },
+                closingHeads: {
+                    type: 'integer'
+                }
+            },
+            required: [
+                'l2Transactions',
+                'topups',
+                'withdrawals',
+                'closingHeads'
+            ]
+        },
+        blockingHeads: {
+            type: 'array',
+            items: {
+                $ref: '#/components/schemas/HydraMigrationBlockingHead'
+            }
+        },
+        openInvites: {
+            type: 'integer'
+        },
+        readyToPause: {
+            type: 'boolean'
+        },
+        readyToRedeploy: {
+            type: 'boolean'
+        },
+        canResume: {
+            type: 'boolean'
+        },
+        clearsScriptsTxIdsOnPreprod: {
+            type: 'boolean'
+        }
+    },
+    required: [
+        'hostId',
+        'hostName',
+        'network',
+        'hostStatus',
+        'hasAdminToken',
+        'isDrainingNewHeads',
+        'currentHydraVersion',
+        'expectedHydraVersion',
+        'currentScriptCatalogueHash',
+        'expectedScriptCatalogueHash',
+        'versionMatches',
+        'scriptCatalogueMatches',
+        'neverProbed',
+        'needsMigration',
+        'stage',
+        'pausePhase',
+        'pausedAt',
+        'inFlight',
+        'blockingHeads',
+        'openInvites',
+        'readyToPause',
+        'readyToRedeploy',
+        'canResume',
+        'clearsScriptsTxIdsOnPreprod'
+    ]
+} as const;
+
+export const HydraMigrationBlockingHeadSchema = {
+    type: 'object',
+    properties: {
+        id: {
+            type: 'string'
+        },
+        headIdentifier: {
+            type: 'string',
+            nullable: true
+        },
+        status: {
+            type: 'string',
+            enum: [
+                'Disconnected',
+                'Connected',
+                'Connecting',
+                'Idle',
+                'Initializing',
+                'Open',
+                'Closed',
+                'FanoutPossible',
+                'FanningOut',
+                'Final'
+            ]
+        },
+        isEnabled: {
+            type: 'boolean'
+        },
+        isClosing: {
+            type: 'boolean'
+        },
+        initTxHash: {
+            type: 'string',
+            nullable: true
+        },
+        contestationDeadline: {
+            type: 'string',
+            nullable: true
+        },
+        walletAddress: {
+            type: 'string',
+            nullable: true
+        },
+        recommendedAction: {
+            type: 'string',
+            enum: [
+                'close',
+                'fanout',
+                'wait',
+                'inspect'
+            ]
+        }
+    },
+    required: [
+        'id',
+        'headIdentifier',
+        'status',
+        'isEnabled',
+        'isClosing',
+        'initTxHash',
+        'contestationDeadline',
+        'walletAddress',
+        'recommendedAction'
+    ]
+} as const;
+
 export const HydraLowBalanceRuleSchema = {
     type: 'object',
     properties: {

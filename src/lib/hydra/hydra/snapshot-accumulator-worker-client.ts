@@ -22,11 +22,11 @@ import { computeHydraAccumulatorHash } from './snapshot-accumulator';
 export type HydraAccumulatorComputer = (serializedOutputs: string[]) => string | Promise<string>;
 
 /**
- * Generous: a maximum-size snapshot (4095 outputs) takes a few seconds on a
- * developer machine. A worker that answers nothing for this long while it
- * holds requests is wedged, not busy. Measured from its last answer, not from
- * when a request was sent: the worker answers in order, and a request queued
- * behind other heads' snapshots is waiting, not stuck.
+ * Generous: a large snapshot (up to 32767 outputs in Hydra 2.5.0) can take
+ * several seconds on a developer machine. A worker that answers nothing for
+ * this long while it holds requests is wedged, not busy. Measured from its last
+ * answer, not from when a request was sent: the worker answers in order, and a
+ * request queued behind other heads' snapshots is waiting, not stuck.
  */
 const ACCUMULATOR_WORKER_TIMEOUT_MS = 120_000;
 

@@ -148,7 +148,7 @@ export async function assertHydraHeadHostNotPaused(hydraHeadId: string): Promise
 	}
 }
 
-async function countInFlight(hostId: string): Promise<HydraHostPauseInFlight> {
+export async function countHostInFlight(hostId: string): Promise<HydraHostPauseInFlight> {
 	const onHost = { LocalParticipant: { hydraHostId: hostId } };
 	// A row its own claim would fail as abandoned is not waited for: nothing but
 	// a new request resolves it, and the pause refuses new requests.
@@ -261,7 +261,7 @@ function errorMessage(error: unknown): string {
 
 export async function getHydraHostPauseState(hostId: string, pendingUserToken?: string): Promise<HydraHostPauseState> {
 	const host = await loadHost(hostId);
-	const inFlight = await countInFlight(hostId);
+	const inFlight = await countHostInFlight(hostId);
 	const base = {
 		hostId,
 		pausedAt: host.pausedAt?.toISOString() ?? null,
@@ -389,7 +389,7 @@ async function stopPausedNodes(hostId: string, options: { force: boolean }): Pro
 			if (host.pausedAt === null || host.encryptedAdminToken === null) return;
 			const stopRequestedAt = host.pauseStopRequestedAt;
 
-			if (stopRequestedAt === null && !options.force && hasInFlightWork(await countInFlight(hostId))) return;
+			if (stopRequestedAt === null && !options.force && hasInFlightWork(await countHostInFlight(hostId))) return;
 
 			// A head or an invite can still appear after the pause started, or while
 			// its stops keep failing: an adoption, a redemption or a provisioning

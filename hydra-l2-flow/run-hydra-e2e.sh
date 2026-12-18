@@ -51,7 +51,7 @@ export DATABASE_URL="${DATABASE_URL:-postgresql://postgres:testpass@localhost:${
 NODE1="${NODE1:-http://127.0.0.1:4001}"
 CARDANO_CONTAINER="${CARDANO_CONTAINER:-demo-cardano-node-1}"
 HYDRA_NODE_CONTAINER="${HYDRA_NODE_CONTAINER:-demo-hydra-node-1-1}"
-HYDRA_IMAGE="${HYDRA_IMAGE:-ghcr.io/cardano-scaling/hydra-node:2.4.1}"
+HYDRA_IMAGE="${HYDRA_IMAGE:-ghcr.io/cardano-scaling/hydra-node:2.5.0}"
 TSX="${TSX:-$REPO/node_modules/.bin/tsx}"
 
 # Hydra 2.2.0 added a Rust BLS accumulator (Partial Fanout). The published

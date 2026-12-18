@@ -1,5 +1,6 @@
 import { PlutusData, PlutusDatumSchema } from '@emurgo/cardano-serialization-lib-nodejs';
 import type { Asset, UTxO } from '@meshsdk/core';
+import { blake2b } from 'ethereum-cryptography/blake2b.js';
 
 import { parseHydraJson } from './json';
 import { MAX_HYDRA_QUANTITY } from './schemas';
@@ -89,6 +90,11 @@ export function mapUTxOToHydraUTxO(utxo: UTxO): HydraUTxO {
 	}
 
 	const inlineDatumRaw = utxo.output.plutusData ?? null;
+	// Hydra 2.4.2+ / cardano-api 11+ requires `inlineDatumhash` alongside `inlineDatum`
+	// when decoding `/commit` TxOuts; compute directly from the raw datum bytes so a
+	// stale or mismatched provider `dataHash` cannot silently disagree with the bytes.
+	const inlineDatumhash =
+		inlineDatumRaw == null ? null : Buffer.from(blake2b(Buffer.from(inlineDatumRaw, 'hex'), 32)).toString('hex');
 	return {
 		address: utxo.output.address,
 		value: mapAmountToHydraValue(utxo.output.amount),
@@ -96,6 +102,7 @@ export function mapUTxOToHydraUTxO(utxo: UTxO): HydraUTxO {
 		// as `datumhash` would describe a second, hash-only datum on the same output.
 		datumhash: inlineDatumRaw == null ? (utxo.output.dataHash ?? null) : null,
 		inlineDatum: inlineDatumRaw == null ? null : inlineDatumJson(inlineDatumRaw),
+		inlineDatumhash,
 		inlineDatumRaw,
 		datum: null,
 		referenceScript: null,

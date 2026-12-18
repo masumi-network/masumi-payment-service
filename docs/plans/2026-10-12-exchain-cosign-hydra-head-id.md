@@ -2,7 +2,7 @@
 
 Audience: Exchain co-signer team (Yuval). Status: draft for review. Date: 2026-10-12.
 
-Provenance tags: VERIFIED = read in this repo or in the hydra-node 2.4.1 source, or run in this session. INFERRED = reasoned, not confirmed.
+Provenance tags: VERIFIED = read in this repo or in the hydra-node 2.5.0 source, or run in this session. INFERRED = reasoned, not confirmed.
 
 ## Summary
 
@@ -23,8 +23,8 @@ The earlier draft had three open questions. This version answers them as rules:
 
 1. `context.hydraHeadId`: the on-chain head id (the policy id of the head tokens), 56 lowercase hex characters. VERIFIED: `packages/payment-source-v2/src/smart-wallet/cosign-client.ts`, `cosignContextSchema`.
 2. `context.hydraSnapshot`: an object, schema `hydraSnapshotProofSchema` in the same file. VERIFIED. Fields:
-   - `headId`, `version`, `number`, `accumulator` (the signed accumulator hash, hex), `depositTxId` (hex or null).
-   - `commitment`: the compressed BLS12-381 G1 commitment C to every output in the head (96 hex characters). Its blake2b-256 is `accumulator`.
+   - `headId`, `version`, `number`, `accumulator` (pre-applied accumulator hash over `utxo ∪ utxoToDecommit`, hex), `appliedAccumulator` (post-applied accumulator hash over `utxo ∪ utxoToCommit`, hex; added in Hydra 2.4.2 / 2.5.0 for GHSA-f825-9gwc-h5xq), `depositTxId` (hex or null).
+   - `commitment`: the compressed BLS12-381 G1 commitment C to `utxo ∪ utxoToCommit` (96 hex characters). Its blake2b-256 is `appliedAccumulator`.
    - `witness`: the compressed G1 membership witness π for the wallet output (96 hex characters).
    - `walletOutput`: the wallet output `{ address, value, datumhash?, inlineDatumRaw? }`. `value.lovelace` and every asset quantity are decimal strings, so no JSON stack rounds them.
    - `utxoToCommit`, `utxoToDecommit`: maps from `txId#index` to an output of the same form, or null. These pending sets are small; the signature covers them through their hashes, so they are sent whole.
@@ -32,7 +32,7 @@ The earlier draft had three open questions. This version answers them as rules:
 3. The node sends both fields only for in-head locks, and always together. VERIFIED: `l2-guarded-lock-execute.ts`, `executeGuardedL2Lock`. The L1 batch path sends neither. Exchain must refuse a request that carries only one of the two, never fall back to the L1 lookup.
 4. An in-head request has exactly one intent. VERIFIED: `executeGuardedL2Lock` builds one purchase per body.
 
-Size: the proof does not grow with the head. It carries the header, two G1 points, the wallet output and the pending sets. The payment node builds the witness from the full set; hydra's trusted setup has 4096 G1 powers, so a head holds at most 4095 outputs. VERIFIED: hydra's `trusted_setup.json` has 4096 `g1_monomial` entries, and the shared code caps at `MAX_HYDRA_SNAPSHOT_OUTPUTS = 4095` (`src/lib/hydra/hydra/schemas.ts:13`).
+Size: the proof does not grow with the head. It carries the header, two G1 points, the wallet output and the pending sets. The payment node builds the witness from the full set; hydra 2.5.0's trusted setup has 32,768 G1 powers, so a head holds at most 32,767 outputs. VERIFIED: hydra 2.5.0's `trusted_setup.json` has 32,768 `g1_monomial` entries, and the shared code caps at `MAX_HYDRA_SNAPSHOT_OUTPUTS = 32767` (`src/lib/hydra/hydra/snapshot-limits.ts`).
 
 ## 2. Rule: how Exchain trusts the in-head wallet input
 
@@ -63,31 +63,33 @@ A snapshot can be old, and an old one can show less value than the wallet holds 
    - Decode its inline datum. Require constructor 0 at both levels, or the head is not open. For an open head it is `Constr 0 [Constr 0 [headSeed, headId, parties, contestationPeriod, depositPeriod, version, accumulatorHash, adaOverhead]]`. `parties` is a list of 32-byte Ed25519 keys. VERIFIED on preprod: the list equals the node's `/head` `parameters.parties`.
    - Check that the datum's `headId` field equals `hydraHeadId`.
 3. Require exactly one signature per party.
-4. Rebuild the signed message. It is the concatenation of six Plutus-data CBOR values. VERIFIED: read in `Snapshot.hs:113-121`, and checked against a live preprod snapshot.
+4. Rebuild the signed message. It is the concatenation of seven Plutus-data CBOR values (Hydra 2.4.2 / 2.5.0). VERIFIED: read in `Hydra/Tx/Snapshot.hs` at tag 2.5.0.
    1. `B headId`
    2. `I version`
    3. `I number`
-   4. `B accumulatorHash`
-   5. `B decommitOutputsHash` = `hashUTxO(utxoToDecommit)`
-   6. `B commitOutputsHash` = `sha256(hashUTxO(utxoToCommit) ‖ depositTxId bytes)`
+   4. `B accumulator` (pre-applied: `utxo ∪ utxoToDecommit`)
+   5. `B appliedAccumulator` (post-applied: `utxo ∪ utxoToCommit`)
+   6. `B decommitOutputsHash` = `hashUTxO(utxoToDecommit)`
+   7. `B commitOutputsHash` = `sha256(hashUTxO(utxoToCommit) ‖ depositTxId bytes)`
 
    Definitions:
    - `hashUTxO(set)` = sha256 of the concatenated Plutus V2 `TxOut` CBOR of the outputs. Order: transaction id bytes, then output index as a number. An empty or null set hashes the empty string.
-   - `accumulatorHash` = blake2b-256 of the compressed BLS12-381 G1 KZG commitment to the multiset `utxo ∪ utxoToCommit ∪ utxoToDecommit`. Each output gives the scalar `blake2b-224(sha256(TxOut CBOR))`. The commitment is `Σ cⱼ·τʲ·G1` over the coefficients of `∏(X + sᵢ)`, constant term first. The points are the `g1_monomial` list of hydra's `trusted_setup.json` (sha256 `9a8dcad9eaba191842f57d23d14674cbdea4b3cf7912fcc477821264dfe0c042`). VERIFIED: the rebuild equals the accumulator that the node reported for preprod snapshots 10 and 12.
+   - `accumulator` = blake2b-256 of the compressed BLS12-381 G1 KZG commitment to the multiset `utxo ∪ utxoToDecommit`.
+   - `appliedAccumulator` = blake2b-256 of the compressed BLS12-381 G1 KZG commitment to the multiset `utxo ∪ utxoToCommit`. Each output gives the scalar `blake2b-224(sha256(TxOut CBOR))`. The commitment is `Σ cⱼ·τʲ·G1` over the coefficients of `∏(X + sᵢ)`, constant term first. The points are the `g1_monomial` list of hydra 2.5.0's `trusted_setup.json` (sha256 `9749a8462e0f26ae1beed56f6dc538e4c4442eb08d0c66fcab8f0541135324d0`).
    - `TxOut` CBOR is `Constr 0 [address, value, datum, Nothing]`, encoded with the Plutus `serialiseData` rules. Decode an inline datum and re-encode it with those rules. Do not copy its raw bytes.
 
 5. Verify each signature (Ed25519 over the raw message bytes) with the party key at the same position.
-6. Require `walletOutput` to hold the wallet's state token (policy id and asset name from Exchain's wallet records) with quantity 1. Require that no output in `utxoToDecommit` holds it: those outputs are leaving the head, and the accumulator covers them too. VERIFIED by test.
+6. Require `walletOutput` to hold the wallet's state token (policy id and asset name from Exchain's wallet records) with quantity 1. Require that no output in `utxoToDecommit` holds it (defense in depth; `appliedAccumulator` also excludes `utxoToDecommit` in Hydra 2.5.0). VERIFIED by test.
    - Why one output is enough: each wallet has one state token, minted once with quantity 1, so no second output can carry it. VERIFIED: `mint.ak:24-31,64-76`.
-   - The wallet may sit in `utxo` or in `utxoToCommit`. Right after a deposit, the newest confirmed snapshot holds the wallet only in `utxoToCommit`, and Hydra makes no newer snapshot until the next in-head transaction. VERIFIED on preprod: snapshot 12 held the deposited wallet `7659f935…#1` only there. The accumulator covers both sets, so the witness works for both.
-7. Check the membership witness. VERIFIED: this is the check Hydra's head contract runs for a partial fanout, `checkMembershipPairing` in Hydra 2.4.1 `hydra-plutus/src/Hydra/Contract/CRS.hs:55-70`.
-   1. Require blake2b-256 of the `commitment` bytes to equal `accumulator`.
+   - The wallet may sit in `utxo` or in `utxoToCommit`. Right after a deposit, the newest confirmed snapshot holds the wallet only in `utxoToCommit`, and Hydra makes no newer snapshot until the next in-head transaction. `appliedAccumulator` commits to `utxo ∪ utxoToCommit`, so the witness works for both.
+7. Check the membership witness. VERIFIED: this is the check Hydra's head contract runs for a partial fanout, `checkMembershipPairing` in Hydra 2.5.0 `hydra-plutus/src/Hydra/Contract/CRS.hs`.
+   1. Require blake2b-256 of the `commitment` bytes to equal `appliedAccumulator`.
    2. Decompress `commitment` and `witness` as G1 points. Refuse a point that is not on the curve or not in the prime-order subgroup.
    3. Compute `s = blake2b-224(sha256(TxOut CBOR of walletOutput))` as a big-endian integer (step 4 definitions).
    4. Require `e(C, [1]₂) = e(π, [τ]₂ + s·[1]₂)`.
-   5. `[1]₂` and `[τ]₂` are `g2_monomial[0]` and `g2_monomial[1]` of the same `trusted_setup.json` (sha256 `9a8dcad9…c042`, the same file in hydra 2.3.0, 2.4.0 and 2.4.1). VERIFIED by reading the file at tag 2.4.1:
+   5. `[1]₂` and `[τ]₂` are `g2_monomial[0]` and `g2_monomial[1]` of Hydra 2.5.0's `trusted_setup.json` (sha256 `9749a8462e0f26ae1beed56f6dc538e4c4442eb08d0c66fcab8f0541135324d0`, updated in Hydra 2.5.0 for the 32,768-point setup). VERIFIED by reading `hydra-plutus/trusted_setup.json` at tag 2.5.0:
       - `[1]₂` = `93e02b6052719f607dacd3a088274f65596bd0d09920b61ab5da61bbdc7f5049334cf11213945d57e5ac7d055d042b7e024aa2b2f08f0a91260805272dc51051c6e47ad4fa403b02b4510b647ae3d1770bac0326a805bbefd48056c8c121bdb8`
-      - `[τ]₂` = `b5bfd7dd8cdeb128843bc287230af38926187075cbfbefa81009a2ce615ac53d2914e5870cb452d2afaaab24f3499f72185cbfee53492714734429b7b38608e23926c911cceceac9a36851477ba4c60b087041de621000edc98edada20c1def2`
+      - `[τ]₂` = `a78b94342f7d47a92f8618d0cf60cd3f8c77279ffafb2f0d71e4be074979f1b2f536007e9dcd236abaabcac3769930791224556839c0c3b5bf3f3bad9727dfc5c3326539883a6b798bef5302776ede7b939374a236e96658b269c3f4a2ea859e`
 
    The proof carries no ref for the wallet, because refs are not signed. `walletUtxoRef` stays a field of the request; step 9 ties the spent input to the wallet Exchain judged.
 

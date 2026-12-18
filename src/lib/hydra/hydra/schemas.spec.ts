@@ -128,6 +128,7 @@ describe('snapshotConfirmedMessageSchema', () => {
 			version: 0,
 			number: 1,
 			accumulator: 'ef'.repeat(32),
+			appliedAccumulator: 'ef'.repeat(32),
 			confirmed,
 			utxo: {},
 			utxoToCommit: {},
@@ -189,6 +190,12 @@ describe('snapshotConfirmedMessageSchema', () => {
 	it('leaves depositTxId undefined when absent', () => {
 		const result = snapshotConfirmedMessageSchema.parse(makeSnapshotConfirmed([]));
 		expect(result.snapshot.depositTxId).toBeUndefined();
+	});
+
+	it('rejects a snapshot missing appliedAccumulator', () => {
+		const base = makeSnapshotConfirmed([]);
+		const { appliedAccumulator: _omitted, ...withoutApplied } = base.snapshot;
+		expect(() => snapshotConfirmedMessageSchema.parse({ ...base, snapshot: withoutApplied })).toThrow();
 	});
 });
 

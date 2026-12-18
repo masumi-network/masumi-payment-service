@@ -14,15 +14,15 @@ import { HydraProtocolError } from './errors';
 import { hydraAccumulatorHashOfCommitment, hydraAccumulatorRoot } from './snapshot-accumulator';
 
 /**
- * `g2_monomial[0]` and `[1]` of Hydra 2.4.1 `hydra-plutus/trusted_setup.json`
- * (sha256 9a8dcad9eaba191842f57d23d14674cbdea4b3cf7912fcc477821264dfe0c042),
- * the same ceremony as the bundled G1 points in `./kzg`.
+ * `g2_monomial[0]` and `[1]` of Hydra 2.5.0 `hydra-plutus/trusted_setup.json`
+ * (sha256 9749a8462e0f26ae1beed56f6dc538e4c4442eb08d0c66fcab8f0541135324d0),
+ * the same ceremony as the bundled 32,768 G1 points in `./kzg`.
  */
 const G2_ONE = bls12_381.G2.ProjectivePoint.fromHex(
 	'93e02b6052719f607dacd3a088274f65596bd0d09920b61ab5da61bbdc7f5049334cf11213945d57e5ac7d055d042b7e024aa2b2f08f0a91260805272dc51051c6e47ad4fa403b02b4510b647ae3d1770bac0326a805bbefd48056c8c121bdb8',
 );
 const G2_TAU = bls12_381.G2.ProjectivePoint.fromHex(
-	'b5bfd7dd8cdeb128843bc287230af38926187075cbfbefa81009a2ce615ac53d2914e5870cb452d2afaaab24f3499f72185cbfee53492714734429b7b38608e23926c911cceceac9a36851477ba4c60b087041de621000edc98edada20c1def2',
+	'a78b94342f7d47a92f8618d0cf60cd3f8c77279ffafb2f0d71e4be074979f1b2f536007e9dcd236abaabcac3769930791224556839c0c3b5bf3f3bad9727dfc5c3326539883a6b798bef5302776ede7b939374a236e96658b269c3f4a2ea859e',
 );
 
 const COMPRESSED_G1 = /^[0-9a-f]{96}$/;

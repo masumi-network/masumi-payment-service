@@ -33,6 +33,8 @@ export type HydraNodeStripProps = {
   hosts: HydraHost[];
   /** Heads per host id, so a chip can say what it is carrying. */
   headCounts: Record<string, number>;
+  /** Host ids running an older hydra-node protocol version than expected. */
+  migrationHostIds?: ReadonlySet<string>;
   selectedHostId: string | null;
   onSelectHost: (hostId: string | null) => void;
   onOpenHost: (host: HydraHost) => void;
@@ -45,6 +47,7 @@ export type HydraNodeStripProps = {
 export function HydraNodeStrip({
   hosts,
   headCounts,
+  migrationHostIds,
   selectedHostId,
   onSelectHost,
   onOpenHost,
@@ -119,6 +122,11 @@ export function HydraNodeStrip({
               </span>
               {host.pausedAt !== null && (
                 <span className="text-xs font-medium text-amber-600">Paused</span>
+              )}
+              {migrationHostIds?.has(host.id) && (
+                <span className="text-xs font-medium text-amber-600 dark:text-amber-400">
+                  Upgrade
+                </span>
               )}
             </button>
             <Button

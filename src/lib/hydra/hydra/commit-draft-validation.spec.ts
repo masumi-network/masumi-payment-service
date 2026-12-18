@@ -305,7 +305,7 @@ describe('validateHydraCommitDraft', () => {
 	});
 
 	it('pins the trusted deposit script catalogue hash', () => {
-		expect(DEFAULT_HYDRA_DEPOSIT_SCRIPT_HASH).toBe('eafae2c32f99ab347c7bb15961e0e84c74305f9088c1a7b8abf88e7f');
+		expect(DEFAULT_HYDRA_DEPOSIT_SCRIPT_HASH).toBe('85653fecc2d185c67b90ad223021df0c5c170f20b91628c09e42be83');
 	});
 });
 

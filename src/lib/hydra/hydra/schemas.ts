@@ -5,7 +5,9 @@ import { HydraHeadStatus } from '@/generated/prisma/client';
 import { MAX_HYDRA_SNAPSHOT_OUTPUTS } from './snapshot-limits';
 import { EXPECTED_UTXO_COST_PER_BYTE } from './params-drift';
 
-export const MAX_HYDRA_WS_FRAME_BYTES = 4 * 1024 * 1024;
+// Hydra 2.5.0 raised the KZG setup to 32,767 outputs (~10.4 MiB compact JSON for
+// plain ADA outputs); 16 MiB covers that ceiling with headroom.
+export const MAX_HYDRA_WS_FRAME_BYTES = 16 * 1024 * 1024;
 // Mainnet's maxTxSize is normally 16 KiB. Allow protocol-parameter headroom,
 // but reject payloads large enough to turn retained confirmation evidence into
 // an easy memory-exhaustion primitive.
@@ -531,6 +533,13 @@ export const snapshotConfirmedMessageSchema = z.looseObject({
 		version: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
 		number: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
 		accumulator: z
+			.string()
+			.regex(/^[0-9a-fA-F]{64}$/)
+			.transform((value) => value.toLowerCase()),
+		// Hydra 2.4.2+ (GHSA-f825-9gwc-h5xq): KZG commitment to utxo ∪ utxoToCommit
+		// (what the head owes after a pending L1 increment/decrement lands). Signed
+		// alongside `accumulator` (utxo ∪ utxoToDecommit).
+		appliedAccumulator: z
 			.string()
 			.regex(/^[0-9a-fA-F]{64}$/)
 			.transform((value) => value.toLowerCase()),

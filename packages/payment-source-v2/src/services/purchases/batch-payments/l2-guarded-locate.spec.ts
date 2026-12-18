@@ -103,6 +103,7 @@ describe('signedSnapshotHoldingWallet', () => {
 			version: 1,
 			number: 2,
 			accumulator: 'ac'.repeat(32),
+			appliedAccumulator: 'ac'.repeat(32),
 			utxo: Object.fromEntries(utxoRefs.map((ref) => [ref, output()])),
 			utxoToCommit: null,
 			utxoToDecommit: null,
