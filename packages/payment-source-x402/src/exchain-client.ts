@@ -613,6 +613,11 @@ export async function registerExchainX402Wallet(
 			`Exchain rejected wallet registration (${parsedErr.data.error}): ${parsedErr.data.detail ?? parsedErr.data.error}`,
 		);
 	}
+	if (status === 403) {
+		const code = parsedErr.success ? parsedErr.data.error : 'forbidden';
+		const detail = parsedErr.success ? (parsedErr.data.detail ?? parsedErr.data.error) : 'forbidden';
+		throw createHttpError(403, `Exchain rejected wallet registration (${code}): ${detail}`);
+	}
 	if (status === 409) {
 		const detail = parsedErr.success ? (parsedErr.data.detail ?? parsedErr.data.error) : 'conflict';
 		throw createHttpError(409, `Exchain wallet registration conflict: ${detail}`);

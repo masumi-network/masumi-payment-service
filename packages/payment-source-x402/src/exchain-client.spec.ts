@@ -176,7 +176,7 @@ describe('exchain-client Safe v1.4.1 cryptography', () => {
 describe('exchain-client HTTP operations', () => {
 	function makeConfig(fetchMock: jest.Mock<typeof fetch>): ExchainX402Config {
 		return {
-			baseUrl: 'https://cosign-preprod.exchain.network',
+			baseUrl: 'https://cosign.exchain.network',
 			apiKey: 'secret-token',
 			nodeId: 'node-1',
 			orgId: 'org-1',
@@ -196,7 +196,7 @@ describe('exchain-client HTTP operations', () => {
 				signature: COMBINED_SAFE_SIG,
 				receipt: 'header.payload.sig',
 				members: [{ purchaseId: 'att-1', outputIndex: 0, verdict: 'allowed' }],
-				journalRef: `https://cosign-preprod.exchain.network/v1/decisions/${DECISION_ID}`,
+				journalRef: `https://cosign.exchain.network/v1/decisions/${DECISION_ID}`,
 			}),
 		);
 
@@ -236,7 +236,7 @@ describe('exchain-client HTTP operations', () => {
 				nonce: `0x${'09'.repeat(32)}`,
 				signature: COMBINED_SAFE_SIG,
 				members: [{ purchaseId: 'att-1', outputIndex: 0, verdict: 'allowed' }],
-				journalRef: `https://cosign-preprod.exchain.network/v1/decisions/${DECISION_ID}`,
+				journalRef: `https://cosign.exchain.network/v1/decisions/${DECISION_ID}`,
 			}),
 		);
 
@@ -277,7 +277,7 @@ describe('exchain-client HTTP operations', () => {
 					},
 				],
 				alarm: false,
-				journalRef: `https://cosign-preprod.exchain.network/v1/decisions/${DECISION_ID}`,
+				journalRef: `https://cosign.exchain.network/v1/decisions/${DECISION_ID}`,
 			}),
 		);
 		await expect(
@@ -359,6 +359,26 @@ describe('exchain-client HTTP operations', () => {
 		expect(challenge).toEqual({
 			status: 'owner_signature_required',
 			detail: 'I authorize Safe 0x5afe... on chain 84532',
+		});
+
+		const unboundFetch = jest.fn<typeof fetch>().mockResolvedValue(
+			makeJsonResponse(403, {
+				error: 'owner_unbound',
+				detail: 'bind the owner address to this account in the console first (POST /console/api/owners)',
+			}),
+		);
+		await expect(
+			registerExchainX402Wallet(makeConfig(unboundFetch), {
+				nodeId: 'node-1',
+				orgId: 'org-1',
+				agentAddress: AGENT_ACCOUNT.address.toLowerCase(),
+				ownerAddress: PAYEE_ADDRESS.toLowerCase(),
+				governedAsset: { id: `eip155:84532/erc20:${USDC_ADDRESS.toLowerCase()}`, decimals: 6 },
+				constitution: { source: 'mandate' },
+			}),
+		).rejects.toMatchObject({
+			status: 403,
+			message: expect.stringContaining('owner_unbound'),
 		});
 
 		const signersFetch = jest.fn<typeof fetch>().mockResolvedValue(

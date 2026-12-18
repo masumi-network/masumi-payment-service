@@ -94,7 +94,7 @@ export async function getX402GuardedWallet(
 
 export type RegisterX402GuardedWalletInput = {
 	evmWalletId: string;
-	ownerAddress: string;
+	ownerAddress?: string;
 	walletAddress?: string;
 	shadow?: boolean;
 	permit2Cap?: string;
@@ -132,13 +132,19 @@ function extractGovernedAssetIds(input: RegisterX402GuardedWalletInput): string[
 export async function registerX402GuardedWallet(
 	input: RegisterX402GuardedWalletInput,
 ): Promise<RegisterX402GuardedWalletResult> {
-	assertHexAddress(input.ownerAddress, 'ownerAddress');
+	if (!input.shadow && input.ownerAddress == null) {
+		throw createHttpError(400, 'ownerAddress is required unless shadow is true');
+	}
+	if (input.ownerAddress != null) {
+		assertHexAddress(input.ownerAddress, 'ownerAddress');
+	}
 	if (input.walletAddress != null) {
 		assertHexAddress(input.walletAddress, 'walletAddress');
 	}
 	if (input.treasurySafe != null) {
 		assertHexAddress(input.treasurySafe, 'treasurySafe');
 	}
+	const normalizedOwnerAddress = input.ownerAddress != null ? normalizeAddress(input.ownerAddress) : null;
 
 	const wallet = await prisma.x402EvmWallet.findUnique({
 		where: { id: input.evmWalletId, deletedAt: null },
@@ -162,7 +168,7 @@ export async function registerX402GuardedWallet(
 	if (wallet.GuardedWallet != null) {
 		throw createHttpError(409, 'Managed EVM wallet already has a guarded Exchain Safe attached');
 	}
-	if (!input.shadow && normalizeAddress(input.ownerAddress) === normalizeAddress(wallet.address)) {
+	if (!input.shadow && normalizedOwnerAddress != null && normalizedOwnerAddress === normalizeAddress(wallet.address)) {
 		throw createHttpError(400, 'ownerAddress must differ from the agent wallet address');
 	}
 
@@ -179,7 +185,7 @@ export async function registerX402GuardedWallet(
 		nodeId: config.nodeId,
 		orgId: config.orgId,
 		agentAddress: normalizeAddress(wallet.address),
-		ownerAddress: normalizeAddress(input.ownerAddress),
+		...(normalizedOwnerAddress != null ? { ownerAddress: normalizedOwnerAddress } : {}),
 		...(input.walletAddress != null ? { walletAddress: normalizeAddress(input.walletAddress) } : {}),
 		...(input.shadow != null ? { shadow: input.shadow } : {}),
 		...(input.permit2Cap != null ? { permit2Cap: input.permit2Cap } : {}),
@@ -219,7 +225,7 @@ export async function registerX402GuardedWallet(
 				EvmWallet: { connect: { id: wallet.id } },
 				exchainWalletId: result.wallet.walletId,
 				safeAddress: normalizeAddress(result.wallet.walletAddress),
-				ownerAddress: normalizeAddress(input.ownerAddress),
+				ownerAddress: normalizedOwnerAddress,
 				owners: (result.wallet.owners ?? []).map((owner) => normalizeAddress(owner)),
 				shadow: result.wallet.shadow ?? Boolean(input.shadow),
 				governedAssets: persistedAssets,

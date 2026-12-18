@@ -19,7 +19,7 @@ export const x402GuardedWalletSchema = z
 		evmWalletId: z.string(),
 		exchainWalletId: exchainWalletIdSchema,
 		safeAddress: evmAddressSchema,
-		ownerAddress: evmAddressSchema,
+		ownerAddress: evmAddressSchema.nullable(),
 		owners: z.array(evmAddressSchema),
 		shadow: z.boolean(),
 		governedAssets: z.array(caip19Erc20Schema),
@@ -96,7 +96,9 @@ export const getX402GuardedWalletOutputSchema = z.object({
 export const registerX402GuardedWalletInputSchema = z
 	.object({
 		evmWalletId: z.string().min(1).describe('Managed EVM Purchasing wallet id to guard'),
-		ownerAddress: evmAddressSchema.describe('Owner module address (never a Safe owner; can exit without Exchain)'),
+		ownerAddress: evmAddressSchema
+			.optional()
+			.describe('Owner module address (required unless shadow is true; never a Safe owner; can exit without Exchain)'),
 		walletAddress: evmAddressSchema.optional().describe('Expected Safe v1.4.1 CREATE2 address'),
 		shadow: z.boolean().optional().describe('Journal decisions on the agent EOA without Safe co-signing'),
 		permit2Cap: uintStringSchema.optional().describe('Permit2 approval cap for each governed asset'),
@@ -120,6 +122,10 @@ export const registerX402GuardedWalletInputSchema = z
 		governedAssets: z.array(x402ExchainGovernedAssetMandateSchema).min(1).max(16).optional(),
 		sellerAllowList: z.array(z.string().min(1)).optional(),
 		sellerDenyList: z.array(z.string().min(1)).optional(),
+	})
+	.refine((input) => input.shadow === true || input.ownerAddress != null, {
+		message: 'ownerAddress is required unless shadow is true',
+		path: ['ownerAddress'],
 	})
 	.refine(
 		(input) =>

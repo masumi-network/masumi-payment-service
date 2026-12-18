@@ -1,5 +1,5 @@
 // Mock of Exchain's `POST /v1/cosign` for the MAS-596 demo, speaking contract
-// 1.1 (https://cosign-preprod.exchain.network/openapi.yaml). It holds the
+// 1.1 (https://cosign.exchain.network/openapi.yaml). It holds the
 // quorum member keys, checks the frozen body against the declared intents
 // (cosign-policy.ts), and signs or names exactly which members were refused. It
 // never builds, changes or submits a transaction.

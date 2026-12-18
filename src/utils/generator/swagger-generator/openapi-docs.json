@@ -5793,6 +5793,7 @@
                     },
                     "ownerAddress": {
                         "type": "string",
+                        "nullable": true,
                         "pattern": "^0x[a-fA-F0-9]{40}$"
                     },
                     "owners": {
@@ -32623,7 +32624,7 @@
                                     "ownerAddress": {
                                         "type": "string",
                                         "pattern": "^0x[a-fA-F0-9]{40}$",
-                                        "description": "Owner module address (never a Safe owner; can exit without Exchain)"
+                                        "description": "Owner module address (required unless shadow is true; never a Safe owner; can exit without Exchain)"
                                     },
                                     "walletAddress": {
                                         "type": "string",
@@ -33013,8 +33014,7 @@
                                     }
                                 },
                                 "required": [
-                                    "evmWalletId",
-                                    "ownerAddress"
+                                    "evmWalletId"
                                 ]
                             }
                         }
