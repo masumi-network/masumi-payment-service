@@ -12,7 +12,6 @@ import {
 	type UTxO,
 } from '@meshsdk/core';
 import { SERVICE_CONSTANTS } from '@masumi/payment-core/config';
-import { logger } from '@masumi/payment-core/logger';
 import { getCachedChainProtocolParameters, withMeshCostModelLock } from '@/utils/mesh-cost-model-sync';
 import { buildPreferringAdaOnlyInputs } from '@/utils/utxo';
 import { syncMeshCostModelsFromChainV2 } from '../utils/mesh-cost-model-sync';
@@ -517,11 +516,6 @@ async function buildBatchDeregisterTx(
 		txBuilder.txOut(walletAddress, [{ unit: 'lovelace', quantity: WALLET_SPLITTER_LOVELACE.toString() }]);
 	}
 
-	logger.debug('Built V2 batch deregister tx', {
-		policyId,
-		assetCount: items.length,
-	});
-
 	return await txBuilder
 		.requiredSignerHash(deserializedAddress.pubKeyHash)
 		.setNetwork(network)
@@ -729,11 +723,6 @@ async function buildBatchUpdateTx(
 	if (walletUtxosForSelection.length === 1) {
 		txBuilder.txOut(walletAddress, [{ unit: 'lovelace', quantity: WALLET_SPLITTER_LOVELACE.toString() }]);
 	}
-
-	logger.debug('Built V2 batch update tx', {
-		policyId,
-		assetCount: items.length,
-	});
 
 	return await txBuilder
 		.requiredSignerHash(deserializedAddress.pubKeyHash)
