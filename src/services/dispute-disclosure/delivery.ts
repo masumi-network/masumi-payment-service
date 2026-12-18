@@ -1,3 +1,5 @@
+import { buildDisputeProof } from './hydra-proof';
+import { signWithLocalWallet, disputeMessageHash } from './signing';
 import { confirmedDispute } from './observation';
 import { OnChainState, PaymentSourceType, TransactionLayer, TransactionStatus, prisma } from '@masumi/payment-core/db';
 import { logger } from '@masumi/payment-core/logger';
@@ -72,16 +74,36 @@ async function deliver(target: EvidenceTarget, candidate: Candidate) {
 	});
 	if (!current) return;
 	const observed = current.CurrentTransaction?.layer === 'L2' ? await confirmedDispute(current) : null;
-	if (
-		!(await sendEvidence(target, {
-			blockchainIdentifier: current.blockchainIdentifier,
-			disputeTxHash,
-			headIdentifier: observed?.headIdentifier ?? current.CurrentTransaction?.HydraHead?.headIdentifier ?? undefined,
-			disputeOutputIndex: observed?.utxo.outputIndex,
-			...evidence,
-		}))
-	)
-		throw new Error('Missing receipt');
+	const payload = {
+		blockchainIdentifier: current.blockchainIdentifier,
+		disputeTxHash,
+		headIdentifier: observed?.headIdentifier ?? current.CurrentTransaction?.HydraHead?.headIdentifier ?? undefined,
+		disputeOutputIndex: observed?.utxo.outputIndex,
+		...evidence,
+	};
+	const sign = async () => {
+		if (!current.smartContractWalletId) throw new Error('No seller wallet');
+		const local = await prisma.hotWallet.findUnique({
+			where: { id: current.smartContractWalletId, paymentSourceId: source.id, type: 'Selling', deletedAt: null },
+			select: { walletAddress: true, Secret: { select: { encryptedMnemonic: true } } },
+		});
+		if (!local || (observed && local.walletAddress !== observed.decoded.sellerAddress))
+			throw new Error('Seller wallet mismatch');
+		const hydraProof = observed ? await buildDisputeProof(target.network, observed) : undefined;
+		const validUntil = Date.now() + 120000;
+		const hash = disputeMessageHash({
+			action: 'evidence',
+			network: target.network,
+			smartContractAddress: target.smartContractAddress,
+			...payload,
+			validUntil,
+			hydraProof,
+		});
+		const proof = await signWithLocalWallet(target.network, local.walletAddress, local.Secret.encryptedMnemonic, hash);
+		return { proof, validUntil, walletAddress: local.walletAddress, hydraProof };
+	};
+	const signed = target.token && !payload.headIdentifier ? {} : await sign();
+	if (!(await sendEvidence(target, { ...payload, ...signed }))) throw new Error('Missing receipt');
 	await prisma.sellerDisputeEvidence.updateMany({
 		where: { ...key, nextAttemptAt },
 		data: { deliveredTxHash: disputeTxHash, attempts: 0, nextAttemptAt: new Date() },

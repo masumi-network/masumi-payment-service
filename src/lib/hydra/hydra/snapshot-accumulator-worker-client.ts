@@ -13,10 +13,11 @@
  * replay.
  */
 import { Worker } from 'node:worker_threads';
+import { fileURLToPath } from 'node:url';
 
 import { logger } from '@masumi/payment-core/logger';
 import { HydraProtocolError, HydraTransportError } from './errors';
-import { computeHydraAccumulatorHash } from './snapshot-accumulator';
+import { computeHydraAccumulatorHash, computeHydraMembershipWitness } from './snapshot-accumulator';
 
 /** Computes the accumulator hash of serialized outputs, synchronously or not. */
 export type HydraAccumulatorComputer = (serializedOutputs: string[]) => string | Promise<string>;
@@ -30,10 +31,11 @@ export type HydraAccumulatorComputer = (serializedOutputs: string[]) => string |
  */
 const ACCUMULATOR_WORKER_TIMEOUT_MS = 120_000;
 
-type AccumulatorReply = { ready: true } | { id: number; hash?: string; error?: string };
+type Membership = ReturnType<typeof computeHydraMembershipWitness>;
+type AccumulatorReply = { ready: true } | { id: number; hash?: string; proof?: Membership; error?: string };
 type PendingRequest = {
-	outputs: string[];
-	resolve: (hash: string) => void;
+	fallback: () => void;
+	resolve: (reply: { hash?: string; proof?: Membership }) => void;
 	reject: (error: Error) => void;
 };
 /** One started worker and the requests only it can answer. */
@@ -58,7 +60,7 @@ function accumulatorWorkerUrl(): URL {
 
 function settleInProcess(request: PendingRequest): void {
 	try {
-		request.resolve(computeHydraAccumulatorHash(request.outputs));
+		request.fallback();
 	} catch (error) {
 		request.reject(error instanceof Error ? error : new HydraProtocolError(String(error)));
 	}
@@ -71,9 +73,21 @@ function rejectAll(slot: WorkerSlot, error: Error): void {
 	slot.pending.clear();
 }
 
-export function createWorkerAccumulatorComputer(
-	createWorker: () => Worker = () => new Worker(accumulatorWorkerUrl()),
-): HydraAccumulatorComputer {
+function startAccumulatorWorker() {
+	const entry = accumulatorWorkerUrl();
+	if (!entry.pathname.endsWith('.ts')) return new Worker(entry);
+	// Under Node 24 the parent tsx loader does not resolve extensionless
+	// imports in a worker. Explicitly load the local development entry.
+	return new Worker(
+		"const file = require('node:worker_threads').workerData; require('tsx/cjs/api').require(file, file)",
+		{
+			eval: true,
+			workerData: fileURLToPath(entry),
+			execArgv: [],
+		},
+	);
+}
+export function createWorkerAccumulatorComputer(createWorker: () => Worker = startAccumulatorWorker) {
 	let current: WorkerSlot | undefined;
 	let workerUnavailable = false;
 	let nextRequestId = 0;
@@ -121,12 +135,12 @@ export function createWorkerAccumulatorComputer(
 				slot.isReady = true;
 				return;
 			}
-			const { id, hash, error } = reply;
+			const { id, error } = reply;
 			const request = slot.pending.get(id);
 			if (!request) return;
 			slot.pending.delete(id);
 			watch(slot);
-			if (hash !== undefined) request.resolve(hash);
+			if (error === undefined) request.resolve(reply);
 			else request.reject(new HydraProtocolError(error ?? 'Hydra accumulator worker returned no result'));
 		});
 		worker.on('error', (error) => {
@@ -156,14 +170,42 @@ export function createWorkerAccumulatorComputer(
 		return slot;
 	};
 
-	return (serializedOutputs) => {
+	function submit<T>(
+		outputs: string[],
+		member: string | undefined,
+		fallback: () => T,
+		read: (reply: { hash?: string; proof?: Membership }) => T | undefined,
+	) {
 		const slot = startWorker();
-		if (!slot) return computeHydraAccumulatorHash(serializedOutputs);
+		if (!slot) return fallback();
 		const id = nextRequestId++;
-		return new Promise<string>((resolve, reject) => {
-			slot.pending.set(id, { outputs: serializedOutputs, resolve, reject });
+		return new Promise<T>((resolve, reject) => {
+			slot.pending.set(id, {
+				fallback: () => resolve(fallback()),
+				resolve: (reply) => {
+					const result = read(reply);
+					if (result === undefined) reject(new HydraProtocolError('Missing accumulator result'));
+					else resolve(result);
+				},
+				reject,
+			});
 			if (slot.pending.size === 1) watch(slot);
-			slot.worker.postMessage({ id, outputs: serializedOutputs });
+			slot.worker.postMessage({ id, outputs, member });
 		});
-	};
+	}
+	const compute = (outputs: string[]) =>
+		submit(
+			outputs,
+			undefined,
+			() => computeHydraAccumulatorHash(outputs),
+			(r) => r.hash,
+		);
+	const membership = (outputs: string[], member: string) =>
+		submit(
+			outputs,
+			member,
+			() => computeHydraMembershipWitness(outputs, member),
+			(r) => r.proof,
+		);
+	return Object.assign(compute, { membership });
 }

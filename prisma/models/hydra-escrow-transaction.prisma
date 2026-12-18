@@ -1,0 +1,24 @@
+/// Verified transaction bodies and witnesses needed to prove an escrow's lineage
+/// after the bounded in-memory Hydra ledger has evicted earlier producers.
+model HydraEscrowTransaction {
+  hydraHeadId String
+  txHash String
+  encryptedCbor String @db.Text
+  HydraHead HydraHead @relation(fields: [hydraHeadId], references: [id], onDelete: Cascade)
+
+  @@id([hydraHeadId, txHash])
+}
+
+/// Only a verified in-head DisputedWithdrawn transition queues this receipt.
+/// A relay, unsigned observation or request from an API client never does.
+model HydraDisputeReceipt {
+  hydraHeadId String
+  blockchainIdentifier String
+  resolvedTxHash String
+  nextAttemptAt DateTime @default(now())
+  deliveredAt DateTime?
+  HydraHead HydraHead @relation(fields: [hydraHeadId], references: [id], onDelete: Cascade)
+
+  @@id([hydraHeadId, blockchainIdentifier])
+  @@index([deliveredAt, nextAttemptAt])
+}

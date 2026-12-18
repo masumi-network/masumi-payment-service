@@ -1,6 +1,12 @@
 import { beforeEach, describe, expect, it, jest } from '@jest/globals';
 import { SLOT_CONFIG_NETWORK, unixTimeToEnclosingSlot } from '@meshsdk/core';
-import { HotWalletType, PaymentSourceType, PurchasingAction, TransactionLayer } from '@/generated/prisma/client';
+import {
+	Network,
+	HotWalletType,
+	PaymentSourceType,
+	PurchasingAction,
+	TransactionLayer,
+} from '@/generated/prisma/client';
 
 const mockPaymentSourceFindMany = jest.fn<(_args: unknown) => Promise<unknown[]>>().mockResolvedValue([]);
 const mockResolveHead = jest.fn<(..._args: unknown[]) => Promise<unknown>>();
@@ -15,6 +21,7 @@ const mockHotWalletFindUnique = jest
 const mockPurchaseRequestUpdate = jest.fn<(_args: unknown) => Promise<unknown>>().mockResolvedValue({});
 
 jest.unstable_mockModule('@masumi/payment-core/db', () => ({
+	Network,
 	prisma: {
 		paymentSource: { findMany: mockPaymentSourceFindMany },
 		hotWallet: { findUnique: mockHotWalletFindUnique },
@@ -135,6 +142,26 @@ describe('processL2PurchaseLocks routing scope', () => {
  * time.
  */
 describe('processL2PurchaseLocks deferral', () => {
+	it('defers before the lock builder on a free wallet with no registered head, without blocking an unrelated contract', async () => {
+		const previous = process.env.DISPUTE_EVIDENCE_TARGETS;
+		try {
+			const smartContractAddress = 'contract';
+			const destination = { network: 'Preprod', smartContractAddress, origin: 'https://disputes.example' };
+			process.env.DISPUTE_EVIDENCE_TARGETS = JSON.stringify([destination]);
+			mockHotWalletFindUnique.mockResolvedValue({ lockedAt: null, pendingTransactionId: null });
+			const source = { ...sourceWithBusyHeadWallet(new Date()), smartContractAddress };
+			mockPaymentSourceFindMany.mockResolvedValue([source]);
+			await expect(processL2PurchaseLocks()).resolves.toEqual({ deferredRequestIds: ['purchase-1'] });
+			expect(mockExecuteL2Lock).not.toHaveBeenCalled();
+			expect(mockExecuteGuardedL2Lock).not.toHaveBeenCalled();
+			mockPaymentSourceFindMany.mockResolvedValue([{ ...source, smartContractAddress: 'other' }]);
+			await processL2PurchaseLocks();
+			expect(mockExecuteL2Lock).toHaveBeenCalledTimes(1);
+		} finally {
+			if (previous === undefined) delete process.env.DISPUTE_EVIDENCE_TARGETS;
+			else process.env.DISPUTE_EVIDENCE_TARGETS = previous;
+		}
+	});
 	it('holds an auto request off L1 while its head wallet is busy', async () => {
 		reportWalletBusy();
 		mockPaymentSourceFindMany.mockResolvedValue([sourceWithBusyHeadWallet(new Date())]);

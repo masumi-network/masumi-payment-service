@@ -143,6 +143,8 @@ model HydraHead {
 
   /// Verified signed snapshots retained independently of hydra-node storage.
   StoredSnapshots HydraStoredSnapshot[]
+  EscrowTransactions HydraEscrowTransaction[]
+  DisputeReceipts HydraDisputeReceipt[]
 
   /// Incremental-commit top-ups into this head
   Topups HydraTopup[]
