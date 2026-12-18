@@ -520,7 +520,6 @@ async function buildBatchDeregisterTx(
 	logger.debug('Built V2 batch deregister tx', {
 		policyId,
 		assetCount: items.length,
-		exUnits,
 	});
 
 	return await txBuilder
@@ -734,7 +733,6 @@ async function buildBatchUpdateTx(
 	logger.debug('Built V2 batch update tx', {
 		policyId,
 		assetCount: items.length,
-		exUnits,
 	});
 
 	return await txBuilder
