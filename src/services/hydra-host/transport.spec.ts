@@ -17,7 +17,7 @@ const initialTrustedHosts = process.env.HYDRA_TRUSTED_PRIVATE_HOSTS;
 const HOSTNAME = 'pinned.invalid';
 const TOKEN = 'admin-token';
 const transport = { allowInsecureHttp: true };
-const MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
+const MAX_RESPONSE_BYTES = 16 * 1024 * 1024;
 const localAddress = { address: '127.0.0.1', family: 4 };
 
 function hostUrl() {

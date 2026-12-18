@@ -86,6 +86,7 @@ export function hydraSnapshotSignableBytes(frame: HydraSnapshotVerificationFrame
 		cborUnsigned(snapshot.version),
 		cborUnsigned(snapshot.number),
 		cborBytes(Buffer.from(snapshot.accumulator, 'hex')),
+		cborBytes(Buffer.from(snapshot.appliedAccumulator, 'hex')),
 		cborBytes(hashPendingUtxo(snapshot.utxoToDecommit)),
 		cborBytes(commitSlot),
 	]);

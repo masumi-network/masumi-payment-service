@@ -10,7 +10,7 @@ import { HydraProtocolError } from './errors';
 import { parseHydraJson, stringifyHydraJson } from './json';
 import { postTxErrorTag } from './post-tx-error';
 
-const MAX_HYDRA_HTTP_RESPONSE_BYTES = 4 * 1024 * 1024;
+const MAX_HYDRA_HTTP_RESPONSE_BYTES = 16 * 1024 * 1024;
 
 export class HydraHttpResponseError extends Error {
 	override readonly name = 'HydraHttpResponseError';

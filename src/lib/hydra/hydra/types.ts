@@ -245,6 +245,7 @@ export type HydraUTxO = {
 	datumhash: string | null;
 	inlineDatum: object | null;
 	inlineDatumRaw: string | null;
+	inlineDatumhash?: string | null;
 	datum: string | null;
 };
 

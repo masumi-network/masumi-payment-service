@@ -287,6 +287,16 @@ describe('verifyHydraHeadInitOnChain', () => {
 			await expect(verify(openDatum(), legacyHash)).rejects.toThrow('Open datum');
 		});
 
+		it('accepts the eight-field layout on a legacy 2.4.1 head script and rejects 2.3 seven-field', async () => {
+			const legacy241Hash = LEGACY_HYDRA_HEAD_SCRIPT_HASHES[1]!;
+			expect(legacy241Hash).toBe('1d511733200df551c8cd8cddb3160ed39087af815638be37a1b80ffd');
+			await expect(verify(openDatum(), legacy241Hash)).resolves.toEqual({
+				initTxHash: INIT_TX_HASH,
+				depositPeriodMilliseconds: DEPOSIT_SECONDS * 1000n,
+			});
+			await expect(verify(openDatum({ legacy: true }), legacy241Hash)).rejects.toThrow('Open datum');
+		});
+
 		it('rejects an on-chain deposit period that differs from the one this head was configured with', async () => {
 			await expect(verify(openDatum(), DEFAULT_HYDRA_HEAD_SCRIPT_HASH, { depositPeriodSeconds: 600n })).rejects.toThrow(
 				'deposit period',

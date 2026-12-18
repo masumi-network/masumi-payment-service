@@ -1,0 +1,153 @@
+{
+	"description": "SnapshotConfirmed frames, signatures included, recorded from hydra-node 2.5.0 (2.5.0-d72a30e6445006ad50510fc2a1a9358dc9cb163e) on preprod via Blockfrost, head 383ff3b81fbd8c4565a3267293f504930cf91442818a48c532902729. partyKeys are the two Hydra verification keys in the order the on-chain Open datum lists them. withDeposit is snapshot 1 (first incremental commit, empty utxo, utxoToCommit + depositTxId set); withWalletDeposit is snapshot 2 (non-empty utxo + smart wallet with inline datum pending in utxoToCommit). Every multisignature here was produced by two real 2.5.0 nodes.",
+	"headId": "383ff3b81fbd8c4565a3267293f504930cf91442818a48c532902729",
+	"partyKeys": [
+		"f760bf7abf2a44f175500c235faca2ac4fc98a9844f121c1e513731d3e745ade",
+		"36c8df202f87702c50ed810a32b12401f7e551bdf5eea711aa57fc418748e7fb"
+	],
+	"withDeposit": {
+		"headId": "383ff3b81fbd8c4565a3267293f504930cf91442818a48c532902729",
+		"seq": 21,
+		"signatures": {
+			"multiSignature": [
+				"0d6b21b92068cf5e4c8e25874abb0068b44fbe4f12fb475fbea03297768e15b3a4df4b8eca7989dd3262123439b3964eee5c9414b5e77586be53bb946dcee70d",
+				"afc3b0aa0fb96f8b44d80dd5d763c8b8fffb7cb67909870785686c06fa5f1f02300401533e81a5b65f120ae2020a5bf4f4194f2e126765855a95ecdc0eece10b"
+			]
+		},
+		"snapshot": {
+			"accumulator": "34758143d508cf8e757b5298b216d453759175423c5987685c8c043713bebc31",
+			"appliedAccumulator": "87815fee559d75e47fc46f81a727c0f35580736d72641857213aa00509672a3a",
+			"confirmed": [],
+			"depositTxId": "93ed5e09d005c445d40253a027003a5c4601691419f325ab7af3e031d989e36e",
+			"headId": "383ff3b81fbd8c4565a3267293f504930cf91442818a48c532902729",
+			"number": 1,
+			"utxo": {},
+			"utxoToCommit": {
+				"3c8d8385e57618ddaa1fe70b9758776281f58c9872872cf663cf9e47c5c7a4a6#0": {
+					"address": "addr_test1qp6ctf8vcjxzd53et7p0hlqyncn59stnfd4g8mp978v33r6dlzjvt4s2t6wn3v993pu9aea4h3z0jeyn6lsvw6hugtesfx55dd",
+					"datum": null,
+					"datumhash": null,
+					"inlineDatum": null,
+					"inlineDatumRaw": null,
+					"referenceScript": null,
+					"value": {
+						"lovelace": 5000000
+					}
+				}
+			},
+			"utxoToDecommit": null,
+			"version": 0
+		},
+		"tag": "SnapshotConfirmed",
+		"timestamp": "2026-12-18T10:45:14.9684Z"
+	},
+	"withWalletDeposit": {
+		"headId": "383ff3b81fbd8c4565a3267293f504930cf91442818a48c532902729",
+		"seq": 41,
+		"signatures": {
+			"multiSignature": [
+				"4d4b62f8da5d2385b98a778fa3d06401de0a0a8618611a3828b8f16b1d14e6e3cd526b009c440407bba6f54fae98d478f0ffd7070628ea1e5385308331b7940c",
+				"228b0997c5fd1be3ba54e939f35c49649eace510500cf3cb14b393c8e27971d6065b2c8d035ded343b08f68ecb3f1f1b03c309a3d09f4ce61a3f94f0ebc0c00a"
+			]
+		},
+		"snapshot": {
+			"accumulator": "87815fee559d75e47fc46f81a727c0f35580736d72641857213aa00509672a3a",
+			"appliedAccumulator": "ab1d1cd168ba44ffcc4de8636c8aa05dce4dc57c8d75af3671ca6f2d5be0944e",
+			"confirmed": [],
+			"depositTxId": "7f01202b888ad379430275092782c262543fe0cc05db5d8c6a9131afa3de07b6",
+			"headId": "383ff3b81fbd8c4565a3267293f504930cf91442818a48c532902729",
+			"number": 2,
+			"utxo": {
+				"3c8d8385e57618ddaa1fe70b9758776281f58c9872872cf663cf9e47c5c7a4a6#0": {
+					"address": "addr_test1qp6ctf8vcjxzd53et7p0hlqyncn59stnfd4g8mp978v33r6dlzjvt4s2t6wn3v993pu9aea4h3z0jeyn6lsvw6hugtesfx55dd",
+					"datum": null,
+					"datumhash": null,
+					"inlineDatum": null,
+					"inlineDatumRaw": null,
+					"referenceScript": null,
+					"value": {
+						"lovelace": 5000000
+					}
+				}
+			},
+			"utxoToCommit": {
+				"3305b21143c92221670a6593e8896a3aa832177e5ba1195167e05a02dd195762#0": {
+					"address": "addr_test1zpah9f3r436qlz7e0e9gq3ju70rw7m6378rhe0et8vfngmdq5cxu3hhf0hmv2x524vke4e44r4ht4we0tf4tmez2zj4s2saa8h",
+					"datum": null,
+					"inlineDatum": {
+						"constructor": 0,
+						"fields": [
+							{
+								"bytes": "7585a4ecc48c26d2395f82fbfc049e2742c1734b6a83ec25f1d9188f"
+							},
+							{
+								"map": [
+									{
+										"k": {
+											"bytes": ""
+										},
+										"v": {
+											"map": [
+												{
+													"k": {
+														"bytes": ""
+													},
+													"v": {
+														"int": 50000000
+													}
+												}
+											]
+										}
+									}
+								]
+							},
+							{
+								"int": 86400000
+							},
+							{
+								"int": 1797590452790
+							},
+							{
+								"map": [
+									{
+										"k": {
+											"bytes": ""
+										},
+										"v": {
+											"map": [
+												{
+													"k": {
+														"bytes": ""
+													},
+													"v": {
+														"int": 0
+													}
+												}
+											]
+										}
+									}
+								]
+							},
+							{
+								"int": 5000000
+							}
+						]
+					},
+					"inlineDatumRaw": "d8799f581c7585a4ecc48c26d2395f82fbfc049e2742c1734b6a83ec25f1d9188fa140a1401a02faf0801a05265c001b000001a288bd8a36a140a140001a004c4b40ff",
+					"inlineDatumhash": "52ece9b2e6fdadc9efecec54746acace28eeb41d72a00b72319dba0186604352",
+					"referenceScript": null,
+					"value": {
+						"7b72a623ac740f8bd97e4a80465cf3c6ef6f51f1c77cbf2b3b13346d": {
+							"0ff330df75ce3f17b24e29a715d442df55efdfd8c3d21317ec064544afadbe7a": 1
+						},
+						"lovelace": 25000000
+					}
+				}
+			},
+			"utxoToDecommit": null,
+			"version": 1
+		},
+		"tag": "SnapshotConfirmed",
+		"timestamp": "2026-12-18T10:48:39.595788Z"
+	}
+}

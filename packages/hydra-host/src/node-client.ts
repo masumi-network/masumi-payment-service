@@ -14,7 +14,7 @@ import type { LastSeenSnapshotResponse } from './supervisor/drain.js';
 
 const LOOPBACK = '127.0.0.1';
 /** Match the payment service's Hydra HTTP limit. A bad node must not fill the Host heap with a snapshot response. */
-const MAX_NODE_RESPONSE_BYTES = 4 * 1024 * 1024;
+const MAX_NODE_RESPONSE_BYTES = 16 * 1024 * 1024;
 
 /**
  * What the node says about its chain view.

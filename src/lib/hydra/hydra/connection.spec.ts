@@ -117,7 +117,7 @@ describe('Connection', () => {
 		await conn.connect();
 		expect(MockWebSocket.mock.calls[0]).toEqual([
 			'ws://localhost:4001',
-			{ maxPayload: 4 * 1024 * 1024, perMessageDeflate: false },
+			{ maxPayload: 16 * 1024 * 1024, perMessageDeflate: false },
 		]);
 	});
 
@@ -699,7 +699,7 @@ describe('Connection', () => {
 		currentWsMock.emit('open');
 		const listener = jest.fn<(data: string) => void>();
 		conn.on('message', listener);
-		currentWsMock.emit('message', Buffer.from('x'.repeat(4 * 1024 * 1024 + 1)), false);
+		currentWsMock.emit('message', Buffer.from('x'.repeat(16 * 1024 * 1024 + 1)), false);
 		expect(listener).not.toHaveBeenCalled();
 		expect(conn.isOpen()).toBe(false);
 	});

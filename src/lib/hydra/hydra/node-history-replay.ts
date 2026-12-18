@@ -69,7 +69,7 @@ const HISTORY_STATUS_REQUIRING_STATE_ANCHOR = new Set<HydraHeadStatus>([
 	HydraHeadStatus.Final,
 ]);
 
-const MAX_UNPINNED_HISTORY_BUFFER_BYTES = 8 * 1024 * 1024;
+const MAX_UNPINNED_HISTORY_BUFFER_BYTES = 2 * MAX_HYDRA_WS_FRAME_BYTES;
 /** Bounds per-frame overhead and work when the pre-pin page is flushed, even for tiny frames. */
 const MAX_UNPINNED_HISTORY_BUFFER_FRAMES = 4_096;
 
@@ -625,25 +625,33 @@ export class HydraHistoryReplay {
 		}
 		const signed = verifyHydraSnapshotSignatures(parsedMessage, orderedKeys);
 		const computeAccumulator = this.host.computeSnapshotAccumulator ?? computeHydraAccumulatorHash;
-		const accumulator = computeAccumulator([...signed.outputs.values()]);
-		const adopt = (computedAccumulator: string) => {
-			const verifiedSnapshot = completeHydraSnapshotVerification(signed, computedAccumulator);
+		const hasPending =
+			Object.keys(parsedMessage.snapshot.utxoToCommit ?? {}).length > 0 ||
+			Object.keys(parsedMessage.snapshot.utxoToDecommit ?? {}).length > 0;
+		const preAppliedHash = computeAccumulator([...signed.preAppliedOutputs.values()]);
+		const appliedHash = hasPending ? computeAccumulator([...signed.appliedOutputs.values()]) : preAppliedHash;
+		const adopt = (computedAccumulator: string, computedAppliedAccumulator: string) => {
+			const verifiedSnapshot = completeHydraSnapshotVerification(
+				signed,
+				computedAccumulator,
+				computedAppliedAccumulator,
+			);
 			return this.adoptHistorySnapshot(parsedMessage, verifiedSnapshot, pass);
 		};
 		const failCurrent = (error: unknown) => {
 			if (pass === this._pass && !this._failed) this.fail(error);
 		};
-		if (typeof accumulator === 'string') {
-			return adopt(accumulator)?.catch(failCurrent);
+		if (typeof preAppliedHash === 'string' && typeof appliedHash === 'string') {
+			return adopt(preAppliedHash, appliedHash)?.catch(failCurrent);
 		}
 		// Judged only if its pass is still the one it arrived in: a reset while
 		// the accumulator was computed means this frame's socket is gone, and its
 		// verdict — acceptance or rejection — belongs to nobody.
-		return accumulator
-			.then((computedAccumulator) => {
+		return Promise.all([preAppliedHash, appliedHash])
+			.then(([computedAccumulator, computedAppliedAccumulator]) => {
 				if (pass !== this._pass || this._failed) return;
 				try {
-					return adopt(computedAccumulator);
+					return adopt(computedAccumulator, computedAppliedAccumulator);
 				} catch (error) {
 					failCurrent(error);
 				}

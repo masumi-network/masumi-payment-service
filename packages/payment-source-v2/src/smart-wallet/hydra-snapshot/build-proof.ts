@@ -7,7 +7,7 @@
  */
 import { computeHydraMembershipWitness } from '@/lib/hydra/hydra/snapshot-accumulator';
 import { hydraSnapshotUtxoSchema } from '@/lib/hydra/hydra/schemas';
-import { canonicalSnapshotOutputs } from '@/lib/hydra/hydra/snapshot-verification';
+import { canonicalSnapshotPartitions } from '@/lib/hydra/hydra/snapshot-verification';
 import {
 	getOwnEntries,
 	getOwnPlainObject,
@@ -87,9 +87,10 @@ export function toHydraSnapshotProof(confirmed: unknown, walletUtxoRef: string):
 	}
 	const headId = getOwnString(snapshot, 'headId');
 	const accumulator = getOwnString(snapshot, 'accumulator');
+	const appliedAccumulator = getOwnString(snapshot, 'appliedAccumulator');
 	const rawUtxo = getOwnPlainObject(snapshot, 'utxo');
-	if (headId == null || accumulator == null || rawUtxo == null) {
-		throw new Error('The snapshot has no head id, accumulator or UTxO set');
+	if (headId == null || accumulator == null || appliedAccumulator == null || rawUtxo == null) {
+		throw new Error('The snapshot has no head id, accumulator, appliedAccumulator or UTxO set');
 	}
 	const rawCommit = getOwnPlainObject(snapshot, 'utxoToCommit');
 	const rawDecommit = getOwnPlainObject(snapshot, 'utxoToDecommit');
@@ -102,29 +103,33 @@ export function toHydraSnapshotProof(confirmed: unknown, walletUtxoRef: string):
 	const number = wholeNumber(getOwnValue(snapshot, 'number'), 'number');
 	const depositTxId = getOwnString(snapshot, 'depositTxId') ?? null;
 
-	// Every output of the head, in the exact bytes the accumulator hashes.
-	const outputs = canonicalSnapshotOutputs({
+	// Hydra 2.5.0: `appliedAccumulator` commits to `utxo ∪ utxoToCommit` (excluding
+	// `utxoToDecommit`), so the membership witness proves the wallet output is in
+	// `appliedOutputs` while `canonicalSnapshotPartitions` still validates all partitions.
+	const { appliedOutputs } = canonicalSnapshotPartitions({
 		headId,
 		version,
 		number,
 		accumulator,
+		appliedAccumulator,
 		confirmed: [],
 		utxo: hydraSnapshotUtxoSchema.parse(rawUtxo),
 		utxoToCommit: rawCommit == null ? null : hydraSnapshotUtxoSchema.parse(rawCommit),
 		utxoToDecommit: rawDecommit == null ? null : hydraSnapshotUtxoSchema.parse(rawDecommit),
 		depositTxId,
 	});
-	const member = outputs.get(ref);
+	const member = appliedOutputs.get(ref);
 	// The verifier serializes the proof's copy; it must be the bytes the head signed.
 	if (member == null || serializeSnapshotTxOut(walletOutput) !== member) {
 		throw new Error('The wallet output in the proof does not serialize to its snapshot bytes');
 	}
-	const { commitment, witness } = computeHydraMembershipWitness(outputs.values(), member);
+	const { commitment, witness } = computeHydraMembershipWitness(appliedOutputs.values(), member);
 	return {
 		headId,
 		version,
 		number,
 		accumulator,
+		appliedAccumulator,
 		commitment,
 		witness,
 		walletOutput,

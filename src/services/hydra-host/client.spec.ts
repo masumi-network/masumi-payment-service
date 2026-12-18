@@ -312,7 +312,7 @@ describe('what a failed Host call repeats of the reply', () => {
 });
 
 describe('Host response size limit', () => {
-	const OVER_LIMIT_BYTES = 4 * 1024 * 1024 + 1;
+	const OVER_LIMIT_BYTES = 16 * 1024 * 1024 + 1;
 	const CHUNK_BYTES = 64 * 1024;
 
 	// Twice the cap, finite so an unbounded reader fails the assertions instead

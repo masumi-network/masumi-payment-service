@@ -104,6 +104,7 @@ function realHydra230SnapshotOne(): HydraSnapshotVerificationFrame {
 			version: 0,
 			number: 1,
 			accumulator: '8c2e1a3ed6f465e5267989a24310b6d4f31fa805e6bede11d9afd60ca0cf7e42',
+			appliedAccumulator: '8c2e1a3ed6f465e5267989a24310b6d4f31fa805e6bede11d9afd60ca0cf7e42',
 			confirmed: [],
 			utxo: {},
 			utxoToCommit: {
@@ -152,7 +153,7 @@ describe('Hydra 2.3 snapshot verification', () => {
 	it('matches an independently generated 64-output accumulator vector through the NTT path', () => {
 		const serialized = serializeHydraSnapshotOutput(output({ lovelace: 5_000_000 }));
 		expect(computeHydraAccumulatorHash(Array(64).fill(serialized))).toBe(
-			'400ffaa34dca37f1fa5e6fa7e76b63087d071867c6ccffae8b37f24d75cd0402',
+			'7ddfc190f1a8169ec8ce6be08ad1277ae1a22650799630283890fe12a43b3cd4',
 		);
 	});
 
@@ -173,7 +174,8 @@ describe('Hydra 2.3 snapshot verification', () => {
 				headId: HEAD_ID,
 				version: 0,
 				number: 1,
-				accumulator: computeHydraAccumulatorHash([serializeHydraSnapshotOutput(committed)]),
+				accumulator: computeHydraAccumulatorHash([]),
+				appliedAccumulator: computeHydraAccumulatorHash([serializeHydraSnapshotOutput(committed)]),
 				confirmed: [],
 				utxo: {},
 				utxoToCommit: { [reference]: committed },
@@ -201,7 +203,8 @@ describe('Hydra 2.3 snapshot verification', () => {
 				headId: HEAD_ID,
 				version: 0,
 				number: 1,
-				accumulator: computeHydraAccumulatorHash([serializeHydraSnapshotOutput(committed)]),
+				accumulator: computeHydraAccumulatorHash([]),
+				appliedAccumulator: computeHydraAccumulatorHash([serializeHydraSnapshotOutput(committed)]),
 				confirmed: [],
 				utxo: {},
 				utxoToCommit: { [reference]: committed },
@@ -229,6 +232,7 @@ describe('Hydra 2.3 snapshot verification', () => {
 	// fixture — they are structural checks that run *after* the signature gate, so
 	// a self-signed frame reaches them under whatever formula is current.
 	function selfSignedFrameWith(utxo: Record<string, ReturnType<typeof output>>): HydraSnapshotVerificationFrame {
+		const acc = computeHydraAccumulatorHash(Object.values(utxo).map((entry) => serializeHydraSnapshotOutput(entry)));
 		return selfSign({
 			headId: HEAD_ID,
 			signatures: { multiSignature: [] },
@@ -236,9 +240,8 @@ describe('Hydra 2.3 snapshot verification', () => {
 				headId: HEAD_ID,
 				version: 0,
 				number: 1,
-				accumulator: computeHydraAccumulatorHash(
-					Object.values(utxo).map((entry) => serializeHydraSnapshotOutput(entry)),
-				),
+				accumulator: acc,
+				appliedAccumulator: acc,
 				confirmed: [],
 				utxo,
 				utxoToCommit: null,
@@ -789,73 +792,115 @@ describe('Hydra 2.3 snapshot verification', () => {
 	});
 });
 
-// Recorded from two real hydra-node 2.4.1 nodes on preprod (see the fixture's
-// description for the head and date). These are the only frames in this file
-// whose signatures were made over the 2.4 formula, so they are what proves the
-// formula — the synthetic vectors above can only prove the bytes.
-const RECORDED_241 = JSON.parse(
+// Recorded from two real hydra-node 2.5.0 nodes on preprod (see the fixture's
+// description for the head). These are genuine 7-field 2.5.0 multisignatures
+// with distinct `accumulator` (utxo ∪ utxoToDecommit) and `appliedAccumulator`
+// (utxo ∪ utxoToCommit) over the 32,768-point KZG setup.
+const RECORDED_250 = JSON.parse(
 	readFileSync(
-		path.join(process.cwd(), 'src/lib/hydra/hydra/__fixtures__/recorded-signed-snapshots-2.4.1.json'),
+		path.join(process.cwd(), 'src/lib/hydra/hydra/__fixtures__/recorded-signed-snapshots-2.5.0.json'),
 		'utf8',
 	),
 ) as {
 	headId: string;
 	partyKeys: string[];
 	withDeposit: HydraSnapshotVerificationFrame;
-	withoutDeposit: HydraSnapshotVerificationFrame;
-	withDecommit: HydraSnapshotVerificationFrame;
+	withWalletDeposit: HydraSnapshotVerificationFrame;
 };
-const recorded241 = (which: 'withDeposit' | 'withoutDeposit' | 'withDecommit'): HydraSnapshotVerificationFrame =>
-	JSON.parse(JSON.stringify(RECORDED_241[which])) as HydraSnapshotVerificationFrame;
+const recorded250 = (which: 'withDeposit' | 'withWalletDeposit'): HydraSnapshotVerificationFrame =>
+	JSON.parse(JSON.stringify(RECORDED_250[which])) as HydraSnapshotVerificationFrame;
 
-describe('Hydra 2.4.1 recorded snapshot verification', () => {
-	it('verifies a real 2.4.1 multisignature over a snapshot that binds a depositTxId', () => {
-		const frame = recorded241('withDeposit');
+describe('Hydra 2.5.0 recorded snapshot verification', () => {
+	it('verifies a real 2.5.0 multisignature over snapshot 1 (empty utxo, pending deposit + depositTxId)', () => {
+		const frame = recorded250('withDeposit');
 		expect(frame.snapshot.depositTxId).toMatch(/^[0-9a-f]{64}$/);
+		expect(frame.snapshot.accumulator).not.toBe(frame.snapshot.appliedAccumulator);
 		expect(Object.keys(frame.snapshot.utxoToCommit ?? {})).toHaveLength(1);
-		const verified = verifyHydraSnapshot(frame, RECORDED_241.partyKeys);
+		const verified = verifyHydraSnapshot(frame, RECORDED_250.partyKeys);
 		expect(verified.number).toBe(1);
 		expect(verified.committedOutputs.size).toBe(1);
 	});
 
-	it('verifies a real 2.4.1 multisignature over a snapshot with no deposit (the outer sha256 still applies)', () => {
-		const frame = recorded241('withoutDeposit');
-		expect(frame.snapshot.depositTxId ?? null).toBeNull();
-		const verified = verifyHydraSnapshot(frame, RECORDED_241.partyKeys);
+	it('verifies a real 2.5.0 multisignature over snapshot 2 (non-empty utxo + smart wallet with inline datum pending in utxoToCommit)', () => {
+		const frame = recorded250('withWalletDeposit');
+		expect(frame.snapshot.depositTxId).toMatch(/^[0-9a-f]{64}$/);
+		expect(frame.snapshot.accumulator).not.toBe(frame.snapshot.appliedAccumulator);
+		const verified = verifyHydraSnapshot(frame, RECORDED_250.partyKeys);
 		expect(verified.number).toBe(2);
 		expect(verified.outputs.size).toBe(2);
+		expect(verified.committedOutputs.size).toBe(1);
 	});
 
-	it('verifies a real 2.4.1 multisignature over a snapshot that declares a decommit', () => {
-		const verified = verifyHydraSnapshot(recorded241('withDecommit'), RECORDED_241.partyKeys);
-		expect(verified.decommitOutputs.size).toBe(1);
+	it('verifies a 2.5.0 snapshot with no pending commit or decommit and with a pending decommit', () => {
+		const kept = output({ lovelace: 5_000_000 });
+		const leaving = output({ lovelace: 2_000_000 });
+		const keptSer = serializeHydraSnapshotOutput(kept);
+		const leavingSer = serializeHydraSnapshotOutput(leaving);
+
+		const plain = selfSign({
+			headId: HEAD_ID,
+			signatures: { multiSignature: [] },
+			snapshot: {
+				headId: HEAD_ID,
+				version: 1,
+				number: 2,
+				accumulator: computeHydraAccumulatorHash([keptSer]),
+				appliedAccumulator: computeHydraAccumulatorHash([keptSer]),
+				confirmed: [],
+				utxo: { [`${'11'.repeat(32)}#0`]: kept },
+				utxoToCommit: null,
+				utxoToDecommit: null,
+			},
+		});
+		expect(verifyHydraSnapshot(plain, SELF_SIGNED_KEYS).outputs.size).toBe(1);
+
+		const withDecommit = selfSign({
+			headId: HEAD_ID,
+			signatures: { multiSignature: [] },
+			snapshot: {
+				headId: HEAD_ID,
+				version: 1,
+				number: 3,
+				accumulator: computeHydraAccumulatorHash([keptSer, leavingSer]),
+				appliedAccumulator: computeHydraAccumulatorHash([keptSer]),
+				confirmed: [],
+				utxo: { [`${'11'.repeat(32)}#0`]: kept },
+				utxoToCommit: null,
+				utxoToDecommit: { [`${'22'.repeat(32)}#0`]: leaving },
+			},
+		});
+		expect(verifyHydraSnapshot(withDecommit, SELF_SIGNED_KEYS).decommitOutputs.size).toBe(1);
 	});
 
-	it('fails closed for accumulator, state, signature, and party-order changes', () => {
-		const keys = RECORDED_241.partyKeys;
+	it('fails closed for accumulator, appliedAccumulator, state, signature, and party-order changes', () => {
+		const keys = RECORDED_250.partyKeys;
 
-		const badAccumulator = recorded241('withDeposit');
+		const badAccumulator = recorded250('withDeposit');
 		badAccumulator.snapshot.accumulator = '00'.repeat(32);
 		expect(() => verifyHydraSnapshot(badAccumulator, keys)).toThrow(/signature/);
 
-		const badCommit = recorded241('withDeposit');
+		const badAppliedAccumulator = recorded250('withDeposit');
+		badAppliedAccumulator.snapshot.appliedAccumulator = '00'.repeat(32);
+		expect(() => verifyHydraSnapshot(badAppliedAccumulator, keys)).toThrow(/signature/);
+
+		const badCommit = recorded250('withDeposit');
 		const committed = Object.values(badCommit.snapshot.utxoToCommit ?? {})[0]!;
 		committed.value.lovelace = Number(committed.value.lovelace) + 1;
 		expect(() => verifyHydraSnapshot(badCommit, keys)).toThrow(/signature/);
 
-		const badDepositTxId = recorded241('withDeposit');
+		const badDepositTxId = recorded250('withDeposit');
 		badDepositTxId.snapshot.depositTxId = 'ff'.repeat(32);
 		expect(() => verifyHydraSnapshot(badDepositTxId, keys)).toThrow(/signature/);
 
-		const badSettledState = recorded241('withoutDeposit');
+		const badSettledState = recorded250('withWalletDeposit');
 		badSettledState.snapshot.utxo[`${'33'.repeat(32)}#0`] = output({ lovelace: 5_000_000 });
 		expect(() => verifyHydraSnapshot(badSettledState, keys)).toThrow(/accumulator/);
 
-		const badSignature = recorded241('withDeposit');
+		const badSignature = recorded250('withDeposit');
 		badSignature.signatures.multiSignature[0] = '00'.repeat(64);
 		expect(() => verifyHydraSnapshot(badSignature, keys)).toThrow(/signature/);
 
-		expect(() => verifyHydraSnapshot(recorded241('withDeposit'), [...keys].reverse())).toThrow(/signature/);
+		expect(() => verifyHydraSnapshot(recorded250('withDeposit'), [...keys].reverse())).toThrow(/signature/);
 	});
 });
 
@@ -986,7 +1031,8 @@ describe('hydraSnapshotSignableBytes (Hydra 2.4 commit slot)', () => {
 			headId: '11'.repeat(16),
 			version: 1,
 			number: 2,
-			accumulator: '22'.repeat(48),
+			accumulator: '22'.repeat(32),
+			appliedAccumulator: '33'.repeat(32),
 			confirmed: [],
 			utxo: {},
 			utxoToCommit: null,

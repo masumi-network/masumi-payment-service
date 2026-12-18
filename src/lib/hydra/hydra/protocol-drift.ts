@@ -29,6 +29,8 @@
  */
 export const MODELLED_SNAPSHOT_FIELDS: ReadonlySet<string> = new Set([
 	'accumulator',
+	// Hydra 2.4.2+ (GHSA-f825-9gwc-h5xq): signed KZG commitment to utxo ∪ utxoToCommit.
+	'appliedAccumulator',
 	'confirmed',
 	// Hydra 2.4: the on-chain deposit `utxoToCommit` came from. The transition
 	// check's handling of it is enumerated in transition-shapes.spec.ts, and
@@ -127,7 +129,7 @@ export function detectSnapshotDrift(message: unknown): ProtocolDrift[] {
 		}
 	}
 	// Deduped across every output and partition: one added field would otherwise
-	// be named once per UTxO, and a snapshot carries up to 4095 of them.
+	// be named once per UTxO, and a snapshot carries up to 32767 of them.
 	if (outputFields.size > 0) drift.push({ location: 'output', fields: [...outputFields].sort() });
 
 	return drift;

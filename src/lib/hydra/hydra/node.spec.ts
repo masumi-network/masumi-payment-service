@@ -223,6 +223,9 @@ function signedSnapshotFrame(options: {
 	confirmed: ReturnType<typeof makeSpendingHydraTransaction>[];
 	timestamp?: string;
 }) {
+	const acc = computeHydraAccumulatorHash(
+		Object.values(options.utxo).map((output) => serializeHydraSnapshotOutput(output)),
+	);
 	const frame: HydraSnapshotVerificationFrame & {
 		tag: 'SnapshotConfirmed';
 		seq: number;
@@ -237,9 +240,8 @@ function signedSnapshotFrame(options: {
 			headId: HEAD_ID_A,
 			version: 0,
 			number: options.number,
-			accumulator: computeHydraAccumulatorHash(
-				Object.values(options.utxo).map((output) => serializeHydraSnapshotOutput(output)),
-			),
+			accumulator: acc,
+			appliedAccumulator: acc,
 			confirmed: options.confirmed,
 			utxo: options.utxo,
 			utxoToCommit: null,
@@ -3263,7 +3265,7 @@ describe('HydraNode', () => {
 			const node = new HydraNode({ httpUrl: 'http://localhost:4001' });
 			mockFetch.mockResolvedValue({
 				ok: true,
-				text: async () => 'x'.repeat(4 * 1024 * 1024 + 1),
+				text: async () => 'x'.repeat(16 * 1024 * 1024 + 1),
 			} as unknown as Response);
 
 			await expect(node.get('/oversized')).rejects.toThrow('exceeded its byte limit');

@@ -40553,7 +40553,7 @@
                                             "pattern": "^[0-9a-fA-F]{64}#\\d{1,10}$"
                                         },
                                         "minItems": 1,
-                                        "maxItems": 4095,
+                                        "maxItems": 32767,
                                         "description": "In-head references (txHash#index) of the outputs to fan out in this step"
                                     },
                                     "replaceInProgressSelection": {

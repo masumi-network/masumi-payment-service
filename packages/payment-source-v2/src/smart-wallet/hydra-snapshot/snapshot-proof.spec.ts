@@ -19,17 +19,16 @@ import {
 import fixture from './__fixtures__/preprod-snapshot.json';
 import pendingFixture from './__fixtures__/preprod-snapshot-pending-commit.json';
 
-// Real confirmed snapshots from a preprod head (hydra-node 2.4.1), signed by both parties.
-// Snapshot 10: the guarded wallet is leaving the head (`utxoToDecommit`).
-// Snapshot 12: the wallet was deposited again and is still only in `utxoToCommit`.
-const HEAD_ID = '141b98198372df5b674a159c26ef5e157b5d590e5b661502c99e0478';
+// Real confirmed snapshots from a preprod head (hydra-node 2.5.0), signed by both parties.
+// Snapshot 1: collateral UTxO pending in `utxoToCommit`.
+// Snapshot 2: collateral UTxO in `utxo` and the guarded wallet pending in `utxoToCommit`.
+const HEAD_ID = '383ff3b81fbd8c4565a3267293f504930cf91442818a48c532902729';
 const PARTY_KEYS = fixture.partyKeysFromL1OpenDatum;
 const STATE_TOKEN_UNIT =
-	'98e2d2cf925964efa78edb7af0978d49db3f81e58c5d6b1c66673836' +
-	'cb02c3c8aa1e19b6a986b95465ce3b18b47929e440a3a50bccf67c3fe54c6d9b';
-const ESCROW_REF = '07a2a64855430fc96da3b2b40265fb393ffd4e601d23d030c7c7cb792029b9c0#1';
-const DECOMMITTED_WALLET_REF = '1ff0ae1bb9621cf02aebaad73f26c094f0364a5845266aaca971c137deda2d70#0';
-const DEPOSITED_WALLET_REF = '7659f93523613feeeedd8007dd14fef61e651f92b606cb464a028f5e5a1616c4#1';
+	'7b72a623ac740f8bd97e4a80465cf3c6ef6f51f1c77cbf2b3b13346d' +
+	'0ff330df75ce3f17b24e29a715d442df55efdfd8c3d21317ec064544afadbe7a';
+const ESCROW_REF = '3c8d8385e57618ddaa1fe70b9758776281f58c9872872cf663cf9e47c5c7a4a6#0';
+const DEPOSITED_WALLET_REF = '3305b21143c92221670a6593e8896a3aa832177e5ba1195167e05a02dd195762#0';
 
 type RawConfirmed = { snapshot: { utxo: Record<string, Record<string, unknown>> } };
 const rawPending = () => structuredClone(pendingFixture.confirmedSnapshot) as unknown as RawConfirmed;
@@ -46,12 +45,12 @@ const check = (
 	});
 
 describe('verifyHydraSnapshotProof on preprod snapshots', () => {
-	it('accepts the wallet output with a witness against the real signed accumulator', () => {
+	it('accepts the wallet output with a witness against the real signed appliedAccumulator', () => {
 		const output = check(pending());
 		expect(output.address).toBe(
-			'addr_test1zzvw95k0jfvkfma83mdh4uyh34yak0upukx966cuvennsd3ylyqmd4rq6dt35f8a9l9hugzc9ux5lmcm9s7umqzk8qaq2dgjdy',
+			'addr_test1zpah9f3r436qlz7e0e9gq3ju70rw7m6378rhe0et8vfngmdq5cxu3hhf0hmv2x524vke4e44r4ht4we0tf4tmez2zj4s2saa8h',
 		);
-		expect(output.value.lovelace).toBe('85000000');
+		expect(output.value.lovelace).toBe('25000000');
 	});
 
 	it('sends the head as two points, not as its UTxO set', () => {
@@ -102,9 +101,15 @@ describe('verifyHydraSnapshotProof on preprod snapshots', () => {
 	});
 
 	it('does not build a proof for a wallet that is only on its way out of the head', () => {
-		expect(() => toHydraSnapshotProof(structuredClone(fixture.confirmedSnapshot), DECOMMITTED_WALLET_REF)).toThrow(
-			'does not hold the guarded wallet',
-		);
+		const decommitting = rawPending() as unknown as {
+			snapshot: {
+				utxoToCommit: Record<string, unknown> | null;
+				utxoToDecommit: Record<string, unknown> | null;
+			};
+		};
+		decommitting.snapshot.utxoToDecommit = decommitting.snapshot.utxoToCommit;
+		decommitting.snapshot.utxoToCommit = null;
+		expect(() => toHydraSnapshotProof(decommitting, DEPOSITED_WALLET_REF)).toThrow('does not hold the guarded wallet');
 	});
 
 	it('refuses a state token unit with no asset name', () => {
@@ -129,15 +134,21 @@ describe('verifyHydraSnapshotProof on locally signed snapshots', () => {
 	const policy = STATE_TOKEN_UNIT.slice(0, 56);
 	const name = STATE_TOKEN_UNIT.slice(56);
 
-	/** Sign a snapshot over `utxo` and `utxoToDecommit`, with a witness for `member`. */
+	/** Sign a 2.5.0 snapshot over `utxo` and `utxoToDecommit`, with a witness for `member`. */
 	const signed = (utxo: SnapshotUTxO, member: SnapshotTxOut, utxoToDecommit: SnapshotUTxO | null = null) => {
-		const outputs = [...Object.values(utxo), ...Object.values(utxoToDecommit ?? {})].map(serializeSnapshotTxOut);
-		const { commitment, witness } = computeHydraMembershipWitness(outputs, serializeSnapshotTxOut(member));
+		const preAppliedOutputs = [...Object.values(utxo), ...Object.values(utxoToDecommit ?? {})].map(
+			serializeSnapshotTxOut,
+		);
+		const appliedOutputs = Object.values(utxo).map(serializeSnapshotTxOut);
+		const memberSer = serializeSnapshotTxOut(member);
+		const witnessPool = appliedOutputs.includes(memberSer) ? appliedOutputs : preAppliedOutputs;
+		const { commitment, witness } = computeHydraMembershipWitness(witnessPool, memberSer);
 		const header = {
 			headId: HEAD_ID,
 			version: 1,
 			number: 3,
-			accumulator: computeHydraAccumulatorHash(outputs),
+			accumulator: computeHydraAccumulatorHash(preAppliedOutputs),
+			appliedAccumulator: computeHydraAccumulatorHash(appliedOutputs),
 			utxoToCommit: null,
 			utxoToDecommit,
 			depositTxId: null,

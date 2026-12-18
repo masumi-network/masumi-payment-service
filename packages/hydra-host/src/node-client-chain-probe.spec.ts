@@ -3,7 +3,7 @@ import { createServer, type IncomingMessage, type Server } from 'node:http';
 import WebSocket, { WebSocketServer } from 'ws';
 import { NodeClient } from './node-client.js';
 
-const OVERSIZED_GREETING_BYTES = 4 * 1024 * 1024 + 1;
+const OVERSIZED_GREETING_BYTES = 16 * 1024 * 1024 + 1;
 const GREETING = { tag: 'Greetings', chainSyncedStatus: 'InSync', currentSlot: 123 };
 const servers: Array<{ http: Server; websocket: WebSocketServer }> = [];
 const sockets: WebSocket[] = [];

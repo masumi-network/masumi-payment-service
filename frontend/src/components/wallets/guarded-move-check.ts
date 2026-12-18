@@ -25,8 +25,8 @@ import {
  * one-output, exact-value rule keeps them out of a withdraw.
  */
 
-/** The hydra 2.4.x deposit validator. The service pins the same hash (`HYDRA_DEPOSIT_SCRIPT_HASH`). */
-const HYDRA_DEPOSIT_SCRIPT_HASH = 'eafae2c32f99ab347c7bb15961e0e84c74305f9088c1a7b8abf88e7f';
+/** The hydra 2.5.0 deposit validator. The service pins the same hash (`HYDRA_DEPOSIT_SCRIPT_HASH`). */
+const HYDRA_DEPOSIT_SCRIPT_HASH = '85653fecc2d185c67b90ad223021df0c5c170f20b91628c09e42be83';
 /**
  * hydra-node sets the deposit deadline 3 deposit periods ahead (preprod: 881 s
  * after the block for a 300 s period). Recovery waits for it, so a far deadline
