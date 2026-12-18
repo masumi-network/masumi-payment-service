@@ -9,6 +9,7 @@ export type HydraInputReference = {
 
 export type HydraSpendEvidence = HydraInputReference & {
 	redeemerVersion: number;
+	disputeRedeemer?: string;
 };
 
 export type HydraOutputEvidence = {
@@ -257,7 +258,11 @@ export function parseHydraTransactionEvidence(cborHex: string): HydraTransaction
 					constructor?: unknown;
 				};
 				if (typeof decoded.constructor !== 'number') continue;
-				spends.push({ ...input, redeemerVersion: decoded.constructor });
+				spends.push({
+					...input,
+					redeemerVersion: decoded.constructor,
+					...(decoded.constructor === 4 ? { disputeRedeemer: redeemer.data().to_hex() } : {}),
+				});
 			}
 		}
 

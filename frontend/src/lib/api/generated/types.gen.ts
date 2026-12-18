@@ -4412,6 +4412,528 @@ export type PostWalletLowBalanceResponses = {
 
 export type PostWalletLowBalanceResponse = PostWalletLowBalanceResponses[keyof PostWalletLowBalanceResponses];
 
+export type PostDisputeDisclosureRequestData = {
+    body: {
+        network: 'Preprod' | 'Mainnet';
+        blockchainIdentifier: string;
+    };
+    path?: never;
+    query?: never;
+    url: '/dispute-disclosure/request';
+};
+
+export type PostDisputeDisclosureRequestErrors = {
+    /**
+     * Insufficient permission
+     */
+    403: unknown;
+    /**
+     * No matching request in scope
+     */
+    404: unknown;
+    /**
+     * Dispute not ready, stale reference or invalid decision
+     */
+    409: unknown;
+    /**
+     * Admin dashboard unavailable
+     */
+    502: unknown;
+};
+
+export type PostDisputeDisclosureRequestResponses = {
+    /**
+     * Dispute response
+     */
+    200: {
+        status: 'success';
+        data: {
+            evidenceDueAt: string | null;
+            evidenceReceivedAt: string | null;
+            decision: {
+                ownRef: {
+                    txHash: string;
+                    outputIndex: number;
+                };
+                buyerValue: Array<{
+                    unit: string;
+                    amount: string;
+                }>;
+                sellerValue: Array<{
+                    unit: string;
+                    amount: string;
+                }>;
+                adminSignatures: Array<{
+                    verificationKey: string;
+                    protectedHeaders: string;
+                    signature: string;
+                }>;
+                pinnedResultHash: string;
+                intentHash: string;
+            } | null;
+            status: 'disputed';
+        } | {
+            status: 'settled';
+            resolvedTxHash: string;
+            buyerValue: Array<{
+                unit: string;
+                amount: string;
+            }>;
+            sellerValue: Array<{
+                unit: string;
+                amount: string;
+            }>;
+        };
+    };
+};
+
+export type PostDisputeDisclosureRequestResponse = PostDisputeDisclosureRequestResponses[keyof PostDisputeDisclosureRequestResponses];
+
+export type PostDisputeDisclosureDecisionData = {
+    body: {
+        network: 'Preprod' | 'Mainnet';
+        blockchainIdentifier: string;
+        party: 'buyer' | 'seller';
+    };
+    path?: never;
+    query?: never;
+    url: '/dispute-disclosure/decision';
+};
+
+export type PostDisputeDisclosureDecisionErrors = {
+    /**
+     * Insufficient permission
+     */
+    403: unknown;
+    /**
+     * No matching request in scope
+     */
+    404: unknown;
+    /**
+     * Dispute not ready, stale reference or invalid decision
+     */
+    409: unknown;
+    /**
+     * Admin dashboard unavailable
+     */
+    502: unknown;
+};
+
+export type PostDisputeDisclosureDecisionResponses = {
+    /**
+     * Dispute response
+     */
+    200: {
+        status: 'success';
+        data: {
+            evidenceDueAt: string | null;
+            evidenceReceivedAt: string | null;
+            decision: {
+                ownRef: {
+                    txHash: string;
+                    outputIndex: number;
+                };
+                buyerValue: Array<{
+                    unit: string;
+                    amount: string;
+                }>;
+                sellerValue: Array<{
+                    unit: string;
+                    amount: string;
+                }>;
+                adminSignatures: Array<{
+                    verificationKey: string;
+                    protectedHeaders: string;
+                    signature: string;
+                }>;
+                pinnedResultHash: string;
+                intentHash: string;
+            } | null;
+            status: 'disputed';
+        } | {
+            status: 'settled';
+            resolvedTxHash: string;
+            buyerValue: Array<{
+                unit: string;
+                amount: string;
+            }>;
+            sellerValue: Array<{
+                unit: string;
+                amount: string;
+            }>;
+        };
+    };
+};
+
+export type PostDisputeDisclosureDecisionResponse = PostDisputeDisclosureDecisionResponses[keyof PostDisputeDisclosureDecisionResponses];
+
+export type PostDisputeDisclosureRelayData = {
+    body: {
+        network: 'Preprod' | 'Mainnet';
+        blockchainIdentifier: string;
+        party: 'buyer' | 'seller';
+        decision: {
+            ownRef: {
+                txHash: string;
+                outputIndex: number;
+            };
+            buyerValue: Array<{
+                unit: string;
+                amount: string;
+            }>;
+            sellerValue: Array<{
+                unit: string;
+                amount: string;
+            }>;
+            adminSignatures: Array<{
+                verificationKey: string;
+                protectedHeaders: string;
+                signature: string;
+            }>;
+            pinnedResultHash: string;
+            intentHash: string;
+        };
+    };
+    path?: never;
+    query?: never;
+    url: '/dispute-disclosure/relay';
+};
+
+export type PostDisputeDisclosureRelayErrors = {
+    /**
+     * Insufficient permission
+     */
+    403: unknown;
+    /**
+     * No matching request in scope
+     */
+    404: unknown;
+    /**
+     * Dispute not ready, stale reference or invalid decision
+     */
+    409: unknown;
+    /**
+     * Admin dashboard unavailable
+     */
+    502: unknown;
+};
+
+export type PostDisputeDisclosureRelayResponses = {
+    /**
+     * Dispute response
+     */
+    200: {
+        status: 'success';
+        data: {
+            txHash: string;
+        };
+    };
+};
+
+export type PostDisputeDisclosureRelayResponse = PostDisputeDisclosureRelayResponses[keyof PostDisputeDisclosureRelayResponses];
+
+export type PostDisputeDisclosureObservationData = {
+    body: {
+        network: 'Preprod' | 'Mainnet';
+        blockchainIdentifier: string;
+        smartContractAddress: string;
+        headIdentifier: string;
+    };
+    path?: never;
+    query?: never;
+    url: '/dispute-disclosure/observation';
+};
+
+export type PostDisputeDisclosureObservationErrors = {
+    /**
+     * Insufficient permission
+     */
+    403: unknown;
+    /**
+     * No matching request in scope
+     */
+    404: unknown;
+    /**
+     * Dispute not ready, stale reference or invalid decision
+     */
+    409: unknown;
+    /**
+     * Admin dashboard unavailable
+     */
+    502: unknown;
+};
+
+export type PostDisputeDisclosureObservationResponses = {
+    /**
+     * Dispute response
+     */
+    200: {
+        status: 'success';
+        data: {
+            txHash: string;
+            outputIndex: number;
+            address: string;
+            inlineDatum: string;
+            amount: Array<{
+                unit: string;
+                quantity: string;
+            }>;
+        } | {
+            resolvedTxHash: string;
+        } | {
+            fanoutTxHash: string;
+            inputHash: string;
+            resultHash: string;
+        };
+    };
+};
+
+export type PostDisputeDisclosureObservationResponse = PostDisputeDisclosureObservationResponses[keyof PostDisputeDisclosureObservationResponses];
+
+export type PostSignatureGetDataData = {
+    body?: {
+        /**
+         * Cryptographic signature from the admin wallet
+         */
+        signature: string;
+        /**
+         * Public key used to create the signature
+         */
+        key: string;
+        /**
+         * Cardano address of the admin wallet signing the request
+         */
+        walletAddress: string;
+        /**
+         * Unix timestamp (in milliseconds) until which this signature is valid
+         */
+        validUntil: number;
+        /**
+         * The blockchain identifier for which data may be disclosed
+         */
+        blockchainIdentifier: string;
+        /**
+         * CIP-8 payload action for disclosure authorization
+         */
+        action: 'RevealData' | 'reveal_data';
+    };
+    path?: never;
+    query?: never;
+    url: '/signature/get-data';
+};
+
+export type PostSignatureGetDataErrors = {
+    /**
+     * Forbidden (network not allowed)
+     */
+    403: unknown;
+    /**
+     * Disputed request not found, or no V2 payment/purchase row exists for stored disclosure
+     */
+    404: unknown;
+};
+
+export type PostSignatureGetDataResponses = {
+    /**
+     * Dispute disclosure payloads
+     */
+    200: {
+        status: 'success';
+        data: {
+            /**
+             * Whether the admin signature is valid
+             */
+            isValid: boolean;
+            /**
+             * True when this signature was already used outside its validity window
+             */
+            replayRejected?: boolean;
+            /**
+             * True when the admin signature verified but disclosure was not returned
+             */
+            signatureValid?: boolean;
+            /**
+             * True when stored ciphertext could not be decrypted (signature may still be valid)
+             */
+            decryptFailed?: boolean;
+            /**
+             * Expected SHA-256 hex hash of the input payload
+             */
+            inputHash: string;
+            /**
+             * Expected SHA-256 hex hash of the result payload, if any
+             */
+            resultHash: string | null;
+            /**
+             * Decrypted input payload when stored and signature is valid
+             */
+            inputData: string | null;
+            /**
+             * Decrypted result payload when stored and signature is valid
+             */
+            resultData: string | null;
+        };
+    };
+};
+
+export type PostSignatureGetDataResponse = PostSignatureGetDataResponses[keyof PostSignatureGetDataResponses];
+
+export type PostDisputeDisclosureSellerData = {
+    body: {
+        network: 'Preprod' | 'Mainnet';
+        blockchainIdentifier: string;
+        /**
+         * Opt in to encrypted local storage and automatic delivery to the configured admin dashboard only on a confirmed V2 dispute.
+         */
+        disputeEvidence: {
+            /**
+             * Original input string hashed for this payment
+             */
+            inputData: string;
+            /**
+             * Original output string hashed for this result
+             */
+            resultData: string;
+        };
+    };
+    path?: never;
+    query?: never;
+    url: '/dispute-disclosure/seller';
+};
+
+export type PostDisputeDisclosureSellerErrors = {
+    /**
+     * Unsupported payment or hash mismatch
+     */
+    400: unknown;
+    /**
+     * Forbidden
+     */
+    403: unknown;
+    /**
+     * Seller payment with a submitted result not found
+     */
+    404: unknown;
+    /**
+     * No configured destination for this contract
+     */
+    409: unknown;
+};
+
+export type PostDisputeDisclosureSellerResponses = {
+    /**
+     * Evidence staged
+     */
+    200: {
+        status: 'success';
+        data: {
+            stored: true;
+        };
+    };
+};
+
+export type PostDisputeDisclosureSellerResponse = PostDisputeDisclosureSellerResponses[keyof PostDisputeDisclosureSellerResponses];
+
+export type PostDisputeDisclosureInputDataData = {
+    body?: {
+        network: 'Preprod' | 'Mainnet';
+        blockchainIdentifier: string;
+        /**
+         * Raw UTF-8 input string; must SHA-256 hash to inputHash on chain
+         */
+        inputData: string;
+    };
+    path?: never;
+    query?: never;
+    url: '/dispute-disclosure/input-data';
+};
+
+export type PostDisputeDisclosureInputDataErrors = {
+    /**
+     * Hash mismatch or invalid payload
+     */
+    400: unknown;
+    /**
+     * Forbidden (network not allowed or not authorized)
+     */
+    403: unknown;
+    /**
+     * Disputed V2 request not found
+     */
+    404: unknown;
+    /**
+     * Disclosure already stored or dispute no longer Disputed
+     */
+    409: unknown;
+};
+
+export type PostDisputeDisclosureInputDataResponses = {
+    /**
+     * Input stored
+     */
+    200: {
+        status: 'success';
+        data: {
+            blockchainIdentifier: string;
+            stored: true;
+        };
+    };
+};
+
+export type PostDisputeDisclosureInputDataResponse = PostDisputeDisclosureInputDataResponses[keyof PostDisputeDisclosureInputDataResponses];
+
+export type PostDisputeDisclosureResultDataData = {
+    body?: {
+        network: 'Preprod' | 'Mainnet';
+        blockchainIdentifier: string;
+        /**
+         * Raw UTF-8 result string; must SHA-256 hash to resultHash on chain
+         */
+        resultData: string;
+    };
+    path?: never;
+    query?: never;
+    url: '/dispute-disclosure/result-data';
+};
+
+export type PostDisputeDisclosureResultDataErrors = {
+    /**
+     * Hash mismatch or invalid payload
+     */
+    400: unknown;
+    /**
+     * Forbidden (network not allowed or not authorized)
+     */
+    403: unknown;
+    /**
+     * Disputed V2 request not found
+     */
+    404: unknown;
+    /**
+     * Disclosure already stored or dispute no longer Disputed
+     */
+    409: unknown;
+    /**
+     * Seller hot wallet not configured
+     */
+    503: unknown;
+};
+
+export type PostDisputeDisclosureResultDataResponses = {
+    /**
+     * Result stored
+     */
+    200: {
+        status: 'success';
+        data: {
+            blockchainIdentifier: string;
+            stored: true;
+        };
+    };
+};
+
+export type PostDisputeDisclosureResultDataResponse = PostDisputeDisclosureResultDataResponses[keyof PostDisputeDisclosureResultDataResponses];
+
 export type PostSignatureVerifyRevealDataData = {
     body?: {
         /**
@@ -6108,6 +6630,19 @@ export type PostPaymentSubmitResultData = {
          * The network the payment was received on
          */
         network: 'Preprod' | 'Mainnet';
+        /**
+         * Opt in to encrypted local storage and automatic delivery to the configured admin dashboard only on a confirmed V2 dispute.
+         */
+        disputeEvidence?: {
+            /**
+             * Original input string hashed for this payment
+             */
+            inputData: string;
+            /**
+             * Original output string hashed for this result
+             */
+            resultData: string;
+        };
         /**
          * The hash of the AI agent result to be submitted, should be sha256 hash of the result, therefore needs to be in hex string format
          */

@@ -17,6 +17,8 @@ import {
 } from '@/services/wallets';
 import { webhookQueueService } from '@/services/webhooks';
 import { runX402LowBalanceMonitoringCycle } from '@/services/x402/low-balance-monitor';
+import { deliverDisputeEvidence } from '@/services/dispute-disclosure/delivery';
+import { pruneExpiredRevealSignatureUsage } from '@/utils/signature/reveal-data-replay-cache';
 import { runX402OutboundSettlementCycle } from '@/services/x402/outbound-settlement-monitor';
 import type { JobDefinition } from '@/services/shared';
 import { checkHydraTransactions } from '@/services/hydra-tx-handler';
@@ -57,6 +59,12 @@ const HYDRA_CONTEST_WATCH_INTERVAL_MS = 60_000;
 const HYDRA_HOST_PAUSE_CYCLE_INTERVAL_MS = 30_000;
 
 export const scheduledJobs: JobDefinition[] = [
+	{
+		initialDelayMs: 30000,
+		intervalMs: 60_000,
+		startMessage: 'Checking for seller dispute evidence',
+		run: deliverDisputeEvidence,
+	},
 	{
 		initialDelayMs: 750,
 		intervalMs: CONFIG.BATCH_PAYMENT_INTERVAL * 1000,
@@ -570,6 +578,15 @@ export const scheduledJobs: JobDefinition[] = [
 		startMessage: 'Starting webhook cleanup',
 		finishMessage: 'Finished webhook cleanup',
 		run: () => webhookQueueService.cleanupOldDeliveries(),
+	},
+	{
+		initialDelayMs: 125000,
+		intervalMs: 24 * 60 * 60 * 1000,
+		startMessage: 'Starting reveal signature usage cleanup',
+		finishMessage: 'Finished reveal signature usage cleanup',
+		run: async () => {
+			await pruneExpiredRevealSignatureUsage();
+		},
 	},
 	{
 		initialDelayMs: 52000,

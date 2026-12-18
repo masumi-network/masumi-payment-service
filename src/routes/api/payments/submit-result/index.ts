@@ -9,10 +9,12 @@ import { paymentResponseSchema } from '@/routes/api/payments';
 import { decodeBlockchainIdentifier } from '@masumi/payment-core/blockchain-identifier';
 import { lovelaceToAdaNumberSafe } from '@/utils/lovelace';
 import { transformPaymentGetAmounts, transformPaymentGetTimestamps } from '@/utils/shared/transformers';
+import { prepareSellerEvidence, sellerEvidenceSchema } from '@/services/dispute-disclosure/seller-evidence';
 import { assertWalletInScope } from '@/utils/shared/wallet-scope';
 
 export const submitPaymentResultSchemaInput = z.object({
 	network: z.nativeEnum(Network).describe('The network the payment was received on'),
+	disputeEvidence: sellerEvidenceSchema.optional(),
 	submitResultHash: z
 		.string()
 		.length(64)
@@ -36,6 +38,7 @@ export const submitPaymentResultEndpointPost = payAuthenticatedEndpointFactory.b
 		await checkIsAllowedNetworkOrThrowUnauthorized(ctx.networkLimit, input.network);
 
 		const payment = await prisma.paymentRequest.findUnique({
+			include: { PaymentSource: { select: { network: true, paymentSourceType: true, smartContractAddress: true } } },
 			where: {
 				onChainState: {
 					in: [OnChainState.RefundRequested, OnChainState.Disputed, OnChainState.FundsLocked],
@@ -67,6 +70,9 @@ export const submitPaymentResultEndpointPost = payAuthenticatedEndpointFactory.b
 			throw createHttpError(403, 'You are not authorized to submit results for this payment');
 		}
 
+		const evidence =
+			input.disputeEvidence && prepareSellerEvidence(payment, input.submitResultHash, input.disputeEvidence);
+
 		// Optimistic-lock guard via nextActionId: two concurrent submit-result
 		// calls would otherwise both pass the WaitingForExternalAction check
 		// (lines 43-47), both connect the same previous action, and both
@@ -80,6 +86,17 @@ export const submitPaymentResultEndpointPost = payAuthenticatedEndpointFactory.b
 			result = await prisma.paymentRequest.update({
 				where: { id: payment.id, nextActionId: payment.nextActionId },
 				data: {
+					SellerDisputeEvidence: evidence
+						? {
+								upsert: {
+									where: {
+										paymentRequestId_resultHash: { paymentRequestId: payment.id, resultHash: evidence.resultHash },
+									},
+									create: evidence,
+									update: { encryptedData: evidence.encryptedData, nextAttemptAt: new Date(), attempts: 0 },
+								},
+							}
+						: undefined,
 					ActionHistory: {
 						connect: {
 							id: payment.nextActionId,
