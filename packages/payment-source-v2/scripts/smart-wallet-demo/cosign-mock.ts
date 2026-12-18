@@ -255,9 +255,13 @@ td.hash code{display:inline-block;max-width:18ch;overflow:hidden;text-overflow:e
 
 function sameSecret(presented: string | undefined, expected: string): boolean {
 	if (presented == null) return false;
-	const a = createHash('sha256').update(presented).digest();
-	const b = createHash('sha256').update(`Bearer ${expected}`).digest();
-	return timingSafeEqual(a, b);
+	const presentedBuf = Buffer.from(presented, 'utf8');
+	const expectedBuf = Buffer.from(`Bearer ${expected}`, 'utf8');
+	if (presentedBuf.length !== expectedBuf.length) {
+		timingSafeEqual(expectedBuf, expectedBuf);
+		return false;
+	}
+	return timingSafeEqual(presentedBuf, expectedBuf);
 }
 
 async function readBody(request: http.IncomingMessage): Promise<string | null> {
