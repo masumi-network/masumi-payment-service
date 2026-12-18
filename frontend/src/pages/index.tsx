@@ -56,6 +56,7 @@ import { isV2PaymentSource } from '@/lib/payment-source-type';
 import { getPrimaryCardanoPricing } from '@/lib/registry-pricing';
 import { FinancialReportSection } from '@/components/dashboard/FinancialReportSection';
 import { ServiceReleaseLine } from '@/components/release/ServiceReleaseLine';
+import { HydraMigrationBanner } from '@/components/hydra/HydraMigrationBanner';
 import { Tabs } from '@/components/ui/tabs';
 import { Pagination } from '@/components/ui/pagination';
 import { useViewportRemainingHeight } from '@/lib/hooks/useViewportRemainingHeight';
@@ -239,6 +240,12 @@ export default function Overview() {
               </p>
               <ServiceReleaseLine />
             </div>
+
+            {capabilities.canAdmin && (
+              <HydraMigrationBanner
+                network={network === 'Preprod' || network === 'Mainnet' ? network : undefined}
+              />
+            )}
 
             {capabilities.canAdmin && (
               <SetupV2Banner onMigrateClick={() => setMigrateDialogOpen(true)} />

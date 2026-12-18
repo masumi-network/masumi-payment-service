@@ -1,0 +1,420 @@
+#!/usr/bin/env bash
+# In-place Hydra Host container redeploy helper.
+#
+# Preserves the existing container's mounts (/data, secrets), network mode,
+# DNS, port bindings, memory limit, stop timeout, restart policy, labels, and
+# environment variables (written via a 0600 temp --env-file so secrets never
+# appear in argv or logs). Keeps the previous container under a rollback name
+# until the new one is created and started.
+set -euo pipefail
+
+script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+
+usage() {
+	cat >&2 <<'EOF'
+usage: hydra-host-upgrade [options]
+
+Image selection (choose one):
+  --image REF                  Immutable image reference (repo@sha256:...).
+  --verify-release KEY TAG SHA Verify signed release assets with verify-release-image.
+  --manifest FILE              Local hydra-host-image.txt (with --verify-release).
+  --signature FILE             Local hydra-host-image.txt.sig (with --verify-release).
+  --allow-tag                  Allow a non-digest tag with --image (dev/testing only).
+
+Container options:
+  --container NAME             Container name (default: hydra-host).
+  --service NAME               systemd unit name (default: hydra-host).
+  --no-systemd                 Use docker stop/start directly instead of systemctl.
+  --clear-scripts-tx-ids       Drop HYDRA_HOST_SCRIPTS_TX_IDS (e.g. preprod 2.5.0).
+  --backup-dir DIR             Archive the /data bind mount while stopped before swap.
+  --no-firewall-refresh        Skip hydra-peer-firewall refresh after start.
+  --dry-run                    Inspect and print the upgrade plan without changing state.
+  -h, --help                   Show this help.
+EOF
+}
+
+container=hydra-host
+service=hydra-host
+use_systemd=true
+image=""
+allow_tag=false
+verify_key=""
+verify_tag=""
+verify_commit=""
+manifest_file=""
+signature_file=""
+clear_scripts_tx_ids=false
+backup_dir=""
+refresh_firewall=true
+dry_run=false
+image_repo="${HYDRA_HOST_IMAGE_REPO:-ghcr.io/masumi-network/masumi-payment-service-hydra-host}"
+github_repo="${HYDRA_HOST_GITHUB_REPO:-masumi-network/masumi-payment-service}"
+
+while [[ $# -gt 0 ]]; do
+	case "$1" in
+		--image)
+			image=${2:?--image requires a value}
+			shift 2
+			;;
+		--verify-release)
+			verify_key=${2:?--verify-release requires PUBLIC_KEY TAG COMMIT}
+			verify_tag=${3:?--verify-release requires PUBLIC_KEY TAG COMMIT}
+			verify_commit=${4:?--verify-release requires PUBLIC_KEY TAG COMMIT}
+			shift 4
+			;;
+		--manifest)
+			manifest_file=${2:?--manifest requires a file}
+			shift 2
+			;;
+		--signature)
+			signature_file=${2:?--signature requires a file}
+			shift 2
+			;;
+		--allow-tag)
+			allow_tag=true
+			shift
+			;;
+		--container)
+			container=${2:?--container requires a name}
+			shift 2
+			;;
+		--service)
+			service=${2:?--service requires a unit name}
+			shift 2
+			;;
+		--no-systemd)
+			use_systemd=false
+			shift
+			;;
+		--clear-scripts-tx-ids)
+			clear_scripts_tx_ids=true
+			shift
+			;;
+		--backup-dir)
+			backup_dir=${2:?--backup-dir requires a directory}
+			shift 2
+			;;
+		--no-firewall-refresh)
+			refresh_firewall=false
+			shift
+			;;
+		--dry-run)
+			dry_run=true
+			shift
+			;;
+		-h|--help)
+			usage
+			exit 0
+			;;
+		*)
+			echo "unknown option: $1" >&2
+			usage
+			exit 2
+			;;
+	esac
+done
+
+if [[ -n "$image" && -n "$verify_key" ]]; then
+	echo 'pass either --image or --verify-release, not both' >&2
+	exit 2
+fi
+if [[ -z "$image" && -z "$verify_key" ]]; then
+	echo 'either --image or --verify-release is required' >&2
+	usage
+	exit 2
+fi
+
+if ! command -v docker >/dev/null 2>&1; then
+	echo 'docker is required on PATH' >&2
+	exit 1
+fi
+if ! command -v python3 >/dev/null 2>&1; then
+	echo 'python3 is required on PATH' >&2
+	exit 1
+fi
+
+work_dir=$(mktemp -d)
+chmod 700 "$work_dir"
+trap 'rm -rf "$work_dir"' EXIT
+
+if [[ -n "$verify_key" ]]; then
+	if [[ -z "$manifest_file" || -z "$signature_file" ]]; then
+		if ! command -v gh >/dev/null 2>&1; then
+			echo 'gh CLI is required to download release assets when --manifest/--signature are omitted' >&2
+			exit 1
+		fi
+		gh release download "$verify_tag" -R "$github_repo" \
+			-p hydra-host-image.txt -p hydra-host-image.txt.sig \
+			-D "$work_dir"
+		manifest_file="$work_dir/hydra-host-image.txt"
+		signature_file="$work_dir/hydra-host-image.txt.sig"
+	fi
+	image=$("$script_dir/verify-release-image" \
+		"$verify_key" "$manifest_file" "$signature_file" \
+		"$image_repo" "$verify_tag" "$verify_commit")
+fi
+
+if [[ "$allow_tag" != "true" && ! "$image" =~ ^[^@]+@sha256:[0-9a-f]{64}$ ]]; then
+	echo "image must be pinned by @sha256:<64 hex> digest (got: $image); pass --allow-tag for dev tags" >&2
+	exit 2
+fi
+
+inspect_json="$work_dir/inspect.json"
+if ! docker inspect "$container" > "$inspect_json"; then
+	echo "container '$container' was not found; inspect docker ps -a first" >&2
+	exit 1
+fi
+
+env_file="$work_dir/container.env"
+args_file="$work_dir/create.args"
+summary_file="$work_dir/summary.txt"
+data_source_file="$work_dir/data-source.txt"
+
+umask 077
+python3 - "$inspect_json" "$env_file" "$args_file" "$summary_file" "$data_source_file" "$clear_scripts_tx_ids" <<'PY'
+import json
+import re
+import sys
+
+inspect_path, env_path, args_path, summary_path, data_source_path, clear_scripts_raw = sys.argv[1:7]
+clear_scripts = clear_scripts_raw == "true"
+
+with open(inspect_path, "r", encoding="utf-8") as fh:
+    data = json.load(fh)
+if not isinstance(data, list) or not data:
+    raise SystemExit("docker inspect returned no container")
+
+item = data[0]
+config = item.get("Config") or {}
+host_cfg = item.get("HostConfig") or {}
+mounts = item.get("Mounts") or []
+
+# Drop image-owned runtime defaults so the new image's baked values win.
+DROP_ENV_KEYS = {
+    "PATH",
+    "NODE_VERSION",
+    "YARN_VERSION",
+    "HYDRA_VERSION",
+    "ETCD_VERSION",
+}
+if clear_scripts:
+    DROP_ENV_KEYS.add("HYDRA_HOST_SCRIPTS_TX_IDS")
+
+SECRET_KEY_RE = re.compile(r"(TOKEN|SECRET|KEY|PASSWORD|CREDENTIAL)", re.IGNORECASE)
+
+kept_env = []
+redacted_env = []
+for entry in config.get("Env") or []:
+    key, sep, val = entry.partition("=")
+    if not sep or key in DROP_ENV_KEYS:
+        continue
+    if "\n" in val or "\r" in val:
+        raise SystemExit(
+            f"environment variable {key} contains a newline and cannot be passed via --env-file; "
+            "move multiline values to a mounted secret file before upgrading"
+        )
+    kept_env.append(entry)
+    redacted_env.append(f"{key}=<redacted>" if SECRET_KEY_RE.search(key) else entry)
+
+with open(env_path, "w", encoding="utf-8") as fh:
+    for line in kept_env:
+        fh.write(line + "\n")
+
+args = []
+
+net_mode = host_cfg.get("NetworkMode")
+if net_mode and net_mode != "default":
+    args.extend(["--network", str(net_mode)])
+
+restart_policy = host_cfg.get("RestartPolicy") or {}
+restart_name = restart_policy.get("Name") or "no"
+restart_max = restart_policy.get("MaximumRetryCount") or 0
+if restart_name == "on-failure" and restart_max:
+    args.extend(["--restart", f"on-failure:{restart_max}"])
+else:
+    args.extend(["--restart", str(restart_name)])
+
+stop_timeout = config.get("StopTimeout")
+args.extend(["--stop-timeout", str(stop_timeout if isinstance(stop_timeout, int) and stop_timeout > 0 else 250)])
+
+memory = host_cfg.get("Memory")
+if isinstance(memory, int) and memory > 0:
+    args.extend(["--memory", str(memory)])
+
+for dns in host_cfg.get("Dns") or []:
+    args.extend(["--dns", str(dns)])
+
+if net_mode != "host":
+    port_bindings = host_cfg.get("PortBindings") or {}
+    for container_port, bindings in sorted(port_bindings.items()):
+        for binding in bindings or []:
+            host_ip = binding.get("HostIp") or ""
+            host_port = binding.get("HostPort") or ""
+            if host_ip and host_port:
+                spec = f"{host_ip}:{host_port}:{container_port}"
+            elif host_port:
+                spec = f"{host_port}:{container_port}"
+            else:
+                spec = container_port
+            args.extend(["-p", spec])
+
+data_bind_source = ""
+for mount in mounts:
+    mtype = mount.get("Type")
+    dest = mount.get("Destination")
+    if not dest:
+        continue
+    if mtype == "bind":
+        src = mount.get("Source")
+        if not src:
+            continue
+        if dest == "/data":
+            data_bind_source = src
+        mount_spec = f"type=bind,source={src},target={dest}"
+    elif mtype == "volume":
+        name = mount.get("Name")
+        if not name:
+            continue
+        mount_spec = f"type=volume,source={name},target={dest}"
+    else:
+        continue
+    if not mount.get("RW", True):
+        mount_spec += ",readonly"
+    args.extend(["--mount", mount_spec])
+
+for k, v in sorted((config.get("Labels") or {}).items()):
+    # Skip compose/build metadata labels that do not belong on recreated standalone containers
+    if k.startswith("org.opencontainers.image."):
+        continue
+    args.extend(["--label", f"{k}={v}"])
+
+with open(args_path, "w", encoding="utf-8") as fh:
+    for arg in args:
+        fh.write(arg + "\0")
+
+with open(data_source_path, "w", encoding="utf-8") as fh:
+    fh.write(data_bind_source)
+
+summary_lines = [
+    f"previous_image={config.get('Image', '')}",
+    f"network={net_mode or 'default'}",
+    f"data_bind_source={data_bind_source or '(volume/none)'}",
+    f"env_count={len(kept_env)}",
+    f"cleared_scripts_tx_ids={'yes' if clear_scripts else 'no'}",
+    "env_preview=" + ", ".join(redacted_env),
+]
+with open(summary_path, "w", encoding="utf-8") as fh:
+    fh.write("\n".join(summary_lines) + "\n")
+PY
+
+create_args=()
+while IFS= read -r -d '' arg; do
+	create_args+=("$arg")
+done < "$args_file"
+
+data_bind_source=$(cat "$data_source_file")
+
+echo "Hydra Host in-place upgrade plan:"
+cat "$summary_file"
+echo "target_image=$image"
+
+if [[ "$dry_run" == "true" ]]; then
+	printf 'dry-run: docker create --name %q' "$container"
+	for arg in "${create_args[@]}"; do
+		printf ' %q' "$arg"
+	done
+	printf ' --env-file <redacted-0600-env> %q\n' "$image"
+	exit 0
+fi
+
+echo "Pulling target image before stopping the running container..."
+if ! docker pull "$image"; then
+	if [[ "$allow_tag" == "true" ]] && docker image inspect "$image" >/dev/null 2>&1; then
+		echo "Using existing local image $image (--allow-tag)."
+	else
+		echo "failed to pull target image $image" >&2
+		exit 1
+	fi
+fi
+
+if [[ "$use_systemd" == "true" ]]; then
+	echo "Stopping systemd unit $service..."
+	systemctl stop "$service"
+else
+	echo "Stopping container $container (timeout 250s)..."
+	docker stop --timeout 250 "$container" >/dev/null || true
+fi
+
+if [[ -n "$backup_dir" ]]; then
+	if [[ -z "$data_bind_source" || ! -d "$data_bind_source" ]]; then
+		echo "backup requested (--backup-dir $backup_dir), but no host bind directory was found for /data" >&2
+		exit 1
+	fi
+	mkdir -p "$backup_dir"
+	chmod 700 "$backup_dir"
+	backup_ts=$(date -u +%Y%m%dT%H%M%SZ)
+	backup_archive="$backup_dir/hydra-data-${backup_ts}.tar.gz"
+	echo "Backing up $data_bind_source to $backup_archive..."
+	tar -czf "$backup_archive" -C "$data_bind_source" .
+	chmod 600 "$backup_archive"
+fi
+
+rollback_name="${container}-rollback-$(date -u +%Y%m%dT%H%M%SZ)"
+echo "Preserving previous container as $rollback_name..."
+docker rename "$container" "$rollback_name"
+
+rollback() {
+	echo "Upgrade failed; restoring $rollback_name -> $container..." >&2
+	docker rm -f "$container" >/dev/null 2>&1 || true
+	docker rename "$rollback_name" "$container" >/dev/null 2>&1 || true
+	if [[ "$use_systemd" == "true" ]]; then
+		systemctl start "$service" >/dev/null 2>&1 || true
+	else
+		docker start "$container" >/dev/null 2>&1 || true
+	fi
+}
+
+echo "Creating upgraded container $container..."
+if ! docker create --name "$container" "${create_args[@]}" --env-file "$env_file" "$image" >/dev/null; then
+	rollback
+	exit 1
+fi
+
+echo "Starting upgraded Hydra Host..."
+if [[ "$use_systemd" == "true" ]]; then
+	if ! systemctl start "$service"; then
+		rollback
+		exit 1
+	fi
+else
+	if ! docker start "$container" >/dev/null; then
+		rollback
+		exit 1
+	fi
+fi
+
+running_ok=false
+for _ in $(seq 1 15); do
+	state=$(docker inspect --format '{{.State.Running}}' "$container" 2>/dev/null || echo false)
+	if [[ "$state" == "true" ]]; then
+		running_ok=true
+		break
+	fi
+	sleep 1
+done
+
+if [[ "$running_ok" != "true" ]]; then
+	echo "upgraded container $container did not stay running; keeping $rollback_name for inspection" >&2
+	exit 1
+fi
+
+if [[ "$refresh_firewall" == "true" && -x /usr/local/sbin/hydra-peer-firewall ]]; then
+	echo "Refreshing hydra-peer-firewall..."
+	/usr/local/sbin/hydra-peer-firewall refresh
+	/usr/local/sbin/hydra-peer-firewall verify
+fi
+
+echo "Removing previous container $rollback_name..."
+docker rm "$rollback_name" >/dev/null
+
+echo "Hydra Host upgraded in place to $image. Next: press Check now and Resume in the Masumi admin dashboard."

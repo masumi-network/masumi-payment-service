@@ -14,21 +14,34 @@ Hydra 2.5.0 builds on 2.4.2 with (REPORTED & VERIFIED):
 3. `--monitoring-host IP` flag (default `127.0.0.1`, `#2972`), allowing the Host supervisor to pin Prometheus metrics explicitly to loopback.
 4. Deposit, decrement and `AckSn` stall fixes from 2.4.2 and 2.5.0.
 
-## Before upgrading: close and fan out every open head
+## Before upgrading: automated readiness check in the admin dashboard
 
-1. Confirm every head on every Host is `Idle` or `Final`. Close and fan out any open head and wait for L1 finality.
-2. Confirm no top-up (`HydraTopup`) is pending; recover expired deposits on L1 first.
-3. Snapshot each Host's data volume before swapping the container image.
+When the payment service expects Hydra 2.5.0 and a connected Hydra Host is still on 2.4.1, the admin dashboard shows a **Hydra Host upgrade needed** nudge with **Migration readiness** (`GET /hydra/host/migration-readiness`). Open it to:
+
+1. See every blocking open/settling head, in-flight L2 transaction, top-up, withdrawal, and open invite automatically.
+2. Stop taking new heads (`Draining`), close open heads, and settle `FanoutPossible` heads to L1 directly from the readiness checklist.
+3. Pause the Host cleanly once all blockers are zero and wait for phase **Paused** (all `hydra-node` processes `Stopped`).
 4. Both counterparties of a head must upgrade together: script hashes, trusted setup and snapshot signature payloads all changed.
 
-## Upgrade the Hydra Host
+## Upgrade the Hydra Host in place (no reconfigure)
 
 `packages/hydra-host/Dockerfile` pins the multi-arch OCI index digest:
 
 - `HYDRA_VERSION=2.5.0`
 - `HYDRA_IMAGE_DIGEST=sha256:efa208bcefdc4dfcb786af50829db0cbbb138ff0127811eebc37494ce345d1be` (VERIFIED via `docker buildx imagetools inspect ghcr.io/cardano-scaling/hydra-node:2.5.0`).
 
-`HYDRA_HOST_SCRIPTS_TX_IDS` is no longer required on preprod (leave empty to use `--network preprod`, which resolves upstream's 2.5.0 scripts via Blockfrost cleanly).
+On an existing Docker + systemd droplet, use `packages/hydra-host/scripts/hydra-host-upgrade` to redeploy in place while preserving your `/mnt/hydra_data` volume, tokens, keys, DNS, memory limit, stop timeout, and firewall:
+
+```bash
+sudo /usr/local/sbin/hydra-host-upgrade \
+  --image "ghcr.io/masumi-network/masumi-payment-service-hydra-host@sha256:<VERIFIED_DIGEST>" \
+  --clear-scripts-tx-ids \
+  --backup-dir /srv/hydra/backups
+```
+
+Use `--dry-run` first to inspect the reconstructed container flags (secrets are redacted). Omit `--clear-scripts-tx-ids` on mainnet; on preprod, clearing `HYDRA_HOST_SCRIPTS_TX_IDS` lets 2.5.0 resolve upstream's official scripts via `--network preprod` directly.
+
+After the container restarts, press **Check now** and **Resume host** in Step 3 of the Migration readiness dialog (and **Take new heads again** if draining).
 
 ## Re-pin the payment service
 

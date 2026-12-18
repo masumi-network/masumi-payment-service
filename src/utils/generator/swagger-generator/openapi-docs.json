@@ -7428,6 +7428,226 @@
                     "nodes"
                 ]
             },
+            "HydraHostMigrationReadiness": {
+                "type": "object",
+                "properties": {
+                    "hostId": {
+                        "type": "string"
+                    },
+                    "hostName": {
+                        "type": "string"
+                    },
+                    "network": {
+                        "type": "string",
+                        "enum": [
+                            "Preprod",
+                            "Mainnet"
+                        ]
+                    },
+                    "hostStatus": {
+                        "type": "string",
+                        "enum": [
+                            "Active",
+                            "Draining",
+                            "Unreachable",
+                            "Disabled"
+                        ]
+                    },
+                    "hasAdminToken": {
+                        "type": "boolean"
+                    },
+                    "isDrainingNewHeads": {
+                        "type": "boolean"
+                    },
+                    "currentHydraVersion": {
+                        "type": "string",
+                        "nullable": true
+                    },
+                    "expectedHydraVersion": {
+                        "type": "string"
+                    },
+                    "currentScriptCatalogueHash": {
+                        "type": "string",
+                        "nullable": true
+                    },
+                    "expectedScriptCatalogueHash": {
+                        "type": "string"
+                    },
+                    "versionMatches": {
+                        "type": "boolean"
+                    },
+                    "scriptCatalogueMatches": {
+                        "type": "boolean"
+                    },
+                    "neverProbed": {
+                        "type": "boolean"
+                    },
+                    "needsMigration": {
+                        "type": "boolean"
+                    },
+                    "stage": {
+                        "type": "string",
+                        "enum": [
+                            "up_to_date",
+                            "needs_probe",
+                            "blocked_by_heads",
+                            "blocked_by_work",
+                            "ready_to_pause",
+                            "pausing",
+                            "ready_to_redeploy",
+                            "verify_after_redeploy"
+                        ]
+                    },
+                    "pausePhase": {
+                        "type": "string",
+                        "enum": [
+                            "Active",
+                            "Draining",
+                            "Stopping",
+                            "Paused"
+                        ]
+                    },
+                    "pausedAt": {
+                        "type": "string",
+                        "nullable": true
+                    },
+                    "inFlight": {
+                        "type": "object",
+                        "properties": {
+                            "l2Transactions": {
+                                "type": "integer"
+                            },
+                            "topups": {
+                                "type": "integer"
+                            },
+                            "withdrawals": {
+                                "type": "integer"
+                            },
+                            "closingHeads": {
+                                "type": "integer"
+                            }
+                        },
+                        "required": [
+                            "l2Transactions",
+                            "topups",
+                            "withdrawals",
+                            "closingHeads"
+                        ]
+                    },
+                    "blockingHeads": {
+                        "type": "array",
+                        "items": {
+                            "$ref": "#/components/schemas/HydraMigrationBlockingHead"
+                        }
+                    },
+                    "openInvites": {
+                        "type": "integer"
+                    },
+                    "readyToPause": {
+                        "type": "boolean"
+                    },
+                    "readyToRedeploy": {
+                        "type": "boolean"
+                    },
+                    "canResume": {
+                        "type": "boolean"
+                    },
+                    "clearsScriptsTxIdsOnPreprod": {
+                        "type": "boolean"
+                    }
+                },
+                "required": [
+                    "hostId",
+                    "hostName",
+                    "network",
+                    "hostStatus",
+                    "hasAdminToken",
+                    "isDrainingNewHeads",
+                    "currentHydraVersion",
+                    "expectedHydraVersion",
+                    "currentScriptCatalogueHash",
+                    "expectedScriptCatalogueHash",
+                    "versionMatches",
+                    "scriptCatalogueMatches",
+                    "neverProbed",
+                    "needsMigration",
+                    "stage",
+                    "pausePhase",
+                    "pausedAt",
+                    "inFlight",
+                    "blockingHeads",
+                    "openInvites",
+                    "readyToPause",
+                    "readyToRedeploy",
+                    "canResume",
+                    "clearsScriptsTxIdsOnPreprod"
+                ]
+            },
+            "HydraMigrationBlockingHead": {
+                "type": "object",
+                "properties": {
+                    "id": {
+                        "type": "string"
+                    },
+                    "headIdentifier": {
+                        "type": "string",
+                        "nullable": true
+                    },
+                    "status": {
+                        "type": "string",
+                        "enum": [
+                            "Disconnected",
+                            "Connected",
+                            "Connecting",
+                            "Idle",
+                            "Initializing",
+                            "Open",
+                            "Closed",
+                            "FanoutPossible",
+                            "FanningOut",
+                            "Final"
+                        ]
+                    },
+                    "isEnabled": {
+                        "type": "boolean"
+                    },
+                    "isClosing": {
+                        "type": "boolean"
+                    },
+                    "initTxHash": {
+                        "type": "string",
+                        "nullable": true
+                    },
+                    "contestationDeadline": {
+                        "type": "string",
+                        "nullable": true
+                    },
+                    "walletAddress": {
+                        "type": "string",
+                        "nullable": true
+                    },
+                    "recommendedAction": {
+                        "type": "string",
+                        "enum": [
+                            "close",
+                            "fanout",
+                            "wait",
+                            "inspect"
+                        ]
+                    }
+                },
+                "required": [
+                    "id",
+                    "headIdentifier",
+                    "status",
+                    "isEnabled",
+                    "isClosing",
+                    "initTxHash",
+                    "contestationDeadline",
+                    "walletAddress",
+                    "recommendedAction"
+                ]
+            },
             "HydraLowBalanceRule": {
                 "type": "object",
                 "properties": {
@@ -38042,6 +38262,155 @@
                     },
                     "502": {
                         "description": "A node did not start; the Host stays paused"
+                    }
+                }
+            }
+        },
+        "/hydra/host/migration-readiness": {
+            "get": {
+                "summary": "Check automated Hydra Host migration readiness. (admin access required)",
+                "description": "Compares each connected Hydra Host against this service’s reviewed Hydra release and reports blocking open heads, in-flight L2 work, open invites, pause phase, and whether the Host is ready to pause or redeploy in place.",
+                "tags": [
+                    "hydra"
+                ],
+                "security": [
+                    {
+                        "API-Key": []
+                    }
+                ],
+                "parameters": [
+                    {
+                        "schema": {
+                            "type": "string",
+                            "description": "Restrict to one Hydra Host id"
+                        },
+                        "required": false,
+                        "description": "Restrict to one Hydra Host id",
+                        "name": "id",
+                        "in": "query"
+                    },
+                    {
+                        "schema": {
+                            "type": "string",
+                            "enum": [
+                                "Preprod",
+                                "Mainnet"
+                            ],
+                            "description": "Restrict to one network"
+                        },
+                        "required": false,
+                        "description": "Restrict to one network",
+                        "name": "network",
+                        "in": "query"
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "Migration readiness summary",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "status": {
+                                            "type": "string",
+                                            "enum": [
+                                                "success"
+                                            ]
+                                        },
+                                        "data": {
+                                            "type": "object",
+                                            "properties": {
+                                                "expectedHydraVersion": {
+                                                    "type": "string"
+                                                },
+                                                "expectedScriptCatalogueHash": {
+                                                    "type": "string"
+                                                },
+                                                "hostsNeedingMigration": {
+                                                    "type": "integer"
+                                                },
+                                                "hosts": {
+                                                    "type": "array",
+                                                    "items": {
+                                                        "$ref": "#/components/schemas/HydraHostMigrationReadiness"
+                                                    }
+                                                }
+                                            },
+                                            "required": [
+                                                "expectedHydraVersion",
+                                                "expectedScriptCatalogueHash",
+                                                "hostsNeedingMigration",
+                                                "hosts"
+                                            ]
+                                        }
+                                    },
+                                    "required": [
+                                        "status",
+                                        "data"
+                                    ],
+                                    "example": {
+                                        "status": "success",
+                                        "data": {
+                                            "expectedHydraVersion": "2.5.0-d72a30e6445006ad50510fc2a1a9358dc9cb163e",
+                                            "expectedScriptCatalogueHash": "sha256:b4d1c416d631d9375ad9590963d9269206f0373574837ab58fc1fcd3a460163f",
+                                            "hostsNeedingMigration": 1,
+                                            "hosts": [
+                                                {
+                                                    "hostId": "cuid_v2_auto_generated",
+                                                    "hostName": "preprod-1",
+                                                    "network": "Preprod",
+                                                    "hostStatus": "Active",
+                                                    "hasAdminToken": true,
+                                                    "isDrainingNewHeads": false,
+                                                    "currentHydraVersion": "2.4.1-099f5dd775d8640047d0074edef294c1b39a600d",
+                                                    "expectedHydraVersion": "2.5.0-d72a30e6445006ad50510fc2a1a9358dc9cb163e",
+                                                    "currentScriptCatalogueHash": "sha256:5dad151a3623da9c04a981971763164a18b58c44ac18963a7df814a56eadc14a",
+                                                    "expectedScriptCatalogueHash": "sha256:b4d1c416d631d9375ad9590963d9269206f0373574837ab58fc1fcd3a460163f",
+                                                    "versionMatches": false,
+                                                    "scriptCatalogueMatches": false,
+                                                    "neverProbed": false,
+                                                    "needsMigration": true,
+                                                    "stage": "blocked_by_heads",
+                                                    "pausePhase": "Active",
+                                                    "pausedAt": null,
+                                                    "inFlight": {
+                                                        "l2Transactions": 0,
+                                                        "topups": 0,
+                                                        "withdrawals": 0,
+                                                        "closingHeads": 0
+                                                    },
+                                                    "blockingHeads": [
+                                                        {
+                                                            "id": "head_cuid_1",
+                                                            "headIdentifier": "14fede3dd4ab7ac181c15286dadb448bafa9d297e1c29200d7301400",
+                                                            "status": "Open",
+                                                            "isEnabled": true,
+                                                            "isClosing": false,
+                                                            "initTxHash": "c327339a68a63cef92511c6ad62488c741a9303578b83cf0ffd8a65a7ac35260",
+                                                            "contestationDeadline": null,
+                                                            "walletAddress": "addr_test1...",
+                                                            "recommendedAction": "close"
+                                                        }
+                                                    ],
+                                                    "openInvites": 0,
+                                                    "readyToPause": false,
+                                                    "readyToRedeploy": false,
+                                                    "canResume": false,
+                                                    "clearsScriptsTxIdsOnPreprod": true
+                                                }
+                                            ]
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized"
+                    },
+                    "404": {
+                        "description": "Hydra host not found"
                     }
                 }
             }

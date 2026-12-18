@@ -160,6 +160,7 @@ import {
 	deleteHydraHostDelete,
 	checkHydraHostPost,
 	hydraHostPauseStateGet,
+	hydraHostMigrationReadinessGet,
 	pauseHydraHostPost,
 	resumeHydraHostPost,
 	listHydraWalletBasesGet,
@@ -615,6 +616,7 @@ export const apiRouter: Routing = {
 				check: { post: checkHydraHostPost },
 				pause: { get: hydraHostPauseStateGet, post: pauseHydraHostPost },
 				resume: { post: resumeHydraHostPost },
+				'migration-readiness': { get: hydraHostMigrationReadinessGet },
 			},
 			'wallet-base': {
 				get: listHydraWalletBasesGet,

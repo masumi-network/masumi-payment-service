@@ -11,6 +11,8 @@ import { HydraInitDialog } from '@/components/hydra/HydraInitDialog';
 import { HydraCommitDialog } from '@/components/hydra/HydraCommitDialog';
 import { HydraInvitesDialog } from '@/components/hydra/HydraManageDialog';
 import { HydraNodeStrip } from '@/components/hydra/HydraNodeStrip';
+import { HydraMigrationBanner } from '@/components/hydra/HydraMigrationBanner';
+import { useHydraHostMigrationReadiness } from '@/lib/hooks/useHydraHostMigrationReadiness';
 import { HydraNodeDetailsDialog } from '@/components/hydra/HydraNodeDetailsDialog';
 import { IssueHydraInviteDialog } from '@/components/hydra/IssueHydraInviteDialog';
 import { RedeemHydraInviteDialog } from '@/components/hydra/RedeemHydraInviteDialog';
@@ -85,6 +87,11 @@ export default function HydraHeadsPage() {
   // dialog, so leaving the count to it reported zero until the operator happened
   // to open one, and the page gates its primary action on this.
   const { hosts, error: hostsError, refetch: refetchHosts } = useHydraHosts(selectedNetwork);
+  const { hosts: migrationHosts } = useHydraHostMigrationReadiness({ network: selectedNetwork });
+  const migrationHostIds = useMemo(
+    () => new Set(migrationHosts.filter((host) => host.needsMigration).map((host) => host.hostId)),
+    [migrationHosts],
+  );
   const [backUpKeysParticipantId, setBackUpKeysParticipantId] = useState<string | null>(null);
   const [selectedHeadId, setSelectedHeadId] = useState<string | null>(null);
   const [runningLifecycleHeadId, setRunningLifecycleHeadId] = useState<string | null>(null);
@@ -371,11 +378,14 @@ export default function HydraHeadsPage() {
             <RefreshButton onRefresh={() => void resync('hydra')} isRefreshing={isFetching} />
           </div>
 
+          <HydraMigrationBanner network={selectedNetwork} initialHostId={selectedHostId} />
+
           <HydraNodeStrip
             hosts={hosts}
             loadFailed={hostsError != null}
             onRetry={() => void refetchHosts()}
             headCounts={headCountsByHost}
+            migrationHostIds={migrationHostIds}
             selectedHostId={selectedHostId}
             onSelectHost={setSelectedHostId}
             onOpenHost={(host) => setDetailsHostId(host.id)}
