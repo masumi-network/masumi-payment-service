@@ -1,3 +1,4 @@
+import { retainEscrowTransaction } from '@/services/dispute-disclosure/archive';
 import { CONSTANTS } from '@masumi/payment-core/config';
 import { prisma } from '@masumi/payment-core/db';
 import { logger } from '@masumi/payment-core/logger';
@@ -42,8 +43,6 @@ import {
 import { ensureObservedTransaction, settleSupersededHydraReservation } from './hydra-datum-observation';
 import { didTimeoutReplacePlainPaymentWait, isUnobservedLockTimeout } from '@/utils/logic/unobserved-lock-timeout';
 
-// Re-exported so the split stays invisible to importers: this module was the
-// whole datum surface before it was broken up.
 export {
 	findHydraRequestLineages,
 	hasBodyBoundActor,
@@ -57,7 +56,6 @@ export type { HydraOutputReference, HydraDatumApplyOutcome, PersistedEscrowState
 export { ensureObservedTransaction, releaseBlockedWallet } from './hydra-datum-observation';
 import { convertNetwork } from '@/utils/converter/network-convert';
 import { hasHydraRequestOwnership, resolveEffectiveForceLayer } from '@/utils/logic/force-layer';
-
 export async function applyDatumStateToLocalRequests(params: {
 	hydraHeadId: string;
 	txId: string;
@@ -68,6 +66,7 @@ export async function applyDatumStateToLocalRequests(params: {
 	outputAmounts: Array<{ unit: string; quantity: string }>;
 	outputReference: HydraOutputReference;
 	transactionEvidence: HydraTransactionEvidence | null;
+	confirmedCbor?: string;
 	confirmationTimeMs: number | null;
 	l2MintCheck?: L2MintCheck;
 	targetSide?: 'payment' | 'purchase';
@@ -730,6 +729,7 @@ export async function applyDatumStateToLocalRequests(params: {
 				}
 				acceptedSides.push('payment');
 			}
+			await retainEscrowTransaction(tx, hydraHeadId, txId, params.confirmedCbor, network, evidencedOutput.address);
 			applyOutcome = hasLegacyBackfillRetry ? 'retry' : 'applied';
 		},
 		{

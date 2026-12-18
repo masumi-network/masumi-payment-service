@@ -1,3 +1,4 @@
+import type { HydraDisputeProof } from './hydra-proof';
 import { Network } from '@masumi/payment-core/db';
 import { z } from '@masumi/payment-core/zod';
 
@@ -9,7 +10,10 @@ const targetSchema = z
 			const url = new URL(value);
 			return url.protocol === 'https:' && url.origin === value;
 		}),
-		token: z.string().regex(/^[A-Za-z0-9_-]{32,128}$/),
+		token: z
+			.string()
+			.regex(/^[A-Za-z0-9_-]{32,128}$/)
+			.optional(),
 	})
 	.strict();
 
@@ -19,11 +23,16 @@ export function evidenceTargets(raw = process.env.DISPUTE_EVIDENCE_TARGETS): Evi
 	try {
 		const targets = z.array(targetSchema).parse(JSON.parse(raw || '[]'));
 		const keys = new Set(targets.map((t) => [t.network, t.smartContractAddress].join(':')));
-		if (keys.size === targets.length && new Set(targets.map((t) => t.token)).size === targets.length) return targets;
+		const tokens = targets.flatMap((t) => (t.token ? [t.token] : []));
+		if (keys.size === targets.length && new Set(tokens).size === tokens.length) return targets;
 	} catch {
 		// JSON and schema errors may contain the credentials.
 	}
 	throw new Error('Invalid DISPUTE_EVIDENCE_TARGETS');
+}
+
+export function disputeHeaders(target: EvidenceTarget) {
+	return { 'Content-Type': 'application/json', ...(target.token ? { Authorization: 'Bearer ' + target.token } : {}) };
 }
 
 export async function sendEvidence(
@@ -35,13 +44,17 @@ export async function sendEvidence(
 		disputeOutputIndex?: number;
 		inputData: string;
 		resultData: string;
+		hydraProof?: HydraDisputeProof;
+		walletAddress?: string;
+		validUntil?: number;
+		proof?: { key: string; signature: string };
 	},
 ): Promise<boolean> {
 	const response = await fetch(target.origin + '/api/v1/disputed-payment/evidence', {
 		method: 'POST',
 		redirect: 'error',
-		signal: AbortSignal.timeout(10_000),
-		headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + target.token },
+		signal: AbortSignal.timeout(30_000),
+		headers: disputeHeaders(target),
 		body: JSON.stringify({
 			network: target.network,
 			smartContractAddress: target.smartContractAddress,
@@ -51,6 +64,10 @@ export async function sendEvidence(
 			disputeOutputIndex: evidence.disputeOutputIndex,
 			inputData: evidence.inputData,
 			resultData: evidence.resultData,
+			walletAddress: evidence.walletAddress,
+			validUntil: evidence.validUntil,
+			proof: evidence.proof,
+			hydraProof: evidence.hydraProof,
 		}),
 	});
 	if (response.status !== 200) {

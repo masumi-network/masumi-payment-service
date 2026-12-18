@@ -8,18 +8,19 @@
  */
 import { parentPort } from 'node:worker_threads';
 
-import { computeHydraAccumulatorHash } from './lib/hydra/hydra/snapshot-accumulator';
+import { computeHydraAccumulatorHash, computeHydraMembershipWitness } from './lib/hydra/hydra/snapshot-accumulator';
 
-type AccumulatorRequest = { id: number; outputs: string[] };
+type AccumulatorRequest = { id: number; outputs: string[]; member?: string };
 
 // Reached only once every import above has loaded: the main thread treats a
 // failure before this as an entry that can never load, and one after it as a
 // worker that can be replaced.
 parentPort?.postMessage({ ready: true });
 
-parentPort?.on('message', ({ id, outputs }: AccumulatorRequest) => {
+parentPort?.on('message', ({ id, outputs, member }: AccumulatorRequest) => {
 	try {
-		parentPort?.postMessage({ id, hash: computeHydraAccumulatorHash(outputs) });
+		if (member !== undefined) parentPort?.postMessage({ id, proof: computeHydraMembershipWitness(outputs, member) });
+		else parentPort?.postMessage({ id, hash: computeHydraAccumulatorHash(outputs) });
 	} catch (error) {
 		parentPort?.postMessage({ id, error: error instanceof Error ? error.message : String(error) });
 	}

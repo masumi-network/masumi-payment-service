@@ -17,6 +17,7 @@ import {
 } from '@/services/wallets';
 import { webhookQueueService } from '@/services/webhooks';
 import { runX402LowBalanceMonitoringCycle } from '@/services/x402/low-balance-monitor';
+import { publishDisputeNotifications } from '@/services/dispute-disclosure/head-notifications';
 import { deliverDisputeEvidence } from '@/services/dispute-disclosure/delivery';
 import { pruneExpiredRevealSignatureUsage } from '@/utils/signature/reveal-data-replay-cache';
 import { runX402OutboundSettlementCycle } from '@/services/x402/outbound-settlement-monitor';
@@ -59,6 +60,12 @@ const HYDRA_CONTEST_WATCH_INTERVAL_MS = 60_000;
 const HYDRA_HOST_PAUSE_CYCLE_INTERVAL_MS = 30_000;
 
 export const scheduledJobs: JobDefinition[] = [
+	{
+		initialDelayMs: 10000,
+		intervalMs: 60_000,
+		startMessage: 'Publishing Hydra dispute wallet bindings and settlement receipts',
+		run: publishDisputeNotifications,
+	},
 	{
 		initialDelayMs: 30000,
 		intervalMs: 60_000,
