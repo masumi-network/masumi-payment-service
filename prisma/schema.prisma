@@ -949,6 +949,7 @@ model AgentFixedPricing {
 }
 
 model PaymentRequest {
+  SellerDisputeEvidence                         SellerDisputeEvidence[]
   id                                            String              @id @default(cuid())
   createdAt                                     DateTime            @default(now())
   updatedAt                                     DateTime            @updatedAt
@@ -1050,6 +1051,21 @@ model PaymentRequest {
   @@index([layer])
   // Per-wallet lock queries and wallet-scoped lists filter on the contract wallet.
   @@index([smartContractWalletId, createdAt])
+}
+
+/// Private seller opt-in. Never exposed through the signed disclosure read API.
+/// Keep the previous result available while a replacement awaits confirmation.
+model SellerDisputeEvidence {
+  paymentRequestId String
+  PaymentRequest   PaymentRequest @relation(fields: [paymentRequestId], references: [id], onDelete: Cascade)
+  resultHash       String
+  encryptedData    String
+  nextAttemptAt    DateTime       @default(now())
+  attempts         Int            @default(0)
+  deliveredTxHash  String?
+
+  @@id([paymentRequestId, resultHash])
+  @@index([nextAttemptAt])
 }
 
 /// Encrypted plaintext input/result for disputed V2 escrow review.

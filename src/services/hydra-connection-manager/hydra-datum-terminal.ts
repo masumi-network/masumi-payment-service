@@ -12,6 +12,9 @@
  * connection manager imports this endpoint of the flow directly.
  */
 
+import { verifyDecision, readDecision, decisionPayouts } from '@/services/dispute-disclosure/decision';
+import { settleSupersededHydraReservation } from './hydra-datum-observation';
+import type { PaymentSource } from '@masumi/payment-core/db';
 import { CONSTANTS } from '@masumi/payment-core/config';
 import { prisma } from '@masumi/payment-core/db';
 import { logger } from '@masumi/payment-core/logger';
@@ -158,7 +161,7 @@ function authorizedTerminalState(params: {
 	return null;
 }
 
-function isUnresolvedDisputedWithdrawal(params: {
+function isDisputedWithdrawalCandidate(params: {
 	request: { onChainState: OnChainState | null; resultHash: string | null; externalDisputeUnlockTime: bigint };
 	input: { txHash: string; outputIndex: number };
 	evidence: HydraTransactionEvidence;
@@ -178,6 +181,53 @@ function isUnresolvedDisputedWithdrawal(params: {
 				spend.txHash === input.txHash && spend.outputIndex === input.outputIndex && spend.redeemerVersion === 4,
 		)
 	);
+}
+
+async function verifiedPayouts(
+	source: PaymentSource & { AdminWallets: Array<{ walletAddress: string; order: number }> },
+	request: { buyerReturnAddress: string | null; sellerReturnAddress: string | null; resultHash: string | null },
+	input: { txHash: string; outputIndex: number },
+	evidence: HydraTransactionEvidence,
+	buyer: string,
+	seller: string,
+) {
+	const raw = evidence.spends.find(
+		(s) => s.txHash === input.txHash && s.outputIndex === input.outputIndex && s.redeemerVersion === 4,
+	)?.disputeRedeemer;
+	if (!raw || !request.resultHash || source.paymentSourceType !== 'Web3CardanoV2') return null;
+	try {
+		const decision = readDecision(raw, input, request.resultHash);
+		if (!decision) return null;
+		if (!verifyDecision(decision, source)) return null;
+		const { getPaymentScriptFromPaymentSourceV2 } = await import('@masumi/payment-source-v2');
+		if ((await getPaymentScriptFromPaymentSourceV2(source)).smartContractAddress !== source.smartContractAddress)
+			return null;
+		const { buyer: buyerValue, seller: sellerValue } = decisionPayouts(decision);
+		const buyerTarget = request.buyerReturnAddress ?? buyer;
+		const sellerTarget = request.sellerReturnAddress ?? seller;
+		const buyerPaid = sumTaggedOutputs(evidence, buyerTarget, input);
+		const sellerPaid = sumTaggedOutputs(evidence, sellerTarget, input);
+		const covers = (paid: Map<string, bigint>, values: typeof buyerValue) =>
+			taggedValueCovers(
+				paid,
+				values.map(({ unit, amount }) => ({ unit, quantity: amount.toString() })),
+			);
+		if (!covers(buyerPaid, buyerValue) || !covers(sellerPaid, sellerValue)) return null;
+		// If both parties nominated the same destination, each tagged output
+		// matches both filters. Never credit the entire shared balance twice.
+		const shared = buyerTarget === sellerTarget;
+		if (shared && !covers(buyerPaid, [...buyerValue, ...sellerValue])) return null;
+		const received = (paid: Map<string, bigint>) =>
+			[...paid]
+				.filter(([, amount]) => amount > 0n)
+				.map(([unit, amount]) => ({ unit: unit === 'lovelace' ? '' : unit, amount }));
+		return {
+			WithdrawnForBuyer: { create: shared ? buyerValue : received(buyerPaid) },
+			WithdrawnForSeller: { create: shared ? sellerValue : received(sellerPaid) },
+		};
+	} catch {
+		return null;
+	}
 }
 
 /** Reconcile confirmed terminal spends, which have no continuation output. */
@@ -212,7 +262,7 @@ export async function applyTerminalHydraSpends(params: {
 				include: {
 					HydraRelation: {
 						include: {
-							LocalHotWallet: { include: { PaymentSource: true } },
+							LocalHotWallet: { include: { PaymentSource: { include: { AdminWallets: true } } } },
 							RemoteWallet: true,
 						},
 					},
@@ -275,13 +325,23 @@ export async function applyTerminalHydraSpends(params: {
 					continue;
 				}
 				if (!request.BuyerWallet || !request.SmartContractWallet) continue;
-				const isUnresolvedDisputedSpend = isUnresolvedDisputedWithdrawal({
+				const isDisputedSpend = isDisputedWithdrawalCandidate({
 					request,
 					input: spend,
 					evidence: transactionEvidence,
 					slotConfig,
 				});
-				if (isUnresolvedDisputedSpend) {
+				const payouts = isDisputedSpend
+					? await verifiedPayouts(
+							source,
+							request,
+							spend,
+							transactionEvidence,
+							request.BuyerWallet.walletAddress,
+							request.SmartContractWallet.walletAddress,
+						)
+					: null;
+				if (isDisputedSpend && !payouts) {
 					const matchingCurrentTransaction =
 						request.CurrentTransaction?.layer === TransactionLayer.L2 &&
 						request.CurrentTransaction.hydraHeadId === hydraHeadId &&
@@ -343,7 +403,7 @@ export async function applyTerminalHydraSpends(params: {
 					continue;
 				}
 				if (
-					request.NextAction.requestedAction === PaymentAction.None ||
+					(!payouts && request.NextAction.requestedAction === PaymentAction.None) ||
 					request.CurrentTransaction == null ||
 					request.CurrentTransaction.layer !== TransactionLayer.L2 ||
 					request.CurrentTransaction.hydraHeadId !== hydraHeadId
@@ -355,17 +415,19 @@ export async function applyTerminalHydraSpends(params: {
 					hasEvidenceFailure = true;
 					continue;
 				}
-				const newState = authorizedTerminalState({
-					request,
-					buyer: request.BuyerWallet,
-					seller: request.SmartContractWallet,
-					inputValue,
-					input: spend,
-					evidence: transactionEvidence,
-					slotConfig,
-					resultTime: request.submitResultTime,
-					unlockTime: request.unlockTime,
-				});
+				const newState = payouts
+					? OnChainState.DisputedWithdrawn
+					: authorizedTerminalState({
+							request,
+							buyer: request.BuyerWallet,
+							seller: request.SmartContractWallet,
+							inputValue,
+							input: spend,
+							evidence: transactionEvidence,
+							slotConfig,
+							resultTime: request.submitResultTime,
+							unlockTime: request.unlockTime,
+						});
 				if (!newState) {
 					hasEvidenceFailure = true;
 					continue;
@@ -388,6 +450,7 @@ export async function applyTerminalHydraSpends(params: {
 						unresolvedHydraTerminalTxHash: null,
 						unresolvedHydraTerminalReason: null,
 						onChainState: newState,
+						...payouts,
 						ActionHistory: { connect: { id: request.nextActionId } },
 						NextAction: {
 							create: {
@@ -403,7 +466,12 @@ export async function applyTerminalHydraSpends(params: {
 						CurrentTransaction: { connect: { id: observedTransactionId } },
 					},
 				});
-				await releaseBlockedWallet(tx, request.CurrentTransaction);
+				await settleSupersededHydraReservation(tx, {
+					hydraHeadId,
+					observedTxId: txId,
+					observedTransactionId,
+					currentTransaction: request.CurrentTransaction,
+				});
 				hasApplied = true;
 			}
 
@@ -442,13 +510,23 @@ export async function applyTerminalHydraSpends(params: {
 					continue;
 				}
 				if (!request.SmartContractWallet || !request.SellerWallet) continue;
-				const isUnresolvedDisputedSpend = isUnresolvedDisputedWithdrawal({
+				const isDisputedSpend = isDisputedWithdrawalCandidate({
 					request,
 					input: spend,
 					evidence: transactionEvidence,
 					slotConfig,
 				});
-				if (isUnresolvedDisputedSpend) {
+				const payouts = isDisputedSpend
+					? await verifiedPayouts(
+							source,
+							request,
+							spend,
+							transactionEvidence,
+							request.SmartContractWallet.walletAddress,
+							request.SellerWallet.walletAddress,
+						)
+					: null;
+				if (isDisputedSpend && !payouts) {
 					const matchingCurrentTransaction =
 						request.CurrentTransaction?.layer === TransactionLayer.L2 &&
 						request.CurrentTransaction.hydraHeadId === hydraHeadId &&
@@ -510,7 +588,7 @@ export async function applyTerminalHydraSpends(params: {
 					continue;
 				}
 				if (
-					request.NextAction.requestedAction === PurchasingAction.None ||
+					(!payouts && request.NextAction.requestedAction === PurchasingAction.None) ||
 					request.CurrentTransaction == null ||
 					request.CurrentTransaction.layer !== TransactionLayer.L2 ||
 					request.CurrentTransaction.hydraHeadId !== hydraHeadId
@@ -522,17 +600,19 @@ export async function applyTerminalHydraSpends(params: {
 					hasEvidenceFailure = true;
 					continue;
 				}
-				const newState = authorizedTerminalState({
-					request,
-					buyer: request.SmartContractWallet,
-					seller: request.SellerWallet,
-					inputValue,
-					input: spend,
-					evidence: transactionEvidence,
-					slotConfig,
-					resultTime: request.submitResultTime,
-					unlockTime: request.unlockTime,
-				});
+				const newState = payouts
+					? OnChainState.DisputedWithdrawn
+					: authorizedTerminalState({
+							request,
+							buyer: request.SmartContractWallet,
+							seller: request.SellerWallet,
+							inputValue,
+							input: spend,
+							evidence: transactionEvidence,
+							slotConfig,
+							resultTime: request.submitResultTime,
+							unlockTime: request.unlockTime,
+						});
 				if (!newState) {
 					hasEvidenceFailure = true;
 					continue;
@@ -555,6 +635,7 @@ export async function applyTerminalHydraSpends(params: {
 						unresolvedHydraTerminalTxHash: null,
 						unresolvedHydraTerminalReason: null,
 						onChainState: newState,
+						...payouts,
 						ActionHistory: { connect: { id: request.nextActionId } },
 						NextAction: {
 							create: {
@@ -570,7 +651,12 @@ export async function applyTerminalHydraSpends(params: {
 						CurrentTransaction: { connect: { id: observedTransactionId } },
 					},
 				});
-				await releaseBlockedWallet(tx, request.CurrentTransaction);
+				await settleSupersededHydraReservation(tx, {
+					hydraHeadId,
+					observedTxId: txId,
+					observedTransactionId,
+					currentTransaction: request.CurrentTransaction,
+				});
 				hasApplied = true;
 			}
 		},

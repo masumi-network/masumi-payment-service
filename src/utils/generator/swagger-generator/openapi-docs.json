@@ -9297,6 +9297,956 @@
                 }
             }
         },
+        "/dispute-disclosure/request": {
+            "post": {
+                "summary": "Request seller evidence as the buyer without resetting an existing deadline (pay access)",
+                "tags": [
+                    "dispute-disclosure"
+                ],
+                "security": [
+                    {
+                        "API-Key": []
+                    }
+                ],
+                "requestBody": {
+                    "required": true,
+                    "content": {
+                        "application/json": {
+                            "schema": {
+                                "type": "object",
+                                "properties": {
+                                    "network": {
+                                        "type": "string",
+                                        "enum": [
+                                            "Preprod",
+                                            "Mainnet"
+                                        ]
+                                    },
+                                    "blockchainIdentifier": {
+                                        "type": "string",
+                                        "minLength": 1,
+                                        "maxLength": 8000
+                                    }
+                                },
+                                "required": [
+                                    "network",
+                                    "blockchainIdentifier"
+                                ]
+                            }
+                        }
+                    }
+                },
+                "responses": {
+                    "200": {
+                        "description": "Dispute response",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "status": {
+                                            "type": "string",
+                                            "enum": [
+                                                "success"
+                                            ]
+                                        },
+                                        "data": {
+                                            "anyOf": [
+                                                {
+                                                    "type": "object",
+                                                    "properties": {
+                                                        "evidenceDueAt": {
+                                                            "type": "string",
+                                                            "nullable": true
+                                                        },
+                                                        "evidenceReceivedAt": {
+                                                            "type": "string",
+                                                            "nullable": true
+                                                        },
+                                                        "decision": {
+                                                            "type": "object",
+                                                            "nullable": true,
+                                                            "properties": {
+                                                                "ownRef": {
+                                                                    "type": "object",
+                                                                    "properties": {
+                                                                        "txHash": {
+                                                                            "type": "string",
+                                                                            "pattern": "^[a-f0-9]{64}$"
+                                                                        },
+                                                                        "outputIndex": {
+                                                                            "type": "integer",
+                                                                            "minimum": 0,
+                                                                            "maximum": 65535
+                                                                        }
+                                                                    },
+                                                                    "required": [
+                                                                        "txHash",
+                                                                        "outputIndex"
+                                                                    ]
+                                                                },
+                                                                "buyerValue": {
+                                                                    "type": "array",
+                                                                    "items": {
+                                                                        "type": "object",
+                                                                        "properties": {
+                                                                            "unit": {
+                                                                                "type": "string",
+                                                                                "pattern": "^(?:lovelace|[0-9a-f]{56}(?:[0-9a-f]{2}){0,32}|)$/i"
+                                                                            },
+                                                                            "amount": {
+                                                                                "type": "string",
+                                                                                "pattern": "^\\d{1,20}$"
+                                                                            }
+                                                                        },
+                                                                        "required": [
+                                                                            "unit",
+                                                                            "amount"
+                                                                        ]
+                                                                    },
+                                                                    "maxItems": 256
+                                                                },
+                                                                "sellerValue": {
+                                                                    "type": "array",
+                                                                    "items": {
+                                                                        "type": "object",
+                                                                        "properties": {
+                                                                            "unit": {
+                                                                                "type": "string",
+                                                                                "pattern": "^(?:lovelace|[0-9a-f]{56}(?:[0-9a-f]{2}){0,32}|)$/i"
+                                                                            },
+                                                                            "amount": {
+                                                                                "type": "string",
+                                                                                "pattern": "^\\d{1,20}$"
+                                                                            }
+                                                                        },
+                                                                        "required": [
+                                                                            "unit",
+                                                                            "amount"
+                                                                        ]
+                                                                    },
+                                                                    "maxItems": 256
+                                                                },
+                                                                "adminSignatures": {
+                                                                    "type": "array",
+                                                                    "items": {
+                                                                        "type": "object",
+                                                                        "properties": {
+                                                                            "verificationKey": {
+                                                                                "type": "string",
+                                                                                "pattern": "^[0-9a-f]{64}$/i"
+                                                                            },
+                                                                            "protectedHeaders": {
+                                                                                "type": "string",
+                                                                                "pattern": "^(?:[0-9a-f]{2}){0,256}$/i"
+                                                                            },
+                                                                            "signature": {
+                                                                                "type": "string",
+                                                                                "pattern": "^[0-9a-f]{128}$/i"
+                                                                            }
+                                                                        },
+                                                                        "required": [
+                                                                            "verificationKey",
+                                                                            "protectedHeaders",
+                                                                            "signature"
+                                                                        ]
+                                                                    },
+                                                                    "minItems": 1,
+                                                                    "maxItems": 256
+                                                                },
+                                                                "pinnedResultHash": {
+                                                                    "type": "string",
+                                                                    "pattern": "^[0-9a-f]{64}$/i"
+                                                                },
+                                                                "intentHash": {
+                                                                    "type": "string",
+                                                                    "pattern": "^[0-9a-f]{56}$"
+                                                                }
+                                                            },
+                                                            "required": [
+                                                                "ownRef",
+                                                                "buyerValue",
+                                                                "sellerValue",
+                                                                "adminSignatures",
+                                                                "pinnedResultHash",
+                                                                "intentHash"
+                                                            ]
+                                                        },
+                                                        "status": {
+                                                            "type": "string",
+                                                            "enum": [
+                                                                "disputed"
+                                                            ]
+                                                        }
+                                                    },
+                                                    "required": [
+                                                        "evidenceDueAt",
+                                                        "evidenceReceivedAt",
+                                                        "decision",
+                                                        "status"
+                                                    ]
+                                                },
+                                                {
+                                                    "type": "object",
+                                                    "properties": {
+                                                        "status": {
+                                                            "type": "string",
+                                                            "enum": [
+                                                                "settled"
+                                                            ]
+                                                        },
+                                                        "resolvedTxHash": {
+                                                            "type": "string"
+                                                        },
+                                                        "buyerValue": {
+                                                            "type": "array",
+                                                            "items": {
+                                                                "type": "object",
+                                                                "properties": {
+                                                                    "unit": {
+                                                                        "type": "string"
+                                                                    },
+                                                                    "amount": {
+                                                                        "type": "string"
+                                                                    }
+                                                                },
+                                                                "required": [
+                                                                    "unit",
+                                                                    "amount"
+                                                                ]
+                                                            }
+                                                        },
+                                                        "sellerValue": {
+                                                            "type": "array",
+                                                            "items": {
+                                                                "type": "object",
+                                                                "properties": {
+                                                                    "unit": {
+                                                                        "type": "string"
+                                                                    },
+                                                                    "amount": {
+                                                                        "type": "string"
+                                                                    }
+                                                                },
+                                                                "required": [
+                                                                    "unit",
+                                                                    "amount"
+                                                                ]
+                                                            }
+                                                        }
+                                                    },
+                                                    "required": [
+                                                        "status",
+                                                        "resolvedTxHash",
+                                                        "buyerValue",
+                                                        "sellerValue"
+                                                    ]
+                                                }
+                                            ]
+                                        }
+                                    },
+                                    "required": [
+                                        "status",
+                                        "data"
+                                    ],
+                                    "example": {
+                                        "status": "success",
+                                        "data": {
+                                            "status": "disputed",
+                                            "evidenceDueAt": "2026-12-21T12:00:00.000Z",
+                                            "evidenceReceivedAt": null,
+                                            "decision": null
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    "403": {
+                        "description": "Insufficient permission"
+                    },
+                    "404": {
+                        "description": "No matching request in scope"
+                    },
+                    "409": {
+                        "description": "Dispute not ready, stale reference or invalid decision"
+                    },
+                    "502": {
+                        "description": "Admin dashboard unavailable"
+                    }
+                }
+            }
+        },
+        "/dispute-disclosure/decision": {
+            "post": {
+                "summary": "Read the pending admin decision or confirmed payouts as buyer or seller (pay access)",
+                "tags": [
+                    "dispute-disclosure"
+                ],
+                "security": [
+                    {
+                        "API-Key": []
+                    }
+                ],
+                "requestBody": {
+                    "required": true,
+                    "content": {
+                        "application/json": {
+                            "schema": {
+                                "type": "object",
+                                "properties": {
+                                    "network": {
+                                        "type": "string",
+                                        "enum": [
+                                            "Preprod",
+                                            "Mainnet"
+                                        ]
+                                    },
+                                    "blockchainIdentifier": {
+                                        "type": "string",
+                                        "minLength": 1,
+                                        "maxLength": 8000
+                                    },
+                                    "party": {
+                                        "type": "string",
+                                        "enum": [
+                                            "buyer",
+                                            "seller"
+                                        ]
+                                    }
+                                },
+                                "required": [
+                                    "network",
+                                    "blockchainIdentifier",
+                                    "party"
+                                ]
+                            }
+                        }
+                    }
+                },
+                "responses": {
+                    "200": {
+                        "description": "Dispute response",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "status": {
+                                            "type": "string",
+                                            "enum": [
+                                                "success"
+                                            ]
+                                        },
+                                        "data": {
+                                            "anyOf": [
+                                                {
+                                                    "type": "object",
+                                                    "properties": {
+                                                        "evidenceDueAt": {
+                                                            "type": "string",
+                                                            "nullable": true
+                                                        },
+                                                        "evidenceReceivedAt": {
+                                                            "type": "string",
+                                                            "nullable": true
+                                                        },
+                                                        "decision": {
+                                                            "type": "object",
+                                                            "nullable": true,
+                                                            "properties": {
+                                                                "ownRef": {
+                                                                    "type": "object",
+                                                                    "properties": {
+                                                                        "txHash": {
+                                                                            "type": "string",
+                                                                            "pattern": "^[a-f0-9]{64}$"
+                                                                        },
+                                                                        "outputIndex": {
+                                                                            "type": "integer",
+                                                                            "minimum": 0,
+                                                                            "maximum": 65535
+                                                                        }
+                                                                    },
+                                                                    "required": [
+                                                                        "txHash",
+                                                                        "outputIndex"
+                                                                    ]
+                                                                },
+                                                                "buyerValue": {
+                                                                    "type": "array",
+                                                                    "items": {
+                                                                        "type": "object",
+                                                                        "properties": {
+                                                                            "unit": {
+                                                                                "type": "string",
+                                                                                "pattern": "^(?:lovelace|[0-9a-f]{56}(?:[0-9a-f]{2}){0,32}|)$/i"
+                                                                            },
+                                                                            "amount": {
+                                                                                "type": "string",
+                                                                                "pattern": "^\\d{1,20}$"
+                                                                            }
+                                                                        },
+                                                                        "required": [
+                                                                            "unit",
+                                                                            "amount"
+                                                                        ]
+                                                                    },
+                                                                    "maxItems": 256
+                                                                },
+                                                                "sellerValue": {
+                                                                    "type": "array",
+                                                                    "items": {
+                                                                        "type": "object",
+                                                                        "properties": {
+                                                                            "unit": {
+                                                                                "type": "string",
+                                                                                "pattern": "^(?:lovelace|[0-9a-f]{56}(?:[0-9a-f]{2}){0,32}|)$/i"
+                                                                            },
+                                                                            "amount": {
+                                                                                "type": "string",
+                                                                                "pattern": "^\\d{1,20}$"
+                                                                            }
+                                                                        },
+                                                                        "required": [
+                                                                            "unit",
+                                                                            "amount"
+                                                                        ]
+                                                                    },
+                                                                    "maxItems": 256
+                                                                },
+                                                                "adminSignatures": {
+                                                                    "type": "array",
+                                                                    "items": {
+                                                                        "type": "object",
+                                                                        "properties": {
+                                                                            "verificationKey": {
+                                                                                "type": "string",
+                                                                                "pattern": "^[0-9a-f]{64}$/i"
+                                                                            },
+                                                                            "protectedHeaders": {
+                                                                                "type": "string",
+                                                                                "pattern": "^(?:[0-9a-f]{2}){0,256}$/i"
+                                                                            },
+                                                                            "signature": {
+                                                                                "type": "string",
+                                                                                "pattern": "^[0-9a-f]{128}$/i"
+                                                                            }
+                                                                        },
+                                                                        "required": [
+                                                                            "verificationKey",
+                                                                            "protectedHeaders",
+                                                                            "signature"
+                                                                        ]
+                                                                    },
+                                                                    "minItems": 1,
+                                                                    "maxItems": 256
+                                                                },
+                                                                "pinnedResultHash": {
+                                                                    "type": "string",
+                                                                    "pattern": "^[0-9a-f]{64}$/i"
+                                                                },
+                                                                "intentHash": {
+                                                                    "type": "string",
+                                                                    "pattern": "^[0-9a-f]{56}$"
+                                                                }
+                                                            },
+                                                            "required": [
+                                                                "ownRef",
+                                                                "buyerValue",
+                                                                "sellerValue",
+                                                                "adminSignatures",
+                                                                "pinnedResultHash",
+                                                                "intentHash"
+                                                            ]
+                                                        },
+                                                        "status": {
+                                                            "type": "string",
+                                                            "enum": [
+                                                                "disputed"
+                                                            ]
+                                                        }
+                                                    },
+                                                    "required": [
+                                                        "evidenceDueAt",
+                                                        "evidenceReceivedAt",
+                                                        "decision",
+                                                        "status"
+                                                    ]
+                                                },
+                                                {
+                                                    "type": "object",
+                                                    "properties": {
+                                                        "status": {
+                                                            "type": "string",
+                                                            "enum": [
+                                                                "settled"
+                                                            ]
+                                                        },
+                                                        "resolvedTxHash": {
+                                                            "type": "string"
+                                                        },
+                                                        "buyerValue": {
+                                                            "type": "array",
+                                                            "items": {
+                                                                "type": "object",
+                                                                "properties": {
+                                                                    "unit": {
+                                                                        "type": "string"
+                                                                    },
+                                                                    "amount": {
+                                                                        "type": "string"
+                                                                    }
+                                                                },
+                                                                "required": [
+                                                                    "unit",
+                                                                    "amount"
+                                                                ]
+                                                            }
+                                                        },
+                                                        "sellerValue": {
+                                                            "type": "array",
+                                                            "items": {
+                                                                "type": "object",
+                                                                "properties": {
+                                                                    "unit": {
+                                                                        "type": "string"
+                                                                    },
+                                                                    "amount": {
+                                                                        "type": "string"
+                                                                    }
+                                                                },
+                                                                "required": [
+                                                                    "unit",
+                                                                    "amount"
+                                                                ]
+                                                            }
+                                                        }
+                                                    },
+                                                    "required": [
+                                                        "status",
+                                                        "resolvedTxHash",
+                                                        "buyerValue",
+                                                        "sellerValue"
+                                                    ]
+                                                }
+                                            ]
+                                        }
+                                    },
+                                    "required": [
+                                        "status",
+                                        "data"
+                                    ],
+                                    "example": {
+                                        "status": "success",
+                                        "data": {
+                                            "status": "disputed",
+                                            "evidenceDueAt": "2026-12-21T12:00:00.000Z",
+                                            "evidenceReceivedAt": null,
+                                            "decision": null
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    "403": {
+                        "description": "Insufficient permission"
+                    },
+                    "404": {
+                        "description": "No matching request in scope"
+                    },
+                    "409": {
+                        "description": "Dispute not ready, stale reference or invalid decision"
+                    },
+                    "502": {
+                        "description": "Admin dashboard unavailable"
+                    }
+                }
+            }
+        },
+        "/dispute-disclosure/relay": {
+            "post": {
+                "summary": "Submit a quorum-signed decision into an open Hydra head as either party (pay access)",
+                "tags": [
+                    "dispute-disclosure"
+                ],
+                "security": [
+                    {
+                        "API-Key": []
+                    }
+                ],
+                "requestBody": {
+                    "required": true,
+                    "content": {
+                        "application/json": {
+                            "schema": {
+                                "type": "object",
+                                "properties": {
+                                    "network": {
+                                        "type": "string",
+                                        "enum": [
+                                            "Preprod",
+                                            "Mainnet"
+                                        ]
+                                    },
+                                    "blockchainIdentifier": {
+                                        "type": "string",
+                                        "minLength": 1,
+                                        "maxLength": 8000
+                                    },
+                                    "party": {
+                                        "type": "string",
+                                        "enum": [
+                                            "buyer",
+                                            "seller"
+                                        ]
+                                    },
+                                    "decision": {
+                                        "type": "object",
+                                        "properties": {
+                                            "ownRef": {
+                                                "type": "object",
+                                                "properties": {
+                                                    "txHash": {
+                                                        "type": "string",
+                                                        "pattern": "^[a-f0-9]{64}$"
+                                                    },
+                                                    "outputIndex": {
+                                                        "type": "integer",
+                                                        "minimum": 0,
+                                                        "maximum": 65535
+                                                    }
+                                                },
+                                                "required": [
+                                                    "txHash",
+                                                    "outputIndex"
+                                                ]
+                                            },
+                                            "buyerValue": {
+                                                "type": "array",
+                                                "items": {
+                                                    "type": "object",
+                                                    "properties": {
+                                                        "unit": {
+                                                            "type": "string",
+                                                            "pattern": "^(?:lovelace|[0-9a-f]{56}(?:[0-9a-f]{2}){0,32}|)$/i"
+                                                        },
+                                                        "amount": {
+                                                            "type": "string",
+                                                            "pattern": "^\\d{1,20}$"
+                                                        }
+                                                    },
+                                                    "required": [
+                                                        "unit",
+                                                        "amount"
+                                                    ]
+                                                },
+                                                "maxItems": 256
+                                            },
+                                            "sellerValue": {
+                                                "type": "array",
+                                                "items": {
+                                                    "type": "object",
+                                                    "properties": {
+                                                        "unit": {
+                                                            "type": "string",
+                                                            "pattern": "^(?:lovelace|[0-9a-f]{56}(?:[0-9a-f]{2}){0,32}|)$/i"
+                                                        },
+                                                        "amount": {
+                                                            "type": "string",
+                                                            "pattern": "^\\d{1,20}$"
+                                                        }
+                                                    },
+                                                    "required": [
+                                                        "unit",
+                                                        "amount"
+                                                    ]
+                                                },
+                                                "maxItems": 256
+                                            },
+                                            "adminSignatures": {
+                                                "type": "array",
+                                                "items": {
+                                                    "type": "object",
+                                                    "properties": {
+                                                        "verificationKey": {
+                                                            "type": "string",
+                                                            "pattern": "^[0-9a-f]{64}$/i"
+                                                        },
+                                                        "protectedHeaders": {
+                                                            "type": "string",
+                                                            "pattern": "^(?:[0-9a-f]{2}){0,256}$/i"
+                                                        },
+                                                        "signature": {
+                                                            "type": "string",
+                                                            "pattern": "^[0-9a-f]{128}$/i"
+                                                        }
+                                                    },
+                                                    "required": [
+                                                        "verificationKey",
+                                                        "protectedHeaders",
+                                                        "signature"
+                                                    ]
+                                                },
+                                                "minItems": 1,
+                                                "maxItems": 256
+                                            },
+                                            "pinnedResultHash": {
+                                                "type": "string",
+                                                "pattern": "^[0-9a-f]{64}$/i"
+                                            },
+                                            "intentHash": {
+                                                "type": "string",
+                                                "pattern": "^[0-9a-f]{56}$"
+                                            }
+                                        },
+                                        "required": [
+                                            "ownRef",
+                                            "buyerValue",
+                                            "sellerValue",
+                                            "adminSignatures",
+                                            "pinnedResultHash",
+                                            "intentHash"
+                                        ]
+                                    }
+                                },
+                                "required": [
+                                    "network",
+                                    "blockchainIdentifier",
+                                    "party",
+                                    "decision"
+                                ]
+                            }
+                        }
+                    }
+                },
+                "responses": {
+                    "200": {
+                        "description": "Dispute response",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "status": {
+                                            "type": "string",
+                                            "enum": [
+                                                "success"
+                                            ]
+                                        },
+                                        "data": {
+                                            "type": "object",
+                                            "properties": {
+                                                "txHash": {
+                                                    "type": "string"
+                                                }
+                                            },
+                                            "required": [
+                                                "txHash"
+                                            ]
+                                        }
+                                    },
+                                    "required": [
+                                        "status",
+                                        "data"
+                                    ],
+                                    "example": {
+                                        "status": "success",
+                                        "data": {
+                                            "txHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    "403": {
+                        "description": "Insufficient permission"
+                    },
+                    "404": {
+                        "description": "No matching request in scope"
+                    },
+                    "409": {
+                        "description": "Dispute not ready, stale reference or invalid decision"
+                    },
+                    "502": {
+                        "description": "Admin dashboard unavailable"
+                    }
+                }
+            }
+        },
+        "/dispute-disclosure/observation": {
+            "post": {
+                "summary": "Read a verified Hydra dispute output or its confirmed settlement (read access)",
+                "tags": [
+                    "dispute-disclosure"
+                ],
+                "security": [
+                    {
+                        "API-Key": []
+                    }
+                ],
+                "requestBody": {
+                    "required": true,
+                    "content": {
+                        "application/json": {
+                            "schema": {
+                                "type": "object",
+                                "properties": {
+                                    "network": {
+                                        "type": "string",
+                                        "enum": [
+                                            "Preprod",
+                                            "Mainnet"
+                                        ]
+                                    },
+                                    "blockchainIdentifier": {
+                                        "type": "string",
+                                        "minLength": 1,
+                                        "maxLength": 8000
+                                    },
+                                    "smartContractAddress": {
+                                        "type": "string",
+                                        "minLength": 1,
+                                        "maxLength": 250
+                                    },
+                                    "headIdentifier": {
+                                        "type": "string",
+                                        "minLength": 1,
+                                        "maxLength": 256
+                                    }
+                                },
+                                "required": [
+                                    "network",
+                                    "blockchainIdentifier",
+                                    "smartContractAddress",
+                                    "headIdentifier"
+                                ]
+                            }
+                        }
+                    }
+                },
+                "responses": {
+                    "200": {
+                        "description": "Dispute response",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "status": {
+                                            "type": "string",
+                                            "enum": [
+                                                "success"
+                                            ]
+                                        },
+                                        "data": {
+                                            "anyOf": [
+                                                {
+                                                    "type": "object",
+                                                    "properties": {
+                                                        "txHash": {
+                                                            "type": "string"
+                                                        },
+                                                        "outputIndex": {
+                                                            "type": "integer"
+                                                        },
+                                                        "address": {
+                                                            "type": "string"
+                                                        },
+                                                        "inlineDatum": {
+                                                            "type": "string"
+                                                        },
+                                                        "amount": {
+                                                            "type": "array",
+                                                            "items": {
+                                                                "type": "object",
+                                                                "properties": {
+                                                                    "unit": {
+                                                                        "type": "string"
+                                                                    },
+                                                                    "quantity": {
+                                                                        "type": "string"
+                                                                    }
+                                                                },
+                                                                "required": [
+                                                                    "unit",
+                                                                    "quantity"
+                                                                ]
+                                                            }
+                                                        }
+                                                    },
+                                                    "required": [
+                                                        "txHash",
+                                                        "outputIndex",
+                                                        "address",
+                                                        "inlineDatum",
+                                                        "amount"
+                                                    ]
+                                                },
+                                                {
+                                                    "type": "object",
+                                                    "properties": {
+                                                        "resolvedTxHash": {
+                                                            "type": "string"
+                                                        }
+                                                    },
+                                                    "required": [
+                                                        "resolvedTxHash"
+                                                    ]
+                                                },
+                                                {
+                                                    "type": "object",
+                                                    "properties": {
+                                                        "fanoutTxHash": {
+                                                            "type": "string"
+                                                        },
+                                                        "inputHash": {
+                                                            "type": "string"
+                                                        },
+                                                        "resultHash": {
+                                                            "type": "string"
+                                                        }
+                                                    },
+                                                    "required": [
+                                                        "fanoutTxHash",
+                                                        "inputHash",
+                                                        "resultHash"
+                                                    ]
+                                                }
+                                            ]
+                                        }
+                                    },
+                                    "required": [
+                                        "status",
+                                        "data"
+                                    ],
+                                    "example": {
+                                        "status": "success",
+                                        "data": {
+                                            "resolvedTxHash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    "403": {
+                        "description": "Insufficient permission"
+                    },
+                    "404": {
+                        "description": "No matching request in scope"
+                    },
+                    "409": {
+                        "description": "Dispute not ready, stale reference or invalid decision"
+                    },
+                    "502": {
+                        "description": "Admin dashboard unavailable"
+                    }
+                }
+            }
+        },
         "/signature/get-data": {
             "post": {
                 "description": "Verifies an admin RevealData signature and returns encrypted-at-rest dispute plaintext when stored.",
@@ -9450,6 +10400,125 @@
                     },
                     "404": {
                         "description": "Disputed request not found, or no V2 payment/purchase row exists for stored disclosure"
+                    }
+                }
+            }
+        },
+        "/dispute-disclosure/seller": {
+            "post": {
+                "summary": "Stage seller evidence for a submitted or disputed V2 result (pay access required)",
+                "tags": [
+                    "dispute-disclosure"
+                ],
+                "security": [
+                    {
+                        "API-Key": []
+                    }
+                ],
+                "requestBody": {
+                    "required": true,
+                    "content": {
+                        "application/json": {
+                            "schema": {
+                                "type": "object",
+                                "properties": {
+                                    "network": {
+                                        "type": "string",
+                                        "enum": [
+                                            "Preprod",
+                                            "Mainnet"
+                                        ]
+                                    },
+                                    "blockchainIdentifier": {
+                                        "type": "string",
+                                        "minLength": 1,
+                                        "maxLength": 8000
+                                    },
+                                    "disputeEvidence": {
+                                        "type": "object",
+                                        "properties": {
+                                            "inputData": {
+                                                "type": "string",
+                                                "minLength": 1,
+                                                "description": "Original input string hashed for this payment"
+                                            },
+                                            "resultData": {
+                                                "type": "string",
+                                                "minLength": 1,
+                                                "description": "Original output string hashed for this result"
+                                            }
+                                        },
+                                        "required": [
+                                            "inputData",
+                                            "resultData"
+                                        ],
+                                        "additionalProperties": false,
+                                        "description": "Opt in to encrypted local storage and automatic delivery to the configured admin dashboard only on a confirmed V2 dispute."
+                                    }
+                                },
+                                "required": [
+                                    "network",
+                                    "blockchainIdentifier",
+                                    "disputeEvidence"
+                                ]
+                            }
+                        }
+                    }
+                },
+                "responses": {
+                    "200": {
+                        "description": "Evidence staged",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "status": {
+                                            "type": "string",
+                                            "enum": [
+                                                "success"
+                                            ]
+                                        },
+                                        "data": {
+                                            "type": "object",
+                                            "properties": {
+                                                "stored": {
+                                                    "type": "boolean",
+                                                    "enum": [
+                                                        true
+                                                    ]
+                                                }
+                                            },
+                                            "required": [
+                                                "stored"
+                                            ]
+                                        }
+                                    },
+                                    "required": [
+                                        "status",
+                                        "data"
+                                    ],
+                                    "example": {
+                                        "status": "success",
+                                        "data": {
+                                            "stored": true
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    "400": {
+                        "description": "Unsupported payment or hash mismatch"
+                    },
+                    "403": {
+                        "description": "Forbidden"
+                    },
+                    "404": {
+                        "description": "Seller payment with a submitted result not found"
+                    },
+                    "409": {
+                        "description": "No configured destination for this contract"
                     }
                 }
             }
@@ -13558,6 +14627,27 @@
                                             "Mainnet"
                                         ],
                                         "description": "The network the payment was received on"
+                                    },
+                                    "disputeEvidence": {
+                                        "type": "object",
+                                        "properties": {
+                                            "inputData": {
+                                                "type": "string",
+                                                "minLength": 1,
+                                                "description": "Original input string hashed for this payment"
+                                            },
+                                            "resultData": {
+                                                "type": "string",
+                                                "minLength": 1,
+                                                "description": "Original output string hashed for this result"
+                                            }
+                                        },
+                                        "required": [
+                                            "inputData",
+                                            "resultData"
+                                        ],
+                                        "additionalProperties": false,
+                                        "description": "Opt in to encrypted local storage and automatic delivery to the configured admin dashboard only on a confirmed V2 dispute."
                                     },
                                     "submitResultHash": {
                                         "type": "string",

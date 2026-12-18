@@ -5,6 +5,7 @@
 	"type": "module",
 	"exports": {
 		".": "./src/index.ts",
+		"./builders/hydra-dispute": "./src/builders/hydra-dispute.ts",
 		"./services": "./src/services/index.ts",
 		"./services/hydra-reconcile/operator-l2-reservation-reapply": "./src/services/hydra-reconcile/operator-l2-reservation-reapply.ts",
 		"./services/hydra-reconcile/operator-l2-reservation-release": "./src/services/hydra-reconcile/operator-l2-reservation-release.ts",

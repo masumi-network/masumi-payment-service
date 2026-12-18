@@ -64,8 +64,7 @@ import { unregisterAgentPost } from './registry/deregister';
 import { updateAgentPost } from './registry/update';
 import { revealDataEndpointPost } from './signature/verify/reveal-data';
 import { getDisputeDataEndpointPost } from './signature/get-data';
-import { postDisputeInputDataEndpointPost } from './dispute-disclosure/input-data';
-import { postDisputeResultDataEndpointPost } from './dispute-disclosure/result-data';
+import { disclosureRoutes } from './dispute-disclosure';
 import { postMonthlySignatureEndpoint } from './signature/sign/create-invoice/monthly';
 import { postVerifyAndPublishAgentSignatureEndpoint } from './signature/sign/verify-and-publish-agent';
 import { getMonthlyInvoiceListEndpoint, postGenerateMonthlyInvoiceEndpoint } from './invoice/monthly';
@@ -572,14 +571,7 @@ export const apiRouter: Routing = {
 				},
 			},
 		},
-		'dispute-disclosure': {
-			'input-data': {
-				post: postDisputeInputDataEndpointPost,
-			},
-			'result-data': {
-				post: postDisputeResultDataEndpointPost,
-			},
-		},
+		'dispute-disclosure': disclosureRoutes,
 		webhooks: {
 			get: listWebhooksGet,
 			post: registerWebhookPost,

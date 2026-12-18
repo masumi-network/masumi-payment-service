@@ -9,6 +9,7 @@ import { generateOpenAPI } from '@/utils/generator/swagger-generator';
 import { cleanupDB, initDB, prisma } from '@masumi/payment-core/db';
 import { ApiKeyStatus } from '@/generated/prisma/client';
 import path from 'path';
+import { sellerEvidenceParser } from '@/services/dispute-disclosure/body-parser';
 import { requestTiming } from '@/utils/middleware/request-timing';
 import { DEFAULTS } from '@masumi/payment-core/config';
 import { requestLogger } from '@/utils/middleware/request-logger';
@@ -162,6 +163,7 @@ export async function startApp() {
 			);
 
 			app.use(robotsNoindex);
+			app.use(sellerEvidenceParser());
 			app.get('/robots.txt', serveRobotsTxt);
 
 			const replacer = (_key: string, value: unknown): unknown => {
