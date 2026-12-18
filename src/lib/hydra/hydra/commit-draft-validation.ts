@@ -13,11 +13,10 @@ import type { SlotConfig, UTxO } from '@meshsdk/core';
 import { HydraTransactionType, type HydraTransaction } from './types';
 
 /**
- * `vDeposit` hash from the Hydra script catalogue bundled with this deployment.
- * Upstream's `script-hashes.json` labels this one as the 2.4.x head script; the
- * preprod chain shows it holding deposits. See `DEFAULT_HYDRA_HEAD_SCRIPT_HASH`.
+ * `vDeposit` hash from the Hydra 2.5.0 script catalogue bundled with this deployment.
+ * Verified directly from `hydra-node --hydra-script-catalogue` (`2.5.0-d72a30e6`).
  */
-export const DEFAULT_HYDRA_DEPOSIT_SCRIPT_HASH = 'eafae2c32f99ab347c7bb15961e0e84c74305f9088c1a7b8abf88e7f';
+export const DEFAULT_HYDRA_DEPOSIT_SCRIPT_HASH = '85653fecc2d185c67b90ad223021df0c5c170f20b91628c09e42be83';
 
 const MAX_COMMIT_DRAFT_BYTES = 64 * 1024;
 const DEFAULT_MAX_FEE_LOVELACE = 10_000_000n;

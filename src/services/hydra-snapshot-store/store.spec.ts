@@ -33,6 +33,7 @@ function frame(
 			version: 0,
 			number: 2,
 			accumulator: 'signed-accumulator',
+			appliedAccumulator: 'signed-applied-accumulator',
 			confirmed: [
 				{ type: HydraTransactionType.TxConwayEra, txId: 'untrusted-metadata', cborHex: 'deadbeef', description: '' },
 			],
@@ -66,6 +67,7 @@ describe('persistVerifiedHydraSnapshot', () => {
 		expect(JSON.parse(data.signedSnapshotJson)).toEqual(
 			expect.objectContaining({
 				accumulator: 'signed-accumulator',
+				appliedAccumulator: 'signed-applied-accumulator',
 				signatures: ['party-a', 'party-b'],
 			}),
 		);
@@ -131,7 +133,7 @@ describe('persistVerifiedHydraSnapshot', () => {
 		const signature = 'aa'.repeat(64);
 		const raw = `{"tag":"SnapshotConfirmed","seq":5,"headId":"${HEAD_ID}","timestamp":"t",
 			"signatures":{"multiSignature":["${signature}","${signature}"]},
-			"snapshot":{"headId":"${HEAD_ID}","version":0,"number":2,"accumulator":"${'cd'.repeat(32)}","confirmed":[],
+			"snapshot":{"headId":"${HEAD_ID}","version":0,"number":2,"accumulator":"${'cd'.repeat(32)}","appliedAccumulator":"${'cd'.repeat(32)}","confirmed":[],
 			"utxo":{"${'ef'.repeat(32)}#0":{"address":"addr_test1snapshot",
 			"value":{"lovelace":2000000,"${'12'.repeat(28)}":{"746f6b656e":18446744073709551615}},
 			"referenceScript":null,"inlineDatum":null,"inlineDatumRaw":null,"datum":null}},

@@ -31,15 +31,19 @@ describe('buildHydraNodeArgs — security invariants', () => {
 		expect(API_BIND_HOST).toBe('127.0.0.1');
 	});
 
-	// hydra-node has no --monitoring-host, so the Prometheus server binds every
-	// interface. Omitting the flag is the only way to keep it off a public IP.
-	it('omits --monitoring-port when monitoring is not asked for', () => {
+	// When monitoring is off, neither flag is emitted so hydra-node does not
+	// start its Prometheus server. When on, pin --monitoring-host to loopback
+	// (supported since hydra-node 2.5.0) so it stays off public interfaces.
+	it('omits --monitoring-port and --monitoring-host when monitoring is not asked for', () => {
 		const args = buildHydraNodeArgs({ ...SPEC, monitoringPort: null });
 		expect(args).not.toContain('--monitoring-port');
+		expect(args).not.toContain('--monitoring-host');
 	});
 
-	it('emits --monitoring-port when a port is given', () => {
-		expect(valueAfter(buildHydraNodeArgs({ ...SPEC, monitoringPort: 6001 }), '--monitoring-port')).toBe('6001');
+	it('emits --monitoring-host 127.0.0.1 and --monitoring-port when a port is given', () => {
+		const args = buildHydraNodeArgs({ ...SPEC, monitoringPort: 6001 });
+		expect(valueAfter(args, '--monitoring-host')).toBe(API_BIND_HOST);
+		expect(valueAfter(args, '--monitoring-port')).toBe('6001');
 	});
 
 	it('binds the peer port on all interfaces while advertising the public address', () => {

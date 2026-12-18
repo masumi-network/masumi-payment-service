@@ -3,7 +3,7 @@
 //
 // Recover a Hydra deposit on L1 without the head's node.
 //
-// hydra 2.4.1 `deposit.ak` checks three things for `Recover(n)` and no signer:
+// hydra 2.5.0 `deposit.ak` checks three things for `Recover(n)` and no signer:
 //   1. the lower validity bound is after the datum deadline (`D04`),
 //   2. the deposit is the only input at the deposit script (`D10`),
 //   3. the first `n` outputs hash to the commits sorted by output reference (`D05`).
@@ -31,7 +31,7 @@ import {
 } from '../builders/batch-helpers';
 import { buildWithEvaluatedBudgets, loadV2ProtocolParameters } from '../smart-wallet/guarded-lock-builder';
 import { DepositDatumError, parseDepositDatum, type CardanoNetworkId, type DepositDatum } from './deposit-datum';
-import { HYDRA_DEPOSIT_COMPILED_CODE, HYDRA_DEPOSIT_SCRIPT_HASH } from './deposit-script';
+import { resolveHydraDepositCompiledCode } from './deposit-script';
 
 type MeshNetwork = 'preprod' | 'mainnet';
 
@@ -61,7 +61,12 @@ export class DepositNotRecoverableError extends Error {
 	}
 }
 
-const DEPOSIT_SCRIPT_CODE = applyCborEncoding(HYDRA_DEPOSIT_COMPILED_CODE);
+function depositScriptCodeFor(address: string): string | undefined {
+	const scriptHash = deserializeAddress(address).scriptHash;
+	if (!scriptHash) return undefined;
+	const compiledCode = resolveHydraDepositCompiledCode(scriptHash);
+	return compiledCode == null ? undefined : applyCborEncoding(compiledCode);
+}
 
 function networkIdOf(network: MeshNetwork): CardanoNetworkId {
 	return network === 'mainnet' ? 1 : 0;
@@ -96,9 +101,7 @@ export async function fetchDepositUtxo(
 		}
 		throw new Error(`Could not read the deposit ${depositTxHash} from L1: ${detail}`);
 	}
-	const atScript = (raw.outputs ?? []).filter(
-		(output) => deserializeAddress(output.address).scriptHash === HYDRA_DEPOSIT_SCRIPT_HASH,
-	);
+	const atScript = (raw.outputs ?? []).filter((output) => depositScriptCodeFor(output.address) != null);
 	if (atScript.length !== 1) {
 		throw new DepositNotRecoverableError(
 			'not-found',
@@ -160,6 +163,13 @@ export async function buildDepositRecoverTx(params: {
 	nowMs?: number;
 }): Promise<DepositRecoverBuild> {
 	const { depositUtxo, slotConfig } = params;
+	const depositScriptCode = depositScriptCodeFor(depositUtxo.output.address);
+	if (depositScriptCode == null) {
+		throw new DepositNotRecoverableError(
+			'not-found',
+			`The deposit output at ${depositUtxo.output.address} does not match a known Hydra deposit script`,
+		);
+	}
 	const datum = parseDepositDatum(depositUtxo.output.plutusData ?? '', networkIdOf(params.network));
 	assertCommitsWithinDeposit(datum, depositUtxo);
 	if (params.expectedHeadId != null && datum.headId !== params.expectedHeadId.toLowerCase()) {
@@ -197,7 +207,7 @@ export async function buildDepositRecoverTx(params: {
 				depositUtxo.output.address,
 				0,
 			)
-			.txInScript(DEPOSIT_SCRIPT_CODE)
+			.txInScript(depositScriptCode)
 			.txInRedeemerValue({ alternative: RECOVER_ALTERNATIVE, fields: [datum.commits.length] }, 'Mesh', spend)
 			.txInInlineDatumPresent();
 		for (const { output } of datum.commits) {

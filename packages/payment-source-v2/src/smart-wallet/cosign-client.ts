@@ -135,8 +135,11 @@ export const hydraSnapshotProofSchema = z.object({
 	headId: z.string().regex(/^[0-9a-f]{56}$/),
 	version: z.number().int().min(0),
 	number: z.number().int().min(0),
+	/** Signed pre-applied accumulator hash (`utxo ∪ utxoToDecommit`). */
 	accumulator: z.string().regex(/^[0-9a-f]{64}$/),
-	/** Compressed G1 points (48 bytes): the commitment to every output and the wallet output's witness. */
+	/** Signed applied accumulator hash (`utxo ∪ utxoToCommit`), which `commitment` hashes to. */
+	appliedAccumulator: z.string().regex(/^[0-9a-f]{64}$/),
+	/** Compressed G1 points (48 bytes): the commitment to `utxo ∪ utxoToCommit` and the wallet output's witness. */
 	commitment: z.string().regex(/^[0-9a-f]{96}$/),
 	witness: z.string().regex(/^[0-9a-f]{96}$/),
 	walletOutput: snapshotTxOutSchema,

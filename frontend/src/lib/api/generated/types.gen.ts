@@ -3581,6 +3581,50 @@ export type HydraHostPauseState = {
     }>;
 };
 
+export type HydraHostMigrationReadiness = {
+    hostId: string;
+    hostName: string;
+    network: 'Preprod' | 'Mainnet';
+    hostStatus: 'Active' | 'Draining' | 'Unreachable' | 'Disabled';
+    hasAdminToken: boolean;
+    isDrainingNewHeads: boolean;
+    currentHydraVersion: string | null;
+    expectedHydraVersion: string;
+    currentScriptCatalogueHash: string | null;
+    expectedScriptCatalogueHash: string;
+    versionMatches: boolean;
+    scriptCatalogueMatches: boolean;
+    neverProbed: boolean;
+    needsMigration: boolean;
+    stage: 'up_to_date' | 'needs_probe' | 'blocked_by_heads' | 'blocked_by_work' | 'ready_to_pause' | 'pausing' | 'ready_to_redeploy' | 'verify_after_redeploy';
+    pausePhase: 'Active' | 'Draining' | 'Stopping' | 'Paused';
+    pausedAt: string | null;
+    inFlight: {
+        l2Transactions: number;
+        topups: number;
+        withdrawals: number;
+        closingHeads: number;
+    };
+    blockingHeads: Array<HydraMigrationBlockingHead>;
+    openInvites: number;
+    readyToPause: boolean;
+    readyToRedeploy: boolean;
+    canResume: boolean;
+    clearsScriptsTxIdsOnPreprod: boolean;
+};
+
+export type HydraMigrationBlockingHead = {
+    id: string;
+    headIdentifier: string | null;
+    status: 'Disconnected' | 'Connected' | 'Connecting' | 'Idle' | 'Initializing' | 'Open' | 'Closed' | 'FanoutPossible' | 'FanningOut' | 'Final';
+    isEnabled: boolean;
+    isClosing: boolean;
+    initTxHash: string | null;
+    contestationDeadline: string | null;
+    walletAddress: string | null;
+    recommendedAction: 'close' | 'fanout' | 'wait' | 'inspect';
+};
+
 export type HydraLowBalanceRule = {
     id: string;
     createdAt: string;
@@ -16539,6 +16583,50 @@ export type PostHydraHostResumeResponses = {
 };
 
 export type PostHydraHostResumeResponse = PostHydraHostResumeResponses[keyof PostHydraHostResumeResponses];
+
+export type GetHydraHostMigrationReadinessData = {
+    body?: never;
+    path?: never;
+    query?: {
+        /**
+         * Restrict to one Hydra Host id
+         */
+        id?: string;
+        /**
+         * Restrict to one network
+         */
+        network?: 'Preprod' | 'Mainnet';
+    };
+    url: '/hydra/host/migration-readiness';
+};
+
+export type GetHydraHostMigrationReadinessErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Hydra host not found
+     */
+    404: unknown;
+};
+
+export type GetHydraHostMigrationReadinessResponses = {
+    /**
+     * Migration readiness summary
+     */
+    200: {
+        status: 'success';
+        data: {
+            expectedHydraVersion: string;
+            expectedScriptCatalogueHash: string;
+            hostsNeedingMigration: number;
+            hosts: Array<HydraHostMigrationReadiness>;
+        };
+    };
+};
+
+export type GetHydraHostMigrationReadinessResponse = GetHydraHostMigrationReadinessResponses[keyof GetHydraHostMigrationReadinessResponses];
 
 export type GetHydraHeadBalanceData = {
     body?: never;

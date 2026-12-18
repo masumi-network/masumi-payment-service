@@ -5,6 +5,7 @@ import { registerHydraWithdrawPaths } from './docs-withdraw';
 import { registerHydraSnapshotRoundPaths } from './docs-snapshot-round';
 import { registerHydraL2ReservationPaths } from './docs-l2-reservations';
 import { registerHydraHostPausePaths } from './docs-host-pause';
+import { registerHydraHostMigrationReadinessPaths } from './docs-host-migration-readiness';
 import { successResponse, type SwaggerRegistrarContext } from '@/utils/generator/swagger-generator/shared';
 import { EXPECTED_MAX_TX_SIZE } from '@/lib/hydra/hydra/params-drift';
 import {
@@ -465,6 +466,7 @@ export function registerHydraPaths({ registry, apiKeyAuth }: SwaggerRegistrarCon
 	registerHydraSnapshotRoundPaths({ registry, apiKeyAuth });
 	registerHydraL2ReservationPaths({ registry, apiKeyAuth });
 	registerHydraHostPausePaths({ registry, apiKeyAuth });
+	registerHydraHostMigrationReadinessPaths({ registry, apiKeyAuth });
 	registry.registerPath({
 		method: 'get',
 		path: '/hydra/head/balance',

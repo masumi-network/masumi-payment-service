@@ -3,6 +3,8 @@ import {
 	applyCborEncoding,
 	DEFAULT_PROTOCOL_PARAMETERS,
 	resolveScriptHash,
+	scriptAddress,
+	serializeAddressObj,
 	SLOT_CONFIG_NETWORK,
 	slotToBeginUnixTime,
 	unixTimeToEnclosingSlot,
@@ -18,7 +20,8 @@ jest.unstable_mockModule('../smart-wallet/guarded-lock-builder', () => ({
 	}),
 }));
 
-const { HYDRA_DEPOSIT_COMPILED_CODE, HYDRA_DEPOSIT_SCRIPT_HASH } = await import('./deposit-script');
+const { HYDRA_DEPOSIT_COMPILED_CODE, HYDRA_DEPOSIT_SCRIPT_HASH, LEGACY_HYDRA_DEPOSIT_SCRIPTS } =
+	await import('./deposit-script');
 const {
 	buildDepositRecoverTx,
 	DepositNotRecoverableError,
@@ -34,7 +37,7 @@ const DEPOSIT_DATUM =
 	'd8799f581c6a5b9ba16b74b39ca18e378075c6709ad7e442028e401c505f01135a1b000001a09459c3809fd8799fd8799f58206c96879502eec7ee84daedf8a8702aa96e137d5ce8ad7b1705039534fd723a8e00ff5f5840d8799fd8799fd8799f581ce2559df4629eac5176a6d585d3479551863188ee6242baf362d754c4ffd8799fd8799fd8799f581c9d5dbf261545c91c0a2bce4efd584024e420901ffbf052873b187b18cb5effffffffa240a1401a0011b0de581cc8fc35bde37cbf2a7a25bcb0be52ce7de8a60b3341b5af2fd0f7a324a145745348534d481a000f4240d87980d87a80ffffffffff';
 const DEADLINE_MS = 1_789_195_305_856n;
 const HEAD_ID = '6a5b9ba16b74b39ca18e378075c6709ad7e442028e401c505f01135a';
-const DEPOSIT_ADDRESS = 'addr_test1wr404ckr97v6kdru0wc4jc0qapx8gvzljzyvrfac40ugulcpczsyc';
+const DEPOSIT_ADDRESS = serializeAddressObj(scriptAddress(HYDRA_DEPOSIT_SCRIPT_HASH), 0);
 const OWNER =
 	'addr_test1qr39t805v202c5tk5m2ct568j4gcvvvgae3y9whnvtt4f3yatkljv929eywq527wfm7jfepqjq0lhuzjsua3s7cced0qdhh5vd';
 const FEE_ADDRESS = 'addr_test1vqau6vf2cc0p4s409yuyy4ep0nl0ax7zh3dj0vt4dlvtfmq48yln5';
@@ -78,8 +81,14 @@ function build(overrides: Partial<Parameters<typeof buildDepositRecoverTx>[0]> =
 }
 
 describe('HYDRA_DEPOSIT_COMPILED_CODE', () => {
-	it('is the script every 2.4.x deposit locks at', () => {
+	it('is the script every 2.5.0 deposit locks at', () => {
 		expect(resolveScriptHash(applyCborEncoding(HYDRA_DEPOSIT_COMPILED_CODE), 'V3')).toBe(HYDRA_DEPOSIT_SCRIPT_HASH);
+	});
+
+	it('keeps legacy 2.4.1 deposit script hashes matching their compiled code for L1 recovery', () => {
+		for (const [hash, code] of LEGACY_HYDRA_DEPOSIT_SCRIPTS) {
+			expect(resolveScriptHash(applyCborEncoding(code), 'V3')).toBe(hash);
+		}
 	});
 });
 
@@ -178,6 +187,21 @@ describe('buildDepositRecoverTx', () => {
 
 	it('refuses a deposit into another head', async () => {
 		await expect(build({ expectedHeadId: 'cd'.repeat(28) })).rejects.toMatchObject({ reason: 'wrong-head' });
+	});
+
+	it('recovers a legacy 2.4.1 deposit UTxO using the 2.4.1 deposit script', async () => {
+		const [legacyHash] = [...LEGACY_HYDRA_DEPOSIT_SCRIPTS.keys()];
+		const legacyAddress = serializeAddressObj(scriptAddress(legacyHash!), 0);
+		const legacyDeposit: UTxO = { ...depositUtxo, output: { ...depositUtxo.output, address: legacyAddress } };
+		const providerMock = {
+			get: jest.fn(() =>
+				Promise.resolve({ outputs: [{ address: legacyAddress, output_index: 0, consumed_by_tx: null }] }),
+			),
+			fetchUTxOs: jest.fn(() => Promise.resolve([legacyDeposit])),
+		};
+		await expect(fetchDepositUtxo(providerMock as never, depositUtxo.input.txHash)).resolves.toBe(legacyDeposit);
+		const built = await build({ depositUtxo: legacyDeposit });
+		expect(deserializeTx(built.unsignedTx).body().outputs()[0].address().toBech32()).toBe(OWNER);
 	});
 
 	it('needs a collateral UTxO in the fee wallet', async () => {

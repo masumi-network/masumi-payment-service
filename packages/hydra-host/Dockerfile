@@ -13,7 +13,7 @@
 #     restart policy cannot do. Whether the CONTAINER restarts is the
 #     orchestrator's call: see docs/hydra-host-deploy-droplet.md.
 
-ARG HYDRA_VERSION=2.4.1
+ARG HYDRA_VERSION=2.5.0
 # History: at 2.3.0, hydra-node published exactly two static builds
 # (x86_64-linux, aarch64-darwin) as GitHub Release zips, and the official
 # ghcr image was a linux/amd64-only manifest. Building this image for arm64
@@ -37,7 +37,7 @@ ARG HYDRA_VERSION=2.4.1
 # manifest digest: buildx resolves the right per-platform manifest out of an
 # index digest for whichever --platform it is building, but a per-arch
 # digest would pin one architecture regardless of --platform.
-ARG HYDRA_IMAGE_DIGEST=sha256:608ae9b336209a18d7f3c42f7ca2d73c51dcb1b90732e533dd3b8017485fa98a
+ARG HYDRA_IMAGE_DIGEST=sha256:efa208bcefdc4dfcb786af50829db0cbbb138ff0127811eebc37494ce345d1be
 # Must stay on the 3.5 minor line of the etcd that hydra-node ships
 # internally, confirmed by scanning the binary for its embedded go.etcd.io
 # module versions: `v3.5.25` (unchanged from 2.3.0 — see

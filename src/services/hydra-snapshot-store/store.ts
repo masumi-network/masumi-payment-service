@@ -13,6 +13,7 @@ export function signedSnapshotIdentityJson(frame: HydraSnapshotVerificationFrame
 		number: frame.snapshot.number,
 		version: frame.snapshot.version,
 		accumulator: frame.snapshot.accumulator,
+		appliedAccumulator: frame.snapshot.appliedAccumulator,
 		depositTxId: frame.snapshot.depositTxId ?? null,
 		signatures: frame.signatures.multiSignature,
 	});
@@ -20,12 +21,14 @@ export function signedSnapshotIdentityJson(frame: HydraSnapshotVerificationFrame
 
 /** Keep only the signed state and the party signatures, not unsigned transaction metadata. */
 export function signedSnapshotJson(frame: HydraSnapshotVerificationFrame): string {
-	const { headId, number, version, accumulator, utxo, utxoToCommit, utxoToDecommit, depositTxId } = frame.snapshot;
+	const { headId, number, version, accumulator, appliedAccumulator, utxo, utxoToCommit, utxoToDecommit, depositTxId } =
+		frame.snapshot;
 	const signedState = {
 		headId,
 		number,
 		version,
 		accumulator,
+		appliedAccumulator,
 		utxo,
 		utxoToCommit,
 		utxoToDecommit,

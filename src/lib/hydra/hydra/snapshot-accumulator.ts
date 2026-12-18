@@ -29,17 +29,19 @@ import { MAX_HYDRA_SNAPSHOT_OUTPUTS } from './snapshot-limits';
 
 const BLS_SCALAR_ORDER = bls12_381.fields.Fr.ORDER;
 const BLS_SCALAR_GENERATOR = 7n;
-const TRUSTED_SETUP_POINT_HEX_LENGTH = 96;
-const TRUSTED_SETUP_SHA256 = '08797579f6cfd5788eddc1a215d64dcfabd04acbcaf2953fb2c1afb830f43315';
-const TRUSTED_SETUP_G1_HEX =
-	HYDRA_KZG_G1_0 +
-	HYDRA_KZG_G1_1 +
-	HYDRA_KZG_G1_2 +
-	HYDRA_KZG_G1_3 +
-	HYDRA_KZG_G1_4 +
-	HYDRA_KZG_G1_5 +
-	HYDRA_KZG_G1_6 +
-	HYDRA_KZG_G1_7;
+const TRUSTED_SETUP_POINT_COUNT = 32768;
+const TRUSTED_SETUP_POINT_BYTES = 48;
+const TRUSTED_SETUP_SHA256 = 'e55607d39649fbec38c5c4e4df70b0c8316f77c84dd23c1fc92feb3580145752';
+const TRUSTED_SETUP_G1_CHUNKS = [
+	HYDRA_KZG_G1_0,
+	HYDRA_KZG_G1_1,
+	HYDRA_KZG_G1_2,
+	HYDRA_KZG_G1_3,
+	HYDRA_KZG_G1_4,
+	HYDRA_KZG_G1_5,
+	HYDRA_KZG_G1_6,
+	HYDRA_KZG_G1_7,
+] as const;
 
 function mod(value: bigint): bigint {
 	const reduced = value % BLS_SCALAR_ORDER;
@@ -124,27 +126,27 @@ function polynomialFromRoots(roots: bigint[]): bigint[] {
 	return polynomials[0];
 }
 
-let trustedSetupChecked = false;
+let trustedSetupBytes: Buffer | null = null;
 const trustedSetupPoints: Array<ReturnType<typeof bls12_381.G1.ProjectivePoint.fromHex>> = [];
 
 function getTrustedSetupPoints(count: number) {
-	if (!trustedSetupChecked) {
-		const setupBytes = Buffer.from(TRUSTED_SETUP_G1_HEX, 'hex');
+	if (trustedSetupBytes === null) {
+		const setupBytes = Buffer.concat(TRUSTED_SETUP_G1_CHUNKS.map((chunk) => Buffer.from(chunk, 'base64')));
 		if (
-			TRUSTED_SETUP_G1_HEX.length !== 4096 * TRUSTED_SETUP_POINT_HEX_LENGTH ||
+			setupBytes.length !== TRUSTED_SETUP_POINT_COUNT * TRUSTED_SETUP_POINT_BYTES ||
 			createHash('sha256').update(setupBytes).digest('hex') !== TRUSTED_SETUP_SHA256
 		) {
 			throw new HydraProtocolError('Bundled Hydra KZG trusted setup failed its integrity check');
 		}
-		trustedSetupChecked = true;
+		trustedSetupBytes = setupBytes;
 	}
 	while (trustedSetupPoints.length < count) {
 		const index = trustedSetupPoints.length;
-		const pointHex = TRUSTED_SETUP_G1_HEX.slice(
-			index * TRUSTED_SETUP_POINT_HEX_LENGTH,
-			(index + 1) * TRUSTED_SETUP_POINT_HEX_LENGTH,
+		const pointBytes = trustedSetupBytes.subarray(
+			index * TRUSTED_SETUP_POINT_BYTES,
+			(index + 1) * TRUSTED_SETUP_POINT_BYTES,
 		);
-		trustedSetupPoints.push(bls12_381.G1.ProjectivePoint.fromHex(pointHex));
+		trustedSetupPoints.push(bls12_381.G1.ProjectivePoint.fromHex(pointBytes));
 	}
 	return trustedSetupPoints.slice(0, count);
 }

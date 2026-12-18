@@ -44,8 +44,11 @@ export type HydraSnapshotProof = {
 	headId: string;
 	version: number;
 	number: number;
+	/** Signed pre-applied accumulator hash (`utxo ∪ utxoToDecommit`). */
 	accumulator: string;
-	/** C, the compressed G1 commitment to every output; its blake2b-256 is `accumulator`. */
+	/** Signed applied accumulator hash (`utxo ∪ utxoToCommit`), which `commitment` hashes to. */
+	appliedAccumulator: string;
+	/** C, the compressed G1 commitment to `utxo ∪ utxoToCommit`; its blake2b-256 is `appliedAccumulator`. */
 	commitment: string;
 	/** π, the compressed G1 witness that `walletOutput` is one of C's outputs. */
 	witness: string;
@@ -161,6 +164,7 @@ function signedFrame(proof: HydraSnapshotProof): HydraSnapshotVerificationFrame 
 			version: proof.version,
 			number: proof.number,
 			accumulator: proof.accumulator,
+			appliedAccumulator: proof.appliedAccumulator,
 			confirmed: [],
 			utxo: {},
 			utxoToCommit: proof.utxoToCommit == null ? null : frameUtxo(proof.utxoToCommit),
@@ -199,7 +203,7 @@ export function verifyHydraSnapshotProof(params: {
 		throw new Error('The wallet is on its way out of the head');
 	}
 	verifyHydraMembership({
-		accumulator: proof.accumulator,
+		accumulator: proof.appliedAccumulator,
 		commitment: proof.commitment,
 		witness: proof.witness,
 		serializedOutput: serializeHydraSnapshotOutput(frameOutput(output)),

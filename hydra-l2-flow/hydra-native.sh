@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
 # hydra-native.sh — run Hydra hydra-nodes NATIVELY on Apple Silicon (pinned to
-# HYDRA_VERSION, default 2.4.1).
+# HYDRA_VERSION, default 2.5.0).
 #
 # WHY: Hydra 2.2.0 added a Rust BLS accumulator (Partial Fanout). The published
 # linux/amd64 docker images run under Docker Desktop's Rosetta emulation on
@@ -53,20 +53,18 @@ DEMO="${DEMO:-${HYDRA_DEMO_DIR:-$( \
     [ -d "$d" ] && { (cd "$d" && pwd); break; }; \
   done )}}"
 
-HYDRA_VERSION="${HYDRA_VERSION:-2.4.1}"
+HYDRA_VERSION="${HYDRA_VERSION:-2.5.0}"
 # sha256 of the release zip, verified in ensure_bin whenever a release asset is
-# actually downloaded. Required on that path: every tag through 2.3.0 published
-# a zip, and the 2.3.0 value stays pinned so HYDRA_VERSION=2.3.0 verifies
-# exactly as it did on dev. 2.4.0 and 2.4.1 publish no release assets at all,
-# so ensure_bin falls back to the tag's CI artifact and checks the extracted
-# hydra-node binary against HYDRA_BINARY_SHA256 instead. Upstream publishes no
-# checksum for CI artifacts; the 2.4.1 value below was measured from the
-# aarch64-darwin artifact of Binaries run 33660882209 (commit 099f5dd7, the
-# commit tag 2.4.1 points at) on 2026-09-11. Re-pin it when HYDRA_VERSION
-# moves: download once, `shasum -a 256 hydra-node`, and set the value here.
+# actually downloaded. 2.5.0 resumed publishing release zips (verified against
+# GitHub release 2.5.0). 2.3.0 stays pinned for rollback/history, and 2.4.1
+# stays pinned via HYDRA_BINARY_SHA256 because 2.4.0/2.4.1 published no release
+# zips and fell back to CI artifacts.
 HYDRA_RELEASE_SHA256="${HYDRA_RELEASE_SHA256:-}"
-if [ -z "$HYDRA_RELEASE_SHA256" ] && [ "$HYDRA_VERSION" = '2.3.0' ]; then
-  HYDRA_RELEASE_SHA256='a9074d0b69cc7104ccad672c942da7c0c695b4dbdff5002fd503904fe24ad528'
+if [ -z "$HYDRA_RELEASE_SHA256" ]; then
+  case "$HYDRA_VERSION" in
+    2.5.0) HYDRA_RELEASE_SHA256='0a7ddda5da71c5fbe14a51c51331d5b855122a8a75557f488ff1fce143f0b0b6' ;;
+    2.3.0) HYDRA_RELEASE_SHA256='a9074d0b69cc7104ccad672c942da7c0c695b4dbdff5002fd503904fe24ad528' ;;
+  esac
 fi
 HYDRA_BINARY_SHA256="${HYDRA_BINARY_SHA256:-}"
 if [ -z "$HYDRA_BINARY_SHA256" ] && [ "$HYDRA_VERSION" = '2.4.1' ]; then
@@ -281,17 +279,13 @@ start_node_preprod(){
   if [ -n "$HYDRA_SCRIPTS_TX_IDS" ]; then
     script_source=(--hydra-scripts-tx-id "$HYDRA_SCRIPTS_TX_IDS")
   else
-    # Say so loudly. On 2.4.1 this fallback cannot start: --network preprod
-    # resolves upstream's published scripts, whose change output carries
-    # empty-asset-name tokens that the 2.4.1 Blockfrost client refuses to
-    # decode. The node dies with `BlockfrostClientError AssetNameMissing`
-    # seconds after logging initialUTxO — a message that names neither the
-    # scripts nor this variable, so an unset var reads as a chain-data problem
-    # and sends you hunting through wallet and script UTxOs. Cost a settle run
-    # on 2026-09-07.
-    c_red "  HYDRA_SCRIPTS_TX_IDS is unset — falling back to --network preprod."
-    c_red "  On 2.4.1 that fallback dies with 'BlockfrostClientError AssetNameMissing'."
-    c_red "  Set it to a self-published script set (see docs/hydra-2.4.1-upgrade-runbook.md)."
+    case "$HYDRA_VERSION" in
+      2.4.0|2.4.1)
+        c_red "  HYDRA_SCRIPTS_TX_IDS is unset — falling back to --network preprod."
+        c_red "  On ${HYDRA_VERSION} that fallback dies with 'BlockfrostClientError AssetNameMissing'."
+        c_red "  Set it to a self-published script set (see docs/hydra-2.4.1-upgrade-runbook.md)."
+        ;;
+    esac
     script_source=(--network preprod)
   fi
   ( "$NATIVE_BIN" \

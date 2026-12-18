@@ -30,7 +30,7 @@ type UpgradeSocket = Duplex & Partial<Pick<Socket, 'setTimeout' | 'setNoDelay'>>
 const LOOPBACK = '127.0.0.1';
 const PRE_DISPATCH_ERROR_HEADER = 'x-hydra-host-proxy-error';
 const NODE_NOT_CONNECTED = 'node-not-connected';
-const MAX_WS_MESSAGE_BYTES = 4 * 1024 * 1024;
+const MAX_WS_MESSAGE_BYTES = 16 * 1024 * 1024;
 const INIT_DISPATCH_TIMEOUT_MS = 10_000;
 /** How long a dispatch listens for the node refusing the InitTx; that answer comes at once. */
 const INIT_REFUSAL_WINDOW_MS = 3_000;

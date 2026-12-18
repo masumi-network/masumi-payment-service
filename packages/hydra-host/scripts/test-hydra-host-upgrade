@@ -1,0 +1,143 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+test_dir=$(mktemp -d)
+trap 'rm -rf "$test_dir"' EXIT
+
+mkdir -p "$test_dir/bin" "$test_dir/data" "$test_dir/backups"
+printf 'head-state\n' > "$test_dir/data/registry.json"
+
+log_file="$test_dir/commands.log"
+captured_env="$test_dir/captured.env"
+state_file="$test_dir/container.state"
+echo "true" > "$state_file"
+
+# Fake docker CLI recording every invocation and inspecting a realistic 2.4.1 container.
+cat > "$test_dir/bin/docker" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+echo "docker \$*" >> "$log_file"
+cmd=\$1
+shift
+case "\$cmd" in
+	inspect)
+		if [[ "\$1" == "--format" ]]; then
+			cat "$state_file"
+			exit 0
+		fi
+		cat <<'JSON'
+[
+  {
+    "Name": "/hydra-host",
+    "Config": {
+      "Image": "ghcr.io/masumi-network/masumi-payment-service-hydra-host@sha256:1111111111111111111111111111111111111111111111111111111111111111",
+      "StopTimeout": 250,
+      "Env": [
+        "PATH=/usr/local/sbin:/usr/local/bin:/usr/bin:/bin",
+        "HYDRA_VERSION=2.4.1",
+        "HYDRA_HOST_NETWORK=preprod",
+        "HYDRA_HOST_PUBLIC_HOST=hydra1.example.com",
+        "HYDRA_HOST_ADMIN_TOKEN=super-secret-admin-token-value-123456",
+        "HYDRA_HOST_SCRIPTS_TX_IDS=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      ],
+      "Labels": {
+        "org.opencontainers.image.version": "0.34.0",
+        "com.masumi.role": "hydra-host"
+      }
+    },
+    "HostConfig": {
+      "NetworkMode": "host",
+      "RestartPolicy": { "Name": "no", "MaximumRetryCount": 0 },
+      "Memory": 4294967296,
+      "Dns": ["127.0.0.53"]
+    },
+    "Mounts": [
+      { "Type": "bind", "Source": "$test_dir/data", "Destination": "/data", "RW": true },
+      { "Type": "bind", "Source": "/srv/hydra/blockfrost.txt", "Destination": "/run/secrets/blockfrost.txt", "RW": false }
+    ]
+  }
+]
+JSON
+		;;
+	create)
+		while [[ \$# -gt 0 ]]; do
+			if [[ "\$1" == "--env-file" ]]; then
+				cp "\$2" "$captured_env"
+				shift 2
+			else
+				shift
+			fi
+		done
+		echo "new-container-id"
+		;;
+	pull|stop|rename|start|rm)
+		exit 0
+		;;
+	*)
+		echo "unexpected docker command: \$cmd" >&2
+		exit 1
+		;;
+esac
+EOF
+chmod +x "$test_dir/bin/docker"
+
+cat > "$test_dir/bin/systemctl" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+echo "systemctl \$*" >> "$log_file"
+EOF
+chmod +x "$test_dir/bin/systemctl"
+
+target_image="ghcr.io/masumi-network/masumi-payment-service-hydra-host@sha256:2222222222222222222222222222222222222222222222222222222222222222"
+
+# 1. Floating tags are rejected by default.
+if PATH="$test_dir/bin:$PATH" "$script_dir/hydra-host-upgrade" --image ghcr.io/masumi-network/masumi-payment-service-hydra-host:latest --dry-run >/dev/null 2>&1; then
+	echo 'expected floating tag to be rejected' >&2
+	exit 1
+fi
+
+# 2. Dry-run redacts secrets, drops HYDRA_HOST_SCRIPTS_TX_IDS when asked, and does not touch docker state.
+dry_out=$(PATH="$test_dir/bin:$PATH" "$script_dir/hydra-host-upgrade" \
+	--image "$target_image" \
+	--clear-scripts-tx-ids \
+	--dry-run)
+if grep -q 'super-secret-admin-token-value-123456' <<< "$dry_out"; then
+	echo 'dry-run leaked secret token' >&2
+	exit 1
+fi
+grep -q 'HYDRA_HOST_ADMIN_TOKEN=<redacted>' <<< "$dry_out"
+grep -q 'cleared_scripts_tx_ids=yes' <<< "$dry_out"
+! grep -q 'docker pull' "$log_file"
+
+# 3. Full in-place upgrade pulls first, stops systemd, backs up /data, preserves flags + env without leaking secrets, and cleans up rollback container.
+: > "$log_file"
+PATH="$test_dir/bin:$PATH" "$script_dir/hydra-host-upgrade" \
+	--image "$target_image" \
+	--clear-scripts-tx-ids \
+	--backup-dir "$test_dir/backups" \
+	--no-firewall-refresh >/dev/null
+
+grep -q "^docker pull $target_image$" "$log_file"
+grep -q '^systemctl stop hydra-host$' "$log_file"
+grep -q '^docker rename hydra-host hydra-host-rollback-' "$log_file"
+grep -q '^docker create --name hydra-host --network host --restart no --stop-timeout 250 --memory 4294967296 --dns 127.0.0.53' "$log_file"
+grep -q "type=bind,source=$test_dir/data,target=/data" "$log_file"
+grep -q 'type=bind,source=/srv/hydra/blockfrost.txt,target=/run/secrets/blockfrost.txt,readonly' "$log_file"
+grep -q -- '--label com.masumi.role=hydra-host' "$log_file"
+! grep -q 'org.opencontainers.image.version' "$log_file"
+grep -q '^systemctl start hydra-host$' "$log_file"
+grep -q '^docker rm hydra-host-rollback-' "$log_file"
+
+# Secrets preserved inside --env-file; image defaults and cleared scripts dropped.
+grep -q '^HYDRA_HOST_ADMIN_TOKEN=super-secret-admin-token-value-123456$' "$captured_env"
+grep -q '^HYDRA_HOST_NETWORK=preprod$' "$captured_env"
+! grep -q '^HYDRA_HOST_SCRIPTS_TX_IDS=' "$captured_env"
+! grep -q '^HYDRA_VERSION=' "$captured_env"
+! grep -q '^PATH=' "$captured_env"
+
+# Backup archive contains /data contents.
+backup_tar=$(ls "$test_dir/backups"/hydra-data-*.tar.gz)
+tar -tzf "$backup_tar" | grep -q 'registry.json'
+
+echo 'Hydra Host in-place upgrade script checks passed'

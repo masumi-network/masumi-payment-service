@@ -8,6 +8,7 @@ export {
 	checkHydraHostPost,
 } from './host';
 export { hydraHostPauseStateGet, pauseHydraHostPost, resumeHydraHostPost } from './host/pause';
+export { hydraHostMigrationReadinessGet } from './host/migration-readiness';
 
 export { getOrListRelationsGet, deleteRelationDelete } from './relation';
 

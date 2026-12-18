@@ -16,7 +16,7 @@ import { NodeResponseError } from './errors.js';
 import { NodeClient } from './node-client.js';
 
 /** One byte beyond the payment service's established Hydra HTTP response cap. */
-const OVERSIZED_NODE_RESPONSE_BYTES = 4 * 1024 * 1024 + 1;
+const OVERSIZED_NODE_RESPONSE_BYTES = 16 * 1024 * 1024 + 1;
 const RESPONSE_CLOSE_TIMEOUT_MS = 1_000;
 
 const servers: Server[] = [];
