@@ -1,5 +1,4 @@
 import { adminAuthenticatedEndpointFactory } from '@masumi/payment-core/auth';
-import { CONFIG } from '@masumi/payment-core/config';
 import { z } from '@masumi/payment-core/zod';
 import { prisma } from '@masumi/payment-core/db';
 import { logger } from '@masumi/payment-core/logger';
@@ -37,7 +36,6 @@ import {
 import { toPrismaJsonValue } from '@/utils/json-value';
 import { getBlockfrostInstance } from '@/utils/blockfrost';
 import { decrypt } from '@/utils/security/encryption';
-import { lookupConfirmedChainTx } from '@/services/shared/chain-tx-lookup';
 import { forgetHeadFailedClosed } from '@/services/hydra-connection-manager/head-auto-disable-recovery';
 
 // --- Shared schemas ---
@@ -447,83 +445,11 @@ export const getOrListHeadsGet = adminAuthenticatedEndpointFactory.build({
 	},
 });
 
-type VerifiedPriorHydraFanouts = {
-	network: Network;
-	fanoutTxHashByHeadId: ReadonlyMap<string, string>;
-};
-
-/**
- * Re-observe every completed predecessor immediately before replacement.
- * Completion disconnects its Hydra evidence sockets, so the old DB marker is
- * not enough to detect a later L1 rollback. Network I/O stays outside the
- * Serializable transaction; createBoundHydraHead then locks the relation/head
- * rows and requires this exact head/hash set before creating anything.
- */
-export async function verifyPriorHydraFanouts(hydraRelationId: string): Promise<VerifiedPriorHydraFanouts> {
-	const relation = await prisma.hydraRelation.findUnique({
-		where: { id: hydraRelationId },
-		select: {
-			network: true,
-			LocalHotWallet: {
-				select: {
-					PaymentSource: {
-						select: {
-							network: true,
-							PaymentSourceConfig: { select: { rpcProviderApiKey: true } },
-						},
-					},
-				},
-			},
-			Heads: {
-				where: { status: HydraHeadStatus.Final },
-				select: { id: true, fanoutTxHash: true, reconciliationCompletedAt: true },
-			},
-		},
-	});
-	if (!relation) throw createHttpError(404, 'Hydra relation not found');
-	if (relation.Heads.length === 0) {
-		return { network: relation.network, fanoutTxHashByHeadId: new Map() };
-	}
-	if (relation.LocalHotWallet.PaymentSource.network !== relation.network) {
-		throw createHttpError(409, 'Hydra relation and observer payment source use different networks');
-	}
-	const rpcProviderApiKey = relation.LocalHotWallet.PaymentSource.PaymentSourceConfig?.rpcProviderApiKey;
-	if (!rpcProviderApiKey) throw createHttpError(503, 'Cannot independently re-confirm previous Hydra fanout');
-
-	const fanoutTxHashByHeadId = new Map<string, string>();
-	for (const head of relation.Heads) {
-		if (
-			head.reconciliationCompletedAt == null ||
-			head.fanoutTxHash == null ||
-			!/^[0-9a-f]{64}$/.test(head.fanoutTxHash) ||
-			fanoutTxHashByHeadId.has(head.id)
-		) {
-			throw createHttpError(
-				409,
-				'Previous Hydra head fanout is not independently confirmed or its L2 state is not fully adopted',
-			);
-		}
-		let result: Awaited<ReturnType<typeof lookupConfirmedChainTx>>;
-		try {
-			result = await lookupConfirmedChainTx({
-				network: relation.network,
-				rpcProviderApiKey,
-				txHash: head.fanoutTxHash,
-				requiredConfirmations: CONFIG.BLOCK_CONFIRMATIONS_THRESHOLD,
-			});
-		} catch {
-			throw createHttpError(503, 'Cannot independently re-confirm previous Hydra fanout');
-		}
-		if (result === 'transient-error') {
-			throw createHttpError(503, 'Cannot independently re-confirm previous Hydra fanout');
-		}
-		if (result !== 'confirmed-valid') {
-			throw createHttpError(409, 'Previous Hydra head fanout is no longer durably confirmed on L1');
-		}
-		fanoutTxHashByHeadId.set(head.id, head.fanoutTxHash);
-	}
-	return { network: relation.network, fanoutTxHashByHeadId };
-}
+export {
+	verifyPriorHydraFanouts,
+	type VerifiedPriorHydraFanouts,
+	type VerifiedSettlingHeadEvidence,
+} from './prior-head-evidence';
 
 /**
  * Bind the singular relation participants and create the head in one guarded

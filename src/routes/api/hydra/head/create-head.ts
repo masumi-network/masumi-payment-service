@@ -19,13 +19,20 @@ import createHttpError from 'http-errors';
 
 import { assertContestationPeriodAllowed } from '@/services/hydra-invite/provisioning';
 import { headInclude, verifyPriorHydraFanouts, type HydraHeadRecord } from './index';
-import { findPriorHeadBlocker, type PriorHeadBlocker } from './prior-head-blocker';
+import { findPriorHeadBlocker, SETTLING_HYDRA_HEAD_STATUSES, type PriorHeadBlocker } from './prior-head-blocker';
 
-const PRIOR_HEAD_BLOCKER_MESSAGES: Record<PriorHeadBlocker['kind'], string> = {
-	live: 'Hydra relation already has a non-final head',
-	unsettled: 'Previous Hydra head fanout is not independently confirmed or its L2 state is not fully adopted',
-	handoffs: 'Previous Hydra head still has unadopted fanout handoffs',
-};
+function describePriorHeadBlocker(blocker: PriorHeadBlocker): string {
+	switch (blocker.kind) {
+		case 'live':
+			return 'Hydra relation already has a non-final head';
+		case 'settling':
+			return `Previous Hydra head is still settling and cannot be replaced yet: ${blocker.reason}`;
+		case 'unsettled':
+			return 'Previous Hydra head fanout is not independently confirmed or its L2 state is not fully adopted';
+		case 'handoffs':
+			return 'Previous Hydra head still has unadopted fanout handoffs';
+	}
+}
 
 /**
  * Everything createBoundHydraHead refuses on about earlier heads, asked before
@@ -100,7 +107,7 @@ export async function createBoundHydraHead(input: {
 						`);
 						const blocker = await findPriorHeadBlocker(tx, { id: relation.id });
 						if (blocker !== null) {
-							throw createHttpError(409, PRIOR_HEAD_BLOCKER_MESSAGES[blocker.kind]);
+							throw createHttpError(409, describePriorHeadBlocker(blocker));
 						}
 
 						const priorFinalHeads = await tx.hydraHead.findMany({
@@ -117,6 +124,31 @@ export async function createBoundHydraHead(input: {
 							)
 						) {
 							throw createHttpError(409, 'Previous Hydra head fanout evidence changed during replacement verification');
+						}
+
+						const priorSettlingHeads = await tx.hydraHead.findMany({
+							where: {
+								hydraRelationId: relation.id,
+								status: { in: [...SETTLING_HYDRA_HEAD_STATUSES] },
+								retiredAt: null,
+							},
+							select: { id: true, headIdentifier: true, latestSnapshotNumber: true },
+						});
+						if (
+							priorSettlingHeads.length !== verifiedPriorFanouts.settlingHeadEvidenceByHeadId.size ||
+							priorSettlingHeads.some((head) => {
+								const verified = verifiedPriorFanouts.settlingHeadEvidenceByHeadId.get(head.id);
+								return (
+									verified === undefined ||
+									verified.headIdentifier !== head.headIdentifier ||
+									head.latestSnapshotNumber > verified.latestSnapshotNumber
+								);
+							})
+						) {
+							throw createHttpError(
+								409,
+								'Previous Hydra head settlement state changed during replacement verification; retry',
+							);
 						}
 
 						const localParticipant = await tx.hydraLocalParticipant.findUnique({

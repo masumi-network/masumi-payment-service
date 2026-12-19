@@ -79,6 +79,13 @@ export async function assertRelationHasNoLiveHead(input: RedemptionPair & { excl
 				'close and settle it before opening another, then ask them for a new invite',
 		);
 	}
+	if (blocker?.kind === 'settling') {
+		throw createHttpError(
+			409,
+			`your ${blocker.status.toLowerCase()} head with this counterparty on ${input.network} cannot be replaced yet (${blocker.reason}); ` +
+				'wait until that clears, then retry',
+		);
+	}
 	if (blocker?.kind === 'unsettled') {
 		throw createHttpError(
 			409,
