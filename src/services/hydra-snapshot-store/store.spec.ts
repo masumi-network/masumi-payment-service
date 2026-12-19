@@ -146,4 +146,19 @@ describe('persistVerifiedHydraSnapshot', () => {
 		expect(stored).toContain('"lovelace":2000000');
 		expect(stored).toContain('"746f6b656e":18446744073709551615');
 	});
+
+	it('omits appliedAccumulator for legacy Hydra 2.4.1 snapshots so pre-upgrade stored rows match', async () => {
+		const legacy = frame();
+		delete legacy.snapshot.appliedAccumulator;
+		const identity = signedSnapshotIdentityJson(legacy);
+		const storedJson = signedSnapshotJson(legacy);
+		expect(identity).not.toContain('appliedAccumulator');
+		expect(storedJson).not.toContain('appliedAccumulator');
+		mockFindUnique.mockResolvedValue({
+			headIdentifier: HEAD_ID,
+			signedIdentityJson: identity,
+		});
+		await expect(persistVerifiedHydraSnapshot('head-row', legacy)).resolves.toBeUndefined();
+		expect(mockCreate).not.toHaveBeenCalled();
+	});
 });

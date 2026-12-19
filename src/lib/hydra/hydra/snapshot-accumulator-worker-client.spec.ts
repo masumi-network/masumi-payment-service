@@ -19,9 +19,9 @@ const CHILD_TEST_TIMEOUT_MS = 35_000;
 
 /** Stands in for a worker thread: records what is posted, and replies on demand. */
 class FakeWorker extends EventEmitter {
-	readonly posted: Array<{ id: number; outputs: string[] }> = [];
+	readonly posted: Array<{ id: number; outputs: string[]; protocol?: string }> = [];
 	terminated = false;
-	postMessage(message: { id: number; outputs: string[] }) {
+	postMessage(message: { id: number; outputs: string[]; protocol?: string }) {
 		this.posted.push(message);
 	}
 	unref() {}
@@ -44,6 +44,20 @@ function fakeWorkers() {
 describe('createWorkerAccumulatorComputer', () => {
 	afterEach(() => {
 		jest.useRealTimers();
+	});
+
+	it('forwards the snapshot protocol to the worker and honors it on event-loop fallback', async () => {
+		const { workers, create } = fakeWorkers();
+		const compute = createWorkerAccumulatorComputer(create);
+		const result = compute(OUTPUTS, 'hydra-2.4.1');
+		expect(workers[0].posted[0]).toEqual(expect.objectContaining({ outputs: OUTPUTS, protocol: 'hydra-2.4.1' }));
+		workers[0].emit('error', new Error('Cannot find module dist/hydra-accumulator-worker.js'));
+		const hash241 = computeHydraAccumulatorHash(OUTPUTS, 'hydra-2.4.1');
+		const hash250 = computeHydraAccumulatorHash(OUTPUTS, 'hydra-2.5.0');
+		expect(hash241).not.toBe(hash250);
+		await expect(result).resolves.toBe(hash241);
+		expect(compute(OUTPUTS, 'hydra-2.4.1')).toBe(hash241);
+		expect(compute(OUTPUTS, 'hydra-2.5.0')).toBe(hash250);
 	});
 
 	it('answers with the hash the worker computed', async () => {

@@ -40,6 +40,7 @@ async function openReadOnlyContestNode(headId: string): Promise<HydraNode> {
 		localVerificationKey,
 		remoteVerificationKeys,
 		reconciledHistoryCursor,
+		snapshotProtocol,
 	} = await loadValidatedHeadConfiguration(headId, { readOnlyContestObserver: true });
 	const node = new HydraNode({
 		httpUrl: nodeUrls.httpUrl,
@@ -53,6 +54,7 @@ async function openReadOnlyContestNode(headId: string): Promise<HydraNode> {
 		authToken: nodeAuthToken,
 		guardHostDestination: true,
 		computeSnapshotAccumulator: snapshotAccumulator,
+		snapshotProtocol: snapshotProtocol ?? 'hydra-2.5.0',
 		persistVerifiedSnapshot: (frame) => persistVerifiedHydraSnapshot(headId, frame),
 	});
 	try {

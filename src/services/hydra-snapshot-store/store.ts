@@ -13,7 +13,9 @@ export function signedSnapshotIdentityJson(frame: HydraSnapshotVerificationFrame
 		number: frame.snapshot.number,
 		version: frame.snapshot.version,
 		accumulator: frame.snapshot.accumulator,
-		appliedAccumulator: frame.snapshot.appliedAccumulator,
+		...(frame.snapshot.appliedAccumulator !== undefined
+			? { appliedAccumulator: frame.snapshot.appliedAccumulator }
+			: {}),
 		depositTxId: frame.snapshot.depositTxId ?? null,
 		signatures: frame.signatures.multiSignature,
 	});
@@ -28,7 +30,7 @@ export function signedSnapshotJson(frame: HydraSnapshotVerificationFrame): strin
 		number,
 		version,
 		accumulator,
-		appliedAccumulator,
+		...(appliedAccumulator !== undefined ? { appliedAccumulator } : {}),
 		utxo,
 		utxoToCommit,
 		utxoToDecommit,

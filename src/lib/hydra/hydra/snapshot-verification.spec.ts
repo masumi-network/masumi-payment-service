@@ -1086,3 +1086,64 @@ describe('hydraSnapshotSignableBytes (Hydra 2.4 commit slot)', () => {
 		expect(() => hydraSnapshotSignableBytes(withDeposit('a'.repeat(63)))).toThrow(HydraProtocolError); // valid hex, wrong length
 	});
 });
+
+const RECORDED_241 = JSON.parse(
+	readFileSync(
+		path.join(process.cwd(), 'src/lib/hydra/hydra/__fixtures__/recorded-signed-snapshots-2.4.1.json'),
+		'utf8',
+	),
+) as {
+	headId: string;
+	partyKeys: string[];
+	withDeposit: HydraSnapshotVerificationFrame;
+	withoutDeposit: HydraSnapshotVerificationFrame;
+	withDecommit: HydraSnapshotVerificationFrame;
+};
+const recorded241 = (which: 'withDeposit' | 'withoutDeposit' | 'withDecommit'): HydraSnapshotVerificationFrame =>
+	JSON.parse(JSON.stringify(RECORDED_241[which])) as HydraSnapshotVerificationFrame;
+
+describe('Hydra 2.4.1 legacy snapshot compatibility', () => {
+	it('verifies real recorded 2.4.1 multisignatures across deposit, settled, and decommit frames', () => {
+		const withDeposit = verifyHydraSnapshot(recorded241('withDeposit'), RECORDED_241.partyKeys, 'hydra-2.4.1');
+		expect(withDeposit.number).toBe(1);
+		expect(withDeposit.committedOutputs.size).toBe(1);
+
+		const withoutDeposit = verifyHydraSnapshot(recorded241('withoutDeposit'), RECORDED_241.partyKeys, 'hydra-2.4.1');
+		expect(withoutDeposit.number).toBe(2);
+		expect(withoutDeposit.outputs.size).toBe(2);
+
+		const withDecommit = verifyHydraSnapshot(recorded241('withDecommit'), RECORDED_241.partyKeys, 'hydra-2.4.1');
+		expect(withDecommit.number).toBe(20);
+		expect(withDecommit.decommitOutputs.size).toBe(1);
+	});
+
+	it('never downgrades a 2.5.0 host to 2.4.1 and rejects 2.5.0 frames on a 2.4.1 host', () => {
+		expect(() => verifyHydraSnapshot(recorded241('withDeposit'), RECORDED_241.partyKeys)).toThrow(/appliedAccumulator/);
+		expect(() => verifyHydraSnapshot(recorded241('withoutDeposit'), RECORDED_241.partyKeys, 'hydra-2.5.0')).toThrow(
+			/appliedAccumulator/,
+		);
+		expect(() => verifyHydraSnapshot(recorded250('withDeposit'), RECORDED_250.partyKeys, 'hydra-2.4.1')).toThrow(
+			/appliedAccumulator/,
+		);
+	});
+
+	it('fails closed on tampered 2.4.1 accumulator, outputs, signatures, or party order', () => {
+		const keys = RECORDED_241.partyKeys;
+
+		const badAccumulator = recorded241('withoutDeposit');
+		badAccumulator.snapshot.accumulator = '00'.repeat(32);
+		expect(() => verifyHydraSnapshot(badAccumulator, keys, 'hydra-2.4.1')).toThrow(/signature/);
+
+		const badOutput = recorded241('withoutDeposit');
+		badOutput.snapshot.utxo[`${'33'.repeat(32)}#0`] = output({ lovelace: 5_000_000 });
+		expect(() => verifyHydraSnapshot(badOutput, keys, 'hydra-2.4.1')).toThrow(/accumulator/);
+
+		const badSignature = recorded241('withDeposit');
+		badSignature.signatures.multiSignature[0] = '00'.repeat(64);
+		expect(() => verifyHydraSnapshot(badSignature, keys, 'hydra-2.4.1')).toThrow(/signature/);
+
+		expect(() => verifyHydraSnapshot(recorded241('withDeposit'), [...keys].reverse(), 'hydra-2.4.1')).toThrow(
+			/signature/,
+		);
+	});
+});

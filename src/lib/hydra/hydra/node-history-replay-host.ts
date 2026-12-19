@@ -1,6 +1,7 @@
 import type { HydraProtocolError } from './errors';
 import type * as l2Mint from './l2-mint-tally';
 import type { HydraAccumulatorComputer } from './snapshot-accumulator-worker-client';
+import type { HydraSnapshotProtocol } from './snapshot-limits';
 import type { DecommitSettledData, DepositRecordedData, HydraConfirmedTransaction } from './types';
 import type { HydraSnapshotVerificationFrame } from './snapshot-verification';
 
@@ -13,6 +14,8 @@ export interface HistoryReplayHost {
 	readonly orderedSnapshotVerificationKeys: string[] | undefined;
 	/** Computes snapshot accumulators; defaults to the event loop. */
 	readonly computeSnapshotAccumulator?: HydraAccumulatorComputer;
+	/** Snapshot wire/KZG protocol pinned from the Host's reported Hydra version; defaults to Hydra 2.5.0. */
+	readonly snapshotProtocol?: HydraSnapshotProtocol;
 	/** Throws (and latches) when the frame announces event-log rotation. */
 	assertPersistenceReplayIsSupported(message: unknown): void;
 	bindSnapshotPartyOrder(message: unknown): void;

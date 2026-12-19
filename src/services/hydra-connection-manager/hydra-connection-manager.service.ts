@@ -244,6 +244,7 @@ export class HydraConnectionManager {
 			localVerificationKey,
 			remoteVerificationKeys,
 			reconciledHistoryCursor,
+			snapshotProtocol,
 		} = await loadValidatedHeadConfiguration(head.id);
 		const relation = configuredHead.HydraRelation;
 		await this.probeNode(head.id, nodeUrls.httpUrl, nodeAuthToken);
@@ -287,6 +288,7 @@ export class HydraConnectionManager {
 			authToken: nodeAuthToken,
 			guardHostDestination: true,
 			computeSnapshotAccumulator: snapshotAccumulator,
+			snapshotProtocol,
 			persistVerifiedSnapshot: (frame) => persistVerifiedHydraSnapshot(head.id, frame),
 		};
 

@@ -53,13 +53,30 @@ describe('read-only contest observer', () => {
 				guardHostDestination: true,
 				authToken: 'user-token',
 				snapshotVerificationKeys: ['local', 'remote'],
+				snapshotProtocol: 'hydra-2.5.0',
 				retainConfirmedTransactions: false,
 			}),
 		);
 		await releaseUnusedContestObservers(new Set());
 		expect(mockDisconnect).toHaveBeenCalledTimes(1);
+		mockLoad.mockResolvedValueOnce({
+			configuredHead: {
+				headIdentifier: 'a'.repeat(56),
+			},
+			nodeUrls: { httpUrl: 'http://127.0.0.1:4001', wsUrl: 'ws://127.0.0.1:4001' },
+			nodeAuthToken: 'user-token',
+			localVerificationKey: 'local',
+			remoteVerificationKeys: ['remote'],
+			reconciledHistoryCursor: undefined,
+			snapshotProtocol: 'hydra-2.4.1',
+		});
 		await readOnlyContestNode('head-1');
 		expect(mockLoad).toHaveBeenCalledTimes(2);
+		expect(mockConstruct).toHaveBeenLastCalledWith(
+			expect.objectContaining({
+				snapshotProtocol: 'hydra-2.4.1',
+			}),
+		);
 		await releaseUnusedContestObservers(new Set());
 	});
 

@@ -538,11 +538,15 @@ export const snapshotConfirmedMessageSchema = z.looseObject({
 			.transform((value) => value.toLowerCase()),
 		// Hydra 2.4.2+ (GHSA-f825-9gwc-h5xq): KZG commitment to utxo ∪ utxoToCommit
 		// (what the head owes after a pending L1 increment/decrement lands). Signed
-		// alongside `accumulator` (utxo ∪ utxoToDecommit).
+		// alongside `accumulator` (utxo ∪ utxoToDecommit). Optional at schema parse
+		// time so legacy 2.4.1 heads can still be replayed and settled during
+		// migration; `verifyHydraSnapshotSignatures` strictly requires it on 2.5.0
+		// heads and strictly forbids it on 2.4.1 heads.
 		appliedAccumulator: z
 			.string()
 			.regex(/^[0-9a-fA-F]{64}$/)
-			.transform((value) => value.toLowerCase()),
+			.transform((value) => value.toLowerCase())
+			.optional(),
 		confirmed: z.array(hydraTransactionSchema).max(MAX_HYDRA_CONFIRMED_TRANSACTIONS_PER_FRAME),
 		utxo: hydraSnapshotUtxoSchema,
 		utxoToCommit: hydraSnapshotUtxoSchema.nullable(),

@@ -192,10 +192,17 @@ describe('snapshotConfirmedMessageSchema', () => {
 		expect(result.snapshot.depositTxId).toBeUndefined();
 	});
 
-	it('rejects a snapshot missing appliedAccumulator', () => {
+	it('allows missing appliedAccumulator for legacy Hydra 2.4.1 frames and rejects malformed values', () => {
 		const base = makeSnapshotConfirmed([]);
 		const { appliedAccumulator: _omitted, ...withoutApplied } = base.snapshot;
-		expect(() => snapshotConfirmedMessageSchema.parse({ ...base, snapshot: withoutApplied })).toThrow();
+		const parsed = snapshotConfirmedMessageSchema.parse({ ...base, snapshot: withoutApplied });
+		expect(parsed.snapshot.appliedAccumulator).toBeUndefined();
+		expect(() =>
+			snapshotConfirmedMessageSchema.parse({
+				...base,
+				snapshot: { ...base.snapshot, appliedAccumulator: 'not-hex' },
+			}),
+		).toThrow();
 	});
 });
 
