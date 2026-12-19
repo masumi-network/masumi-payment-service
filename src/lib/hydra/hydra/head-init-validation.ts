@@ -12,6 +12,7 @@ export const HYDRA_HEAD_V2_ASSET_NAME_HEX = '4879647261486561645632';
 export const DEFAULT_HYDRA_HEAD_SCRIPT_HASH = '89b3a80b70c0978c01c6123c6b685cda7adb4540e3693e58c207480b';
 
 const HYDRA_23_HEAD_SCRIPT_HASH = '2b91a7e666575a2465b8c7f6a7f960d5870cf13694a67f3215e014c5';
+export const HYDRA_241_HEAD_SCRIPT_HASH = '1d511733200df551c8cd8cddb3160ed39087af815638be37a1b80ffd';
 
 /**
  * Script hashes of head versions this deployment has EVER opened a real head
@@ -25,7 +26,7 @@ const HYDRA_23_HEAD_SCRIPT_HASH = '2b91a7e666575a2465b8c7f6a7f960d5870cf13694a67
  */
 export const LEGACY_HYDRA_HEAD_SCRIPT_HASHES: readonly string[] = [
 	HYDRA_23_HEAD_SCRIPT_HASH, // hydra-node 2.3.0 vHead (7-field OpenDatum)
-	'1d511733200df551c8cd8cddb3160ed39087af815638be37a1b80ffd', // hydra-node 2.4.1 vHead (8-field OpenDatum)
+	HYDRA_241_HEAD_SCRIPT_HASH, // hydra-node 2.4.1 vHead (8-field OpenDatum)
 ];
 
 /** Every head script hash an observation path must still accept: the current pin plus every legacy one. */
@@ -458,6 +459,72 @@ export async function verifyHydraHeadInitOnChain(options: {
 			options.depositPeriodSeconds === undefined ? undefined : options.depositPeriodSeconds * 1000n,
 	});
 	return { initTxHash, depositPeriodMilliseconds };
+}
+
+/**
+ * Read the immutable `vHead` script hash from a head's L1 InitTx.
+ *
+ * Unlike `HydraHost.hydraVersion`, the script hash that minted `HydraHeadV2`
+ * is fixed on chain at Init time and cannot be changed by a misconfigured or
+ * compromised Host later.
+ */
+export async function observeHydraHeadScriptHashOnChain(options: {
+	observer: HydraHeadChainObserver;
+	headId: string;
+	initTxHash?: string | null;
+	headScriptHash?: string;
+	observerTimeoutMs?: number;
+}): Promise<string | null> {
+	const headId = normalizeHex(options.headId, 56, 'Hydra head id');
+	const acceptedHeadScriptHashes = knownHydraHeadScriptHashes(options.headScriptHash);
+	const stateToken = `${headId}${HYDRA_HEAD_V2_ASSET_NAME_HEX}`;
+	const observerTimeoutMs = options.observerTimeoutMs ?? DEFAULT_HEAD_INIT_OBSERVER_TIMEOUT_MS;
+	const { initTxHash, transaction } = await withObserverTimeout(
+		(async () => {
+			let resolvedInitTxHash: string;
+			if (options.initTxHash) {
+				resolvedInitTxHash = normalizeHex(options.initTxHash, 64, 'Hydra InitTx hash');
+			} else {
+				let transactions: Array<{ tx_hash: string }>;
+				try {
+					transactions = await options.observer.assetsTransactions(stateToken, {
+						page: 1,
+						order: 'asc',
+						count: 1,
+					});
+				} catch (error) {
+					throw new HydraHeadInitObservationError('Hydra InitTx index lookup is temporarily unavailable', {
+						cause: error,
+					});
+				}
+				if (transactions.length === 0) {
+					throw new HydraHeadInitObservationError('Hydra InitTx has not been indexed yet');
+				}
+				resolvedInitTxHash = normalizeHex(transactions[0]?.tx_hash ?? '', 64, 'Hydra InitTx hash');
+			}
+			let transaction: { hash: string; outputs: HydraHeadChainOutput[] };
+			try {
+				transaction = await options.observer.txsUtxos(resolvedInitTxHash);
+			} catch (error) {
+				throw new HydraHeadInitObservationError('Hydra InitTx output lookup is temporarily unavailable', {
+					cause: error,
+				});
+			}
+			return { initTxHash: resolvedInitTxHash, transaction };
+		})(),
+		observerTimeoutMs,
+	);
+	if (normalizeHex(transaction.hash, 64, 'Hydra InitTx response hash') !== initTxHash) {
+		return null;
+	}
+	const matchingOutputs = transaction.outputs.filter((output) => {
+		const stateTokenQuantity = output.amount
+			.filter(({ unit }) => unit.toLowerCase() === stateToken)
+			.reduce((sum, { quantity }) => sum + parseQuantity(quantity), 0n);
+		return stateTokenQuantity === 1n && acceptedHeadScriptHashes.has(paymentScriptHash(output.address) ?? '');
+	});
+	if (matchingOutputs.length !== 1) return null;
+	return paymentScriptHash(matchingOutputs[0].address) ?? null;
 }
 
 /** Minimal L1 surface needed to resolve the chain-replay anchor of an InitTx. */

@@ -2,8 +2,12 @@ import { FixedTransaction } from '@emurgo/cardano-serialization-lib-nodejs';
 import { createPublicKey, verify as verifyEd25519Signature } from 'node:crypto';
 
 import { HydraProtocolError } from './errors';
-import { MAX_HYDRA_SNAPSHOT_OUTPUTS } from './schemas';
 import { computeHydraAccumulatorHash } from './snapshot-accumulator';
+import {
+	MAX_HYDRA_241_SNAPSHOT_OUTPUTS,
+	MAX_HYDRA_SNAPSHOT_OUTPUTS,
+	type HydraSnapshotProtocol,
+} from './snapshot-limits';
 import {
 	serializeCardanoTransactionOutput,
 	serializeHydraSnapshotOutput,
@@ -42,7 +46,8 @@ export type HydraSnapshotVerificationFrame = {
 		version: number;
 		number: number;
 		accumulator: string;
-		appliedAccumulator: string;
+		/** Present in Hydra 2.5.0+; absent in legacy Hydra 2.4.1 snapshots. */
+		appliedAccumulator?: string;
 		confirmed: HydraTransaction[];
 		utxo: SnapshotUtxo;
 		utxoToCommit: SnapshotUtxo | null;
@@ -124,7 +129,11 @@ function parseFanoutReference(
 	return { txHash, outputIndex, snapshotNumber, serializedOutput };
 }
 
-export function canonicalSnapshotOutputs(snapshot: HydraSnapshotVerificationFrame['snapshot']): Map<string, string> {
+export function canonicalSnapshotOutputs(
+	snapshot: HydraSnapshotVerificationFrame['snapshot'],
+	protocol: HydraSnapshotProtocol = 'hydra-2.5.0',
+): Map<string, string> {
+	const maxOutputs = protocol === 'hydra-2.4.1' ? MAX_HYDRA_241_SNAPSHOT_OUTPUTS : MAX_HYDRA_SNAPSHOT_OUTPUTS;
 	const result = new Map<string, string>();
 	for (const utxo of [snapshot.utxo, snapshot.utxoToCommit ?? {}, snapshot.utxoToDecommit ?? {}]) {
 		for (const [reference, output] of Object.entries(utxo)) {
@@ -135,8 +144,8 @@ export function canonicalSnapshotOutputs(snapshot: HydraSnapshotVerificationFram
 			result.set(canonicalReference, serializeHydraSnapshotOutput(output));
 		}
 	}
-	if (result.size > MAX_HYDRA_SNAPSHOT_OUTPUTS) {
-		throw new HydraProtocolError(`Hydra snapshot exceeded the ${MAX_HYDRA_SNAPSHOT_OUTPUTS}-output KZG limit`);
+	if (result.size > maxOutputs) {
+		throw new HydraProtocolError(`Hydra snapshot exceeded the ${maxOutputs}-output KZG limit`);
 	}
 	return result;
 }
@@ -330,19 +339,23 @@ export function resolveVerifiedHydraFanoutReference(
  */
 export type SignedHydraSnapshot = {
 	frame: HydraSnapshotVerificationFrame;
+	protocol: HydraSnapshotProtocol;
 	outputs: Map<string, string>;
-	/** Outputs committed by `snapshot.accumulator` (`utxo ∪ utxoToDecommit`). */
+	/** Outputs committed by `snapshot.accumulator` (`utxo ∪ utxoToDecommit`) in Hydra 2.5.0. */
 	preAppliedOutputs: Map<string, string>;
-	/** Outputs committed by `snapshot.appliedAccumulator` (`utxo ∪ utxoToCommit`). */
+	/** Outputs committed by `snapshot.appliedAccumulator` (`utxo ∪ utxoToCommit`) in Hydra 2.5.0. */
 	appliedOutputs: Map<string, string>;
 };
 
-export function canonicalSnapshotPartitions(snapshot: HydraSnapshotVerificationFrame['snapshot']): {
+export function canonicalSnapshotPartitions(
+	snapshot: HydraSnapshotVerificationFrame['snapshot'],
+	protocol: HydraSnapshotProtocol = 'hydra-2.5.0',
+): {
 	outputs: Map<string, string>;
 	preAppliedOutputs: Map<string, string>;
 	appliedOutputs: Map<string, string>;
 } {
-	const outputs = canonicalSnapshotOutputs(snapshot);
+	const outputs = canonicalSnapshotOutputs(snapshot, protocol);
 	const preAppliedOutputs = new Map<string, string>();
 	const appliedOutputs = new Map<string, string>();
 	for (const reference of Object.keys(snapshot.utxo)) {
@@ -362,19 +375,32 @@ export function canonicalSnapshotPartitions(snapshot: HydraSnapshotVerificationF
 	return { outputs, preAppliedOutputs, appliedOutputs };
 }
 
+export function computeSignedSnapshotAccumulators(
+	signed: SignedHydraSnapshot,
+	computeAccumulator: (
+		outputs: string[],
+		protocol?: HydraSnapshotProtocol,
+	) => string | Promise<string> = computeHydraAccumulatorHash,
+): { preApplied: string | Promise<string>; applied: string | Promise<string> | undefined } {
+	if (signed.protocol === 'hydra-2.4.1') {
+		return { preApplied: computeAccumulator([...signed.outputs.values()], 'hydra-2.4.1'), applied: undefined };
+	}
+	const hasPending =
+		Object.keys(signed.frame.snapshot.utxoToCommit ?? {}).length > 0 ||
+		Object.keys(signed.frame.snapshot.utxoToDecommit ?? {}).length > 0;
+	const preApplied = computeAccumulator([...signed.preAppliedOutputs.values()], 'hydra-2.5.0');
+	const applied = hasPending ? computeAccumulator([...signed.appliedOutputs.values()], 'hydra-2.5.0') : preApplied;
+	return { preApplied, applied };
+}
+
 export function verifyHydraSnapshot(
 	frame: HydraSnapshotVerificationFrame,
 	orderedVerificationKeys: readonly string[],
+	protocol: HydraSnapshotProtocol = 'hydra-2.5.0',
 ): VerifiedHydraSnapshot {
-	const signed = verifyHydraSnapshotSignatures(frame, orderedVerificationKeys);
-	const computedAccumulator = computeHydraAccumulatorHash(signed.preAppliedOutputs.values());
-	const hasPending =
-		Object.keys(frame.snapshot.utxoToCommit ?? {}).length > 0 ||
-		Object.keys(frame.snapshot.utxoToDecommit ?? {}).length > 0;
-	const computedAppliedAccumulator = hasPending
-		? computeHydraAccumulatorHash(signed.appliedOutputs.values())
-		: computedAccumulator;
-	return completeHydraSnapshotVerification(signed, computedAccumulator, computedAppliedAccumulator);
+	const signed = verifyHydraSnapshotSignatures(frame, orderedVerificationKeys, protocol);
+	const { preApplied, applied } = computeSignedSnapshotAccumulators(signed);
+	return completeHydraSnapshotVerification(signed, preApplied as string, applied as string | undefined);
 }
 
 /**
@@ -385,6 +411,7 @@ export function verifyHydraSnapshot(
 export function verifyHydraSnapshotSignatures(
 	frame: HydraSnapshotVerificationFrame,
 	orderedVerificationKeys: readonly string[],
+	protocol: HydraSnapshotProtocol = 'hydra-2.5.0',
 ): SignedHydraSnapshot {
 	if (frame.headId !== frame.snapshot.headId) {
 		throw new HydraProtocolError('SnapshotConfirmed top-level and signed snapshot head identifiers differed');
@@ -397,7 +424,7 @@ export function verifyHydraSnapshotSignatures(
 	) {
 		throw new HydraProtocolError('SnapshotConfirmed signature count did not match the configured unique party set');
 	}
-	const signableBytes = hydraSnapshotSignableBytes(frame);
+	const signableBytes = hydraSnapshotSignableBytes(frame, protocol);
 	for (let index = 0; index < rawVerificationKeys.length; index++) {
 		const publicKey = createPublicKey({
 			key: Buffer.concat([ED25519_SPKI_PREFIX, Buffer.from(rawVerificationKeys[index], 'hex')]),
@@ -418,21 +445,35 @@ export function verifyHydraSnapshotSignatures(
 	// KZG recomputation is intentionally after the cheap Ed25519 gate. An
 	// unauthenticated websocket peer must not be able to force polynomial/MSM
 	// work with arbitrary maximum-size states.
-	const { outputs, preAppliedOutputs, appliedOutputs } = canonicalSnapshotPartitions(frame.snapshot);
-	return { frame, outputs, preAppliedOutputs, appliedOutputs };
+	const { outputs, preAppliedOutputs, appliedOutputs } = canonicalSnapshotPartitions(frame.snapshot, protocol);
+	return { frame, protocol, outputs, preAppliedOutputs, appliedOutputs };
 }
 
-/** Accept a signature-verified snapshot whose accumulators match both owed UTxO sets. */
+/** Accept a signature-verified snapshot whose accumulator(s) match its committed UTxO set(s). */
 export function completeHydraSnapshotVerification(
-	{ frame, outputs }: SignedHydraSnapshot,
+	{ frame, protocol, outputs }: SignedHydraSnapshot,
 	computedAccumulator: string,
-	computedAppliedAccumulator: string,
+	computedAppliedAccumulator?: string,
 ): VerifiedHydraSnapshot {
-	if (computedAccumulator !== frame.snapshot.accumulator.toLowerCase()) {
-		throw new HydraProtocolError('SnapshotConfirmed accumulator did not match its canonical pre-applied UTxO state');
-	}
-	if (computedAppliedAccumulator !== frame.snapshot.appliedAccumulator.toLowerCase()) {
-		throw new HydraProtocolError('SnapshotConfirmed appliedAccumulator did not match its canonical applied UTxO state');
+	if (protocol === 'hydra-2.4.1') {
+		if (frame.snapshot.appliedAccumulator !== undefined) {
+			throw new HydraProtocolError('Hydra 2.4.1 SnapshotConfirmed must not include appliedAccumulator');
+		}
+		if (computedAccumulator !== frame.snapshot.accumulator.toLowerCase()) {
+			throw new HydraProtocolError('SnapshotConfirmed accumulator did not match its canonical UTxO state');
+		}
+	} else {
+		if (frame.snapshot.appliedAccumulator === undefined || computedAppliedAccumulator === undefined) {
+			throw new HydraProtocolError('Hydra 2.5.0 SnapshotConfirmed is missing appliedAccumulator');
+		}
+		if (computedAccumulator !== frame.snapshot.accumulator.toLowerCase()) {
+			throw new HydraProtocolError('SnapshotConfirmed accumulator did not match its canonical pre-applied UTxO state');
+		}
+		if (computedAppliedAccumulator !== frame.snapshot.appliedAccumulator.toLowerCase()) {
+			throw new HydraProtocolError(
+				'SnapshotConfirmed appliedAccumulator did not match its canonical applied UTxO state',
+			);
+		}
 	}
 	return {
 		headId: frame.snapshot.headId,

@@ -108,6 +108,13 @@ describe('Hydra 2.5 escrow membership', () => {
 		};
 		await expect(disputeMembership(duplicate, member)).rejects.toThrow('history unavailable');
 	});
+	it('refuses legacy Hydra 2.4.1 snapshots missing appliedAccumulator', async () => {
+		const legacy = {
+			...frame,
+			snapshot: { ...frame.snapshot, appliedAccumulator: undefined },
+		};
+		await expect(disputeMembership(legacy, member)).rejects.toThrow('history unavailable');
+	});
 });
 
 it('links the producer to a buyer-witnessed lock, rejecting omitted steps and substituted references', async () => {

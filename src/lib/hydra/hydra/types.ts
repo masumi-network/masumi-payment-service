@@ -1,5 +1,6 @@
 import { HydraHeadStatus } from '@/generated/prisma/client';
 import type { HydraAccumulatorComputer } from './snapshot-accumulator-worker-client';
+import type { HydraSnapshotProtocol } from './snapshot-limits';
 import type { HydraSnapshotVerificationFrame } from './snapshot-verification';
 
 export enum MessageTag {
@@ -275,6 +276,8 @@ export type HydraNodeConfig = {
 	guardHostDestination?: boolean;
 	/** Computes history snapshot accumulators; defaults to the event loop. */
 	computeSnapshotAccumulator?: HydraAccumulatorComputer;
+	/** Snapshot wire/KZG protocol pinned from the Host's reported Hydra version; defaults to Hydra 2.5.0. */
+	snapshotProtocol?: HydraSnapshotProtocol;
 	/**
 	 * Persist each verified signed snapshot before replay accepts it. Replay also
 	 * calls it, without waiting, for a signed snapshot it rejects.

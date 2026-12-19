@@ -88,6 +88,7 @@ export async function escrowHistory(
  */
 export async function disputeMembership(frame: HydraSnapshotVerificationFrame, member: string) {
 	const { number, version, accumulator, appliedAccumulator } = frame.snapshot;
+	if (appliedAccumulator === undefined) unavailable();
 	const { outputs, appliedOutputs, preAppliedOutputs } = canonicalSnapshotPartitions(frame.snapshot);
 	if (
 		[...outputs.values()].filter((value) => value === member).length !== 1 ||
