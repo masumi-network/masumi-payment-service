@@ -148,8 +148,11 @@ export async function validateHydraRepair(params: { kind: RepairTargetKind; requ
 		!headParticipantsMatch(decoded, params.kind, head, request.paymentSourceId)
 	)
 		return fail('Hydra repair datum does not match the request or head participants');
-	if (!evidence.requiredSignerVkeys.includes(decoded.buyerVkey) || !evidence.signerVkeys.includes(decoded.buyerVkey))
-		return fail("Hydra lock lacks the buyer's body-bound signature");
+	// Initial locks create the script output without running a Plutus validator,
+	// so Cardano transactions do not carry `required_signers`. Matching
+	// `hydra-datum-guards.ts`, the trust boundary is a verified Ed25519 buyer
+	// payment-key witness (`signerVkeys`) plus full datum/amount/deadline checks.
+	if (!evidence.signerVkeys.includes(decoded.buyerVkey)) return fail("Hydra lock lacks the buyer's witness signature");
 	const upper = hydraValidityUpperBoundTimeMs(evidence, resolveHydraL2EvidenceSlotConfig(network));
 	if (
 		upper == null ||

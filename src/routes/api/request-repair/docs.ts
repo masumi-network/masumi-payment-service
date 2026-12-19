@@ -4,6 +4,8 @@
 import {
 	previewRepairRequestSchemaInput,
 	previewRepairRequestSchemaOutput,
+	repairRequestCandidatesSchemaInput,
+	repairRequestCandidatesSchemaOutput,
 	repairRequestSchemaInput,
 	repairRequestSchemaOutput,
 } from '@/routes/api/request-repair';
@@ -20,6 +22,48 @@ const requestVersionExample = 'yF6hS5jPq0yNlTTDyc7mwHt18ZMYbn1RGv5C49VqX74';
 
 export function registerRequestRepairPaths({ registry, apiKeyAuth }: SwaggerRegistrarContext) {
 	const secured = [{ [apiKeyAuth.name]: [] }];
+
+	registry.registerPath({
+		method: 'post',
+		path: '/request-repair/candidates',
+		description:
+			'Read-only discovery of candidate transaction hashes for a manual repair, checking any live connected Hydra snapshot, tracked Hydra UTxO reference, CurrentTransaction, and recent TransactionHistory.',
+		summary: 'Suggest candidate transaction hashes for a manual request repair. (admin access required)',
+		tags: ['request-repair'],
+		security: secured,
+		request: {
+			body: {
+				description: 'Request to discover candidate transaction hashes for',
+				content: {
+					'application/json': {
+						schema: repairRequestCandidatesSchemaInput.openapi({
+							example: {
+								kind: repairBodyExample.kind,
+								network: repairBodyExample.network,
+								blockchainIdentifier: repairBodyExample.blockchainIdentifier,
+							},
+						}),
+					},
+				},
+			},
+		},
+		responses: {
+			200: successResponse('Repair candidates', repairRequestCandidatesSchemaOutput, {
+				candidates: [
+					{
+						txHash: repairBodyExample.txHash,
+						source: 'HydraSnapshot',
+						label: 'Live Hydra snapshot',
+						onChainState: 'FundsLocked',
+						outputIndex: 0,
+						recommended: true,
+					},
+				],
+			}),
+			401: { description: 'Unauthorized' },
+			404: { description: 'Request not found for the given blockchainIdentifier and network' },
+		},
+	});
 
 	registry.registerPath({
 		method: 'post',

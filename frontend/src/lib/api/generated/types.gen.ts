@@ -19138,6 +19138,61 @@ export type PostTxSyncQuarantineRetryResponses = {
 
 export type PostTxSyncQuarantineRetryResponse = PostTxSyncQuarantineRetryResponses[keyof PostTxSyncQuarantineRetryResponses];
 
+export type PostRequestRepairCandidatesData = {
+    /**
+     * Request to discover candidate transaction hashes for
+     */
+    body?: {
+        /**
+         * Whether the blockchainIdentifier refers to a purchase or a payment
+         */
+        kind: 'Purchase' | 'Payment';
+        /**
+         * The network the request belongs to
+         */
+        network: 'Preprod' | 'Mainnet';
+        /**
+         * The request to discover candidate transaction hashes for
+         */
+        blockchainIdentifier: string;
+    };
+    path?: never;
+    query?: never;
+    url: '/request-repair/candidates';
+};
+
+export type PostRequestRepairCandidatesErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Request not found for the given blockchainIdentifier and network
+     */
+    404: unknown;
+};
+
+export type PostRequestRepairCandidatesResponses = {
+    /**
+     * Repair candidates
+     */
+    200: {
+        status: 'success';
+        data: {
+            candidates: Array<{
+                txHash: string;
+                source: 'HydraSnapshot' | 'TrackedHydraUtxo' | 'CurrentTransaction' | 'TransactionHistory';
+                label: string;
+                onChainState: 'FundsLocked' | 'FundsOrDatumInvalid' | 'ResultSubmitted' | 'RefundRequested' | 'Disputed' | 'WithdrawAuthorized' | 'RefundAuthorized' | 'Withdrawn' | 'RefundWithdrawn' | 'DisputedWithdrawn' | null;
+                outputIndex: number | null;
+                recommended: boolean;
+            }>;
+        };
+    };
+};
+
+export type PostRequestRepairCandidatesResponse = PostRequestRepairCandidatesResponses[keyof PostRequestRepairCandidatesResponses];
+
 export type PostRequestRepairPreviewData = {
     /**
      * Request and transaction to validate

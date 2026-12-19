@@ -211,13 +211,13 @@ describe('Hydra repair evidence admission', () => {
 		participants.mockReturnValue(false);
 		await expect(validate()).rejects.toThrow('participants');
 	});
-	it('rejects a buyer witness absent from required signers', async () => {
+	it('accepts a verified buyer payment-key witness without required_signers (plain initial lock)', async () => {
 		evidence.requiredSignerVkeys = [];
-		await expect(validate()).rejects.toThrow('body-bound');
+		await expect(validate()).resolves.toMatchObject({ txHash: hash, outputIndex: 0 });
 	});
-	it('rejects a required buyer without its witness', async () => {
+	it('rejects a lock without the buyer witness signature', async () => {
 		evidence.signerVkeys = [];
-		await expect(validate()).rejects.toThrow('body-bound');
+		await expect(validate()).rejects.toThrow('witness signature');
 	});
 	it('rejects missing signed deadline', async () => {
 		upper.mockReturnValue(null);

@@ -124,7 +124,7 @@ async function processL2RequestRefund(
 	}
 
 	const { script, smartContractAddress } = await getPaymentScriptFromPaymentSourceV2(paymentContract);
-	const txHash = request.CurrentTransaction?.txHash;
+	const txHash = request.currentHydraUtxoTxHash ?? request.CurrentTransaction?.txHash;
 	if (txHash == null) {
 		throw new Error('L2 request-refund: CurrentTransaction has no txHash');
 	}

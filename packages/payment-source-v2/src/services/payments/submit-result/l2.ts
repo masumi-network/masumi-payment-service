@@ -79,7 +79,7 @@ async function processL2SubmitResult(
 	}
 
 	const { script, smartContractAddress } = await getPaymentScriptFromPaymentSourceV2(paymentContract);
-	const txHash = request.CurrentTransaction?.txHash;
+	const txHash = request.currentHydraUtxoTxHash ?? request.CurrentTransaction?.txHash;
 	if (txHash == null) {
 		throw new Error('L2 submit-result: CurrentTransaction has no txHash');
 	}

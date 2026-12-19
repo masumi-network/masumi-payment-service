@@ -18,6 +18,45 @@ import {
 
 import { validateHydraRepair } from '@/services/transactions/manual-repair/hydra-validation';
 import { repairHydraRequest } from '@/services/transactions/manual-repair/hydra-repair';
+import { findRepairCandidates } from '@/services/transactions/manual-repair/candidates';
+
+export const repairRequestCandidatesSchemaInput = z.object({
+	kind: z.enum(['Purchase', 'Payment']).describe('Whether the blockchainIdentifier refers to a purchase or a payment'),
+	network: z.nativeEnum(Network).describe('The network the request belongs to'),
+	blockchainIdentifier: z.string().min(1).describe('The request to discover candidate transaction hashes for'),
+});
+
+export const repairCandidateSchema = z.object({
+	txHash: z.string().min(64).max(64),
+	source: z.enum(['HydraSnapshot', 'TrackedHydraUtxo', 'CurrentTransaction', 'TransactionHistory']),
+	label: z.string(),
+	onChainState: z.nativeEnum(OnChainState).nullable(),
+	outputIndex: z.number().int().nonnegative().nullable(),
+	recommended: z.boolean(),
+});
+
+export const repairRequestCandidatesSchemaOutput = z.object({
+	candidates: z.array(repairCandidateSchema),
+});
+
+export const repairRequestCandidatesPost = adminAuthenticatedEndpointFactory.build({
+	method: 'post',
+	input: repairRequestCandidatesSchemaInput,
+	output: repairRequestCandidatesSchemaOutput,
+	handler: async ({ input, ctx }: { input: z.infer<typeof repairRequestCandidatesSchemaInput>; ctx: AuthContext }) => {
+		await checkIsAllowedNetworkOrThrowUnauthorized(ctx.networkLimit, input.network);
+		const kind: RepairTargetKind = input.kind === 'Purchase' ? 'purchase' : 'payment';
+		const candidates = await findRepairCandidates({
+			kind,
+			network: input.network,
+			blockchainIdentifier: input.blockchainIdentifier,
+		});
+		if (candidates == null) {
+			throw createHttpError(404, `${input.kind} request not found for the given blockchainIdentifier and network`);
+		}
+		return { candidates };
+	},
+});
 
 export const repairRequestSchemaInput = z.object({
 	kind: z.enum(['Purchase', 'Payment']).describe('Whether the blockchainIdentifier refers to a purchase or a payment'),
