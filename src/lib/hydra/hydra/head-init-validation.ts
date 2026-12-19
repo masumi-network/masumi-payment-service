@@ -91,17 +91,29 @@ async function withObserverTimeout<T>(promise: Promise<T>, timeoutMs: number): P
 export type HydraHeadChainState = 'open' | 'closed' | 'gone';
 
 /**
- * Whether the head is still Open on L1, read from the newest transaction that
- * moved its state token. Increments and decrements keep it Open; a Close, a
- * contest or a fanout do not. Read from an independent observer, not the
- * head's own node, so an operator can check a disabled head.
+ * Strictly decoded L1 head state for replacement eligibility.
+ * Unlike `HydraHeadChainState`, unexpected datums return `unknown` rather than
+ * collapsing into `closed`.
  */
-export async function observeHydraHeadIsOpenOnChain(options: {
+export type HydraHeadSettlementObservation =
+	| { kind: 'open'; latestTxHash: string }
+	| { kind: 'closed'; latestTxHash: string; snapshotNumber: bigint; contestationDeadlineMs: bigint }
+	| { kind: 'fanout_progress'; latestTxHash: string }
+	| { kind: 'gone'; latestTxHash: string }
+	| { kind: 'unknown'; latestTxHash: string };
+
+async function fetchLatestHeadStateOutput(options: {
 	observer: HydraHeadChainObserver;
 	headId: string;
 	headScriptHash?: string;
 	observerTimeoutMs?: number;
-}): Promise<{ state: HydraHeadChainState; latestTxHash: string; headOutputSpentBy: string | null }> {
+}): Promise<{
+	headId: string;
+	latestTxHash: string;
+	headOutput: HydraHeadChainOutput | undefined;
+	matchedScriptHash: string | null;
+	stateTokenPresentInOutputs: boolean;
+}> {
 	const headId = normalizeHex(options.headId, 56, 'Hydra head id');
 	const acceptedHeadScriptHashes = knownHydraHeadScriptHashes(options.headScriptHash);
 	const stateToken = `${headId}${HYDRA_HEAD_V2_ASSET_NAME_HEX}`;
@@ -129,11 +141,36 @@ export async function observeHydraHeadIsOpenOnChain(options: {
 		})(),
 		options.observerTimeoutMs ?? DEFAULT_HEAD_INIT_OBSERVER_TIMEOUT_MS,
 	);
+	const stateTokenPresentInOutputs = transaction.outputs.some((output) =>
+		output.amount.some(({ unit, quantity }) => unit.toLowerCase() === stateToken && parseQuantity(quantity) > 0n),
+	);
 	const headOutput = transaction.outputs.find(
 		(output) =>
 			acceptedHeadScriptHashes.has(paymentScriptHash(output.address) ?? '') &&
 			output.amount.some(({ unit, quantity }) => unit.toLowerCase() === stateToken && quantity === '1'),
 	);
+	return {
+		headId,
+		latestTxHash,
+		headOutput,
+		matchedScriptHash: headOutput ? paymentScriptHash(headOutput.address) : null,
+		stateTokenPresentInOutputs,
+	};
+}
+
+/**
+ * Whether the head is still Open on L1, read from the newest transaction that
+ * moved its state token. Increments and decrements keep it Open; a Close, a
+ * contest or a fanout do not. Read from an independent observer, not the
+ * head's own node, so an operator can check a disabled head.
+ */
+export async function observeHydraHeadIsOpenOnChain(options: {
+	observer: HydraHeadChainObserver;
+	headId: string;
+	headScriptHash?: string;
+	observerTimeoutMs?: number;
+}): Promise<{ state: HydraHeadChainState; latestTxHash: string; headOutputSpentBy: string | null }> {
+	const { latestTxHash, headOutput } = await fetchLatestHeadStateOutput(options);
 	// No head output: the state token was burnt (fanout) or left the script.
 	if (!headOutput) return { state: 'gone', latestTxHash, headOutputSpentBy: null };
 	let datum: PlutusData | null = null;
@@ -150,6 +187,98 @@ export async function observeHydraHeadIsOpenOnChain(options: {
 		latestTxHash,
 		headOutputSpentBy: spentBy !== null && /^[0-9a-f]{64}$/.test(spentBy) ? spentBy : null,
 	};
+}
+
+/**
+ * Strictly decode the newest on-chain state of a head from an independent L1
+ * observer. Used before allowing a replacement head while a prior head settles.
+ */
+export async function observeHydraHeadSettlementOnChain(options: {
+	observer: HydraHeadChainObserver;
+	headId: string;
+	headScriptHash?: string;
+	observerTimeoutMs?: number;
+}): Promise<HydraHeadSettlementObservation> {
+	const { headId, latestTxHash, headOutput, matchedScriptHash, stateTokenPresentInOutputs } =
+		await fetchLatestHeadStateOutput(options);
+	if (!headOutput) {
+		// Only treat the head as gone when the state token was actually burnt
+		// (absent from every output). A state token moved to an unrecognized
+		// script address must fail closed as unknown.
+		return { kind: stateTokenPresentInOutputs ? 'unknown' : 'gone', latestTxHash };
+	}
+	if (!headOutput.inline_datum) return { kind: 'unknown', latestTxHash };
+	let datum: PlutusData;
+	try {
+		datum = PlutusData.from_hex(headOutput.inline_datum);
+	} catch {
+		return { kind: 'unknown', latestTxHash };
+	}
+	if (isOpenStateDatum(datum)) {
+		return { kind: 'open', latestTxHash };
+	}
+	const layout: HydraOpenDatumLayout = matchedScriptHash === HYDRA_23_HEAD_SCRIPT_HASH ? 'hydra-2.3' : 'hydra-2.4';
+	const closed = parseClosedStateDatum(datum, headId, layout);
+	if (closed !== null) {
+		return { kind: 'closed', latestTxHash, ...closed };
+	}
+	if (isFanoutProgressStateDatum(datum, headId)) {
+		return { kind: 'fanout_progress', latestTxHash };
+	}
+	return { kind: 'unknown', latestTxHash };
+}
+
+/**
+ * `Hydra.Contract.HeadState.ClosedDatum` (Constr 1 [Constr 0 [...]]):
+ *   2.3.0  headId(0), parties(1), contestationPeriod(2),                version(3), snapshotNumber(4), contesters(5), contestationDeadline(6), accumulatorCommitment(7), headAdaOverhead(8)
+ *   2.4+   headId(0), parties(1), contestationPeriod(2), depositPeriod(3), version(4), snapshotNumber(5), contesters(6), contestationDeadline(7), accumulatorCommitment(8), headAdaOverhead(9)
+ */
+function parseClosedStateDatum(
+	datum: PlutusData,
+	expectedHeadId: string,
+	layout: HydraOpenDatumLayout,
+): { snapshotNumber: bigint; contestationDeadlineMs: bigint } | null {
+	try {
+		const stateFields = expectConstructor(datum, 1n, 1, 'Hydra Closed state');
+		const isHydra24 = layout === 'hydra-2.4';
+		const closedFields = expectConstructor(stateFields.get(0), 0n, isHydra24 ? 10 : 9, 'Hydra Closed datum');
+		if (expectBytes(closedFields.get(0), 28, 'Hydra Closed head id').toString('hex') !== expectedHeadId) {
+			return null;
+		}
+		if (!closedFields.get(1).as_list()) return null;
+		const snapshotNumber = expectInteger(closedFields.get(isHydra24 ? 5 : 4), 'Hydra Closed snapshot number');
+		const contestationDeadlineMs = expectInteger(
+			closedFields.get(isHydra24 ? 7 : 6),
+			'Hydra Closed contestation deadline',
+		);
+		expectBytes(closedFields.get(isHydra24 ? 8 : 7), 48, 'Hydra Closed accumulator commitment');
+		const headAdaOverhead = expectInteger(closedFields.get(isHydra24 ? 9 : 8), 'Hydra Closed ADA overhead');
+		if (snapshotNumber < 0n || contestationDeadlineMs < 0n || headAdaOverhead < 0n) return null;
+		return { snapshotNumber, contestationDeadlineMs };
+	} catch {
+		return null;
+	}
+}
+
+/**
+ * `Hydra.Contract.HeadState.FanoutProgressDatum` (Constr 3 [Constr 0 [5 fields]]):
+ *   headId(0), parties(1), contestationDeadline(2), accumulatorCommitment(3), headAdaOverhead(4)
+ */
+function isFanoutProgressStateDatum(datum: PlutusData, expectedHeadId: string): boolean {
+	try {
+		const stateFields = expectConstructor(datum, 3n, 1, 'Hydra FanoutProgress state');
+		const fields = expectConstructor(stateFields.get(0), 0n, 5, 'Hydra FanoutProgress datum');
+		if (expectBytes(fields.get(0), 28, 'Hydra FanoutProgress head id').toString('hex') !== expectedHeadId) {
+			return false;
+		}
+		if (!fields.get(1).as_list()) return false;
+		if (expectInteger(fields.get(2), 'Hydra FanoutProgress contestation deadline') < 0n) return false;
+		expectBytes(fields.get(3), 48, 'Hydra FanoutProgress accumulator commitment');
+		if (expectInteger(fields.get(4), 'Hydra FanoutProgress ADA overhead') < 0n) return false;
+		return true;
+	} catch {
+		return false;
+	}
 }
 
 /** `Open OpenDatum` is constructor 0 with one field, itself constructor 0 (see `validateOpenDatum`). */

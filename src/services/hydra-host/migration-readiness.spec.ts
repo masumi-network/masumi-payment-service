@@ -40,6 +40,9 @@ function makeBlockingHead(overrides: Partial<HydraMigrationBlockingHead> = {}): 
 		contestationDeadline: null,
 		walletAddress: 'addr_test1qq',
 		recommendedAction: 'close',
+		hasReplacementHead: false,
+		canOpenReplacementHead: false,
+		replacementHeadBlockerReason: null,
 		...overrides,
 	};
 }

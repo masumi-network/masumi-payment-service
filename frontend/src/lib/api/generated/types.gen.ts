@@ -3623,6 +3623,9 @@ export type HydraMigrationBlockingHead = {
     contestationDeadline: string | null;
     walletAddress: string | null;
     recommendedAction: 'close' | 'fanout' | 'wait' | 'inspect';
+    hasReplacementHead: boolean;
+    canOpenReplacementHead: boolean;
+    replacementHeadBlockerReason: string | null;
 };
 
 export type HydraLowBalanceRule = {

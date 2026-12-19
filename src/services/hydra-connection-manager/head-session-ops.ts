@@ -25,6 +25,13 @@ import { getOwnValue, isPlainObject } from '@masumi/payment-core/object-properti
 
 import { HYDRA_HEAD_STATUS_RANK, type LockedHydraHeadLifecycle, type RegressiveStatusResult } from './head-status-rank';
 
+const SETTLING_OR_FINAL_STATUSES = new Set<HydraHeadStatus>([
+	HydraHeadStatus.Closed,
+	HydraHeadStatus.FanoutPossible,
+	HydraHeadStatus.FanningOut,
+	HydraHeadStatus.Final,
+]);
+
 /**
  * Persist an authenticated live lifecycle rollback while holding the same
  * head-row lock used by final reconciliation. Hydra history replay never
@@ -76,8 +83,8 @@ export async function persistRegressiveHeadStatus(
 					// The fanout hash is written only after configured L1 confirmation depth,
 					// in the same transaction that adopts every surviving request onto L1.
 					// That lineage cannot be reconstructed from a contradictory node frame.
-					// Preserve it, invalidate cleanup eligibility, and quarantine the entire
-					// relation for explicit operator/reorg recovery.
+					// Preserve it, invalidate cleanup eligibility, and quarantine ONLY this
+					// head so a live replacement head on the same relation keeps operating.
 					const quarantined = await tx.hydraHead.updateMany({
 						where: {
 							id: hydraHeadId,
@@ -97,11 +104,6 @@ export async function persistRegressiveHeadStatus(
 					if (quarantined.count !== 1) {
 						throw new Error('Confirmed Hydra fanout rollback quarantine lost the locked head row');
 					}
-					// A retired head keeps its init anchors: its recovery starts from them.
-					await tx.hydraHead.updateMany({
-						where: { hydraRelationId, id: { not: hydraHeadId }, retiredAt: null },
-						data: { isEnabled: false, initTxHash: null, initChainSlot: null, initChainHash: null },
-					});
 					return 'quarantined-confirmed-finality-conflict';
 				}
 
@@ -165,15 +167,33 @@ export async function persistRegressiveHeadStatus(
 					updateData.latestSnapshotNumber = 0n;
 				}
 
-				// A retired head is outside the unique index, so it is no replacement.
-				const replacementHead = rows.find(
-					(row) => row.id !== hydraHeadId && row.status !== HydraHeadStatus.Final && row.retiredAt == null,
-				);
+				// The narrowed partial unique index only covers pre-close statuses
+				// (Disconnected..Open). A rollback that stays in settling states does not
+				// collide with an active replacement head; a rollback back into a pre-close
+				// status while a replacement exists quarantines ONLY this regressing head
+				// while keeping its current settling metadata intact.
+				const targetsPreCloseSlot = !SETTLING_OR_FINAL_STATUSES.has(status);
+				const replacementHead = targetsPreCloseSlot
+					? rows.find(
+							(row) => row.id !== hydraHeadId && !SETTLING_OR_FINAL_STATUSES.has(row.status) && row.retiredAt == null,
+						)
+					: undefined;
 				if (replacementHead) {
-					// The partial unique index cannot represent both the rolled-back old
-					// head and an already-created replacement as non-Final. Preserve the
-					// schema invariant, invalidate the false finality markers, and quarantine
-					// every head in the relation for explicit operator recovery.
+					const quarantineData: HydraHeadUpdateInput = {
+						status: current.status,
+						latestActivityAt: updateData.latestActivityAt,
+						isEnabled: false,
+						initTxHash: null,
+						initChainSlot: null,
+						initChainHash: null,
+						...(current.status === HydraHeadStatus.Final
+							? {
+									finalizedAt: null,
+									fanoutTxHash: null,
+									reconciliationCompletedAt: null,
+								}
+							: {}),
+					};
 					const invalidated = await tx.hydraHead.updateMany({
 						where: {
 							id: hydraHeadId,
@@ -181,23 +201,11 @@ export async function persistRegressiveHeadStatus(
 							status: current.status,
 							headIdentifier: current.headIdentifier,
 						},
-						data: {
-							...updateData,
-							status: current.status,
-							isEnabled: false,
-							initTxHash: null,
-							initChainSlot: null,
-							initChainHash: null,
-						},
+						data: quarantineData,
 					});
 					if (invalidated.count !== 1) {
 						throw new Error('Hydra rollback invalidation lost ownership of the locked head row');
 					}
-					// A retired head keeps its init anchors: its recovery starts from them.
-					await tx.hydraHead.updateMany({
-						where: { hydraRelationId, id: { not: hydraHeadId }, retiredAt: null },
-						data: { isEnabled: false, initTxHash: null, initChainSlot: null, initChainHash: null },
-					});
 					return 'quarantined-relation-conflict';
 				}
 

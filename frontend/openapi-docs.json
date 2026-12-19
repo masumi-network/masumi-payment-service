@@ -7634,6 +7634,16 @@
                             "wait",
                             "inspect"
                         ]
+                    },
+                    "hasReplacementHead": {
+                        "type": "boolean"
+                    },
+                    "canOpenReplacementHead": {
+                        "type": "boolean"
+                    },
+                    "replacementHeadBlockerReason": {
+                        "type": "string",
+                        "nullable": true
                     }
                 },
                 "required": [
@@ -7645,7 +7655,10 @@
                     "initTxHash",
                     "contestationDeadline",
                     "walletAddress",
-                    "recommendedAction"
+                    "recommendedAction",
+                    "hasReplacementHead",
+                    "canOpenReplacementHead",
+                    "replacementHeadBlockerReason"
                 ]
             },
             "HydraLowBalanceRule": {
@@ -39864,7 +39877,10 @@
                                                             "initTxHash": "c327339a68a63cef92511c6ad62488c741a9303578b83cf0ffd8a65a7ac35260",
                                                             "contestationDeadline": null,
                                                             "walletAddress": "addr_test1...",
-                                                            "recommendedAction": "close"
+                                                            "recommendedAction": "close",
+                                                            "hasReplacementHead": false,
+                                                            "canOpenReplacementHead": false,
+                                                            "replacementHeadBlockerReason": null
                                                         }
                                                     ],
                                                     "openInvites": 0,

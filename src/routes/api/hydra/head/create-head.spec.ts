@@ -9,6 +9,13 @@ const mockQueryRaw = jest.fn() as AnyMock;
 const mockFindRelation = jest.fn() as AnyMock;
 const mockFindActiveHead = jest.fn() as AnyMock;
 const mockFindFinalHeads = jest.fn() as AnyMock;
+const mockFindSettlingHeads = jest.fn() as AnyMock;
+const mockTransactionCount = jest.fn() as AnyMock;
+const mockHydraTopupCount = jest.fn() as AnyMock;
+const mockHydraDecommitCount = jest.fn() as AnyMock;
+const mockGuardedHydraTransferCount = jest.fn() as AnyMock;
+const mockHydraLocalParticipantFindFirst = jest.fn() as AnyMock;
+const mockObserveHydraHeadSettlementOnChain = jest.fn() as AnyMock;
 const mockPaymentHandoffCount = jest.fn() as AnyMock;
 const mockPurchaseHandoffCount = jest.fn() as AnyMock;
 const mockPaymentRequests = jest.fn() as AnyMock;
@@ -26,23 +33,33 @@ const transactionClient = {
 	$queryRaw: mockQueryRaw,
 	hydraRelation: { findUnique: mockFindRelation },
 	hydraHead: {
-		// The prior-head check asks for live and Final heads in one query (its where
-		// has an OR); the evidence recheck asks for Final heads alone.
-		findMany: async (args: { where: { OR?: unknown } }) => {
+		// The prior-head check asks for live, settling, and Final heads in one query (OR);
+		// the evidence rechecks ask for Final heads (status: 'Final') or settling heads (status: { in }).
+		findMany: async (args: { where: { OR?: unknown; status?: unknown } }) => {
 			const finalHeads = (await mockFindFinalHeads(args)) as Array<Record<string, unknown>>;
-			if (args.where.OR === undefined) return finalHeads;
-			const active = (await mockFindActiveHead()) as Record<string, unknown> | null;
-			return [
-				...(active === null ? [] : [{ ...active, status: 'Open' }]),
-				...finalHeads.map((head) => ({ ...head, status: 'Final' })),
-			];
+			const settlingHeads = (await mockFindSettlingHeads(args)) as Array<Record<string, unknown>>;
+			if (args.where.OR !== undefined) {
+				const active = (await mockFindActiveHead()) as Record<string, unknown> | null;
+				return [
+					...(active === null ? [] : [{ ...active, status: 'Open' }]),
+					...settlingHeads.map((head) => ({ status: 'Closed', ...head })),
+					...finalHeads.map((head) => ({ ...head, status: 'Final' })),
+				];
+			}
+			if (args.where.status === 'Final') return finalHeads;
+			return settlingHeads;
 		},
 		create: mockCreateHead,
 		findUniqueOrThrow: mockFindCreatedHead,
 	},
+	transaction: { count: mockTransactionCount },
+	hydraTopup: { count: mockHydraTopupCount },
+	hydraDecommit: { count: mockHydraDecommitCount },
+	guardedHydraTransfer: { count: mockGuardedHydraTransferCount },
 	paymentRequest: { count: mockPaymentHandoffCount, findMany: mockPaymentRequests },
 	purchaseRequest: { count: mockPurchaseHandoffCount, findMany: mockPurchaseRequests },
 	hydraLocalParticipant: {
+		findFirst: mockHydraLocalParticipantFindFirst,
 		findUnique: mockFindLocalParticipant,
 		updateMany: mockClaimLocalParticipant,
 	},
@@ -65,6 +82,17 @@ jest.unstable_mockModule('@masumi/payment-core/db', () => ({
 
 jest.unstable_mockModule('@/services/shared/chain-tx-lookup', () => ({
 	lookupConfirmedChainTx: mockLookupConfirmedChainTx,
+}));
+
+const actualHeadInitValidation = await import('@/lib/hydra/hydra/head-init-validation');
+
+jest.unstable_mockModule('@/lib/hydra/hydra/head-init-validation', () => ({
+	...actualHeadInitValidation,
+	observeHydraHeadSettlementOnChain: mockObserveHydraHeadSettlementOnChain,
+}));
+
+jest.unstable_mockModule('@/utils/blockfrost', () => ({
+	getBlockfrostInstance: jest.fn(() => ({})),
 }));
 
 jest.unstable_mockModule('@masumi/payment-core/serializable-semaphore', () => ({
@@ -124,6 +152,12 @@ beforeEach(() => {
 	mockQueryRaw.mockResolvedValue([{ id: relation.id, pausedAt: null }]);
 	mockFindActiveHead.mockResolvedValue(null);
 	mockFindFinalHeads.mockResolvedValue([]);
+	mockFindSettlingHeads.mockResolvedValue([]);
+	mockTransactionCount.mockResolvedValue(0);
+	mockHydraTopupCount.mockResolvedValue(0);
+	mockHydraDecommitCount.mockResolvedValue(0);
+	mockGuardedHydraTransferCount.mockResolvedValue(0);
+	mockHydraLocalParticipantFindFirst.mockResolvedValue(null);
 	mockPaymentHandoffCount.mockResolvedValue(0);
 	mockPurchaseHandoffCount.mockResolvedValue(0);
 	mockPaymentRequests.mockResolvedValue([]);
@@ -134,16 +168,32 @@ beforeEach(() => {
 	mockClaimLocalParticipant.mockResolvedValue({ count: 1 });
 	mockClaimRemoteParticipant.mockResolvedValue({ count: 1 });
 	mockFindCreatedHead.mockResolvedValue({ id: 'head-1' });
-	mockFindRelationForFanoutVerification.mockImplementation(async () => ({
-		network: relation.network,
-		LocalHotWallet: {
-			PaymentSource: {
-				network: relation.network,
-				PaymentSourceConfig: { rpcProviderApiKey: 'blockfrost-project-key' },
+	mockFindRelationForFanoutVerification.mockImplementation(async () => {
+		const finalHeads = ((await mockFindFinalHeads()) as Array<Record<string, unknown>>).map((head) => ({
+			status: 'Final',
+			...head,
+		}));
+		const settlingHeads = ((await mockFindSettlingHeads()) as Array<Record<string, unknown>>).map((head) => ({
+			status: 'Closed',
+			...head,
+		}));
+		return {
+			network: relation.network,
+			LocalHotWallet: {
+				PaymentSource: {
+					network: relation.network,
+					PaymentSourceConfig: { rpcProviderApiKey: 'blockfrost-project-key' },
+				},
 			},
-		},
-		Heads: await mockFindFinalHeads(),
-	}));
+			Heads: [...settlingHeads, ...finalHeads],
+		};
+	});
+	mockObserveHydraHeadSettlementOnChain.mockResolvedValue({
+		kind: 'closed',
+		latestTxHash: 'c'.repeat(64),
+		snapshotNumber: 5n,
+		contestationDeadlineMs: BigInt(Date.now() + 3_600_000),
+	});
 	mockLookupConfirmedChainTx.mockResolvedValue('confirmed-valid');
 });
 
@@ -418,6 +468,7 @@ describe('createBoundHydraHead', () => {
 			Heads: [
 				{
 					id: 'previous-head',
+					status: 'Final',
 					fanoutTxHash: 'f'.repeat(64),
 					reconciliationCompletedAt: new Date(),
 				},
@@ -508,5 +559,138 @@ describe('createBoundHydraHead', () => {
 			statusCode: 409,
 			message: 'Hydra relation or participant was concurrently assigned to another head',
 		});
+	});
+
+	it('allows a replacement head while a prior head is Closed with zero active work and confirmed L1 Close', async () => {
+		mockFindSettlingHeads.mockResolvedValue([
+			{
+				id: 'settling-head',
+				status: 'Closed',
+				headIdentifier: 'a'.repeat(56),
+				latestSnapshotNumber: 5n,
+				contestGapSince: null,
+				contestWatchIssueSince: null,
+				_count: { Transactions: 0 },
+			},
+		]);
+
+		await expect(createBoundHydraHead(input)).resolves.toMatchObject({ id: 'head-1' });
+		expect(mockObserveHydraHeadSettlementOnChain).toHaveBeenCalledWith(
+			expect.objectContaining({ headId: 'a'.repeat(56) }),
+		);
+		expect(mockLookupConfirmedChainTx).toHaveBeenCalledWith(expect.objectContaining({ txHash: 'c'.repeat(64) }));
+		expect(mockCreateHead).toHaveBeenCalledTimes(1);
+	});
+
+	it('rejects replacement when a Closed predecessor closed on an older snapshot on L1', async () => {
+		mockFindSettlingHeads.mockResolvedValue([
+			{
+				id: 'settling-head',
+				status: 'Closed',
+				headIdentifier: 'a'.repeat(56),
+				latestSnapshotNumber: 6n,
+				contestGapSince: null,
+				contestWatchIssueSince: null,
+				_count: { Transactions: 0 },
+			},
+		]);
+		mockObserveHydraHeadSettlementOnChain.mockResolvedValue({
+			kind: 'closed',
+			latestTxHash: 'c'.repeat(64),
+			snapshotNumber: 5n,
+			contestationDeadlineMs: BigInt(Date.now() + 3_600_000),
+		});
+
+		await expect(createBoundHydraHead(input)).rejects.toMatchObject({
+			statusCode: 409,
+			message: expect.stringContaining('older snapshot'),
+		});
+		expect(mockCreateHead).not.toHaveBeenCalled();
+	});
+
+	it('rejects replacement when a Closed predecessor still has unrecovered deposits or an in-flight withdrawal', async () => {
+		mockFindSettlingHeads.mockResolvedValue([
+			{
+				id: 'settling-head',
+				status: 'Closed',
+				headIdentifier: 'a'.repeat(56),
+				latestSnapshotNumber: 5n,
+				contestGapSince: null,
+				contestWatchIssueSince: null,
+				_count: { Transactions: 0 },
+			},
+		]);
+		mockHydraTopupCount.mockResolvedValueOnce(1);
+
+		await expect(createBoundHydraHead(input)).rejects.toMatchObject({
+			statusCode: 409,
+			message: expect.stringContaining('unrecovered deposits'),
+		});
+
+		mockHydraDecommitCount.mockResolvedValueOnce(1);
+		await expect(createBoundHydraHead(input)).rejects.toMatchObject({
+			statusCode: 409,
+			message: expect.stringContaining('in-flight withdrawal'),
+		});
+		expect(mockCreateHead).not.toHaveBeenCalled();
+	});
+
+	it('rejects replacement when a Closed predecessor has an active contest-watch outage', async () => {
+		mockFindSettlingHeads.mockResolvedValue([
+			{
+				id: 'settling-head',
+				status: 'Closed',
+				headIdentifier: 'a'.repeat(56),
+				latestSnapshotNumber: 5n,
+				contestGapSince: null,
+				contestWatchIssueSince: new Date(),
+				_count: { Transactions: 0 },
+			},
+		]);
+
+		await expect(createBoundHydraHead(input)).rejects.toMatchObject({
+			statusCode: 409,
+			message: expect.stringContaining('contest-watch'),
+		});
+		expect(mockCreateHead).not.toHaveBeenCalled();
+	});
+
+	it('rejects replacement when a settling head changes between L1 check and locked recheck', async () => {
+		mockFindRelationForFanoutVerification.mockResolvedValueOnce({
+			network: relation.network,
+			LocalHotWallet: {
+				PaymentSource: {
+					network: relation.network,
+					PaymentSourceConfig: { rpcProviderApiKey: 'blockfrost-project-key' },
+				},
+			},
+			Heads: [
+				{
+					id: 'settling-head',
+					status: 'Closed',
+					headIdentifier: 'a'.repeat(56),
+					latestSnapshotNumber: 5n,
+					contestGapSince: null,
+					contestWatchIssueSince: null,
+				},
+			],
+		});
+		mockFindSettlingHeads.mockResolvedValue([
+			{
+				id: 'settling-head',
+				status: 'Closed',
+				headIdentifier: 'a'.repeat(56),
+				latestSnapshotNumber: 6n,
+				contestGapSince: null,
+				contestWatchIssueSince: null,
+				_count: { Transactions: 0 },
+			},
+		]);
+
+		await expect(createBoundHydraHead(input)).rejects.toMatchObject({
+			statusCode: 409,
+			message: 'Previous Hydra head settlement state changed during replacement verification; retry',
+		});
+		expect(mockCreateHead).not.toHaveBeenCalled();
 	});
 });

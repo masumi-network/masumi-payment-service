@@ -24,6 +24,9 @@ export const hydraMigrationBlockingHeadSchema = z
 		contestationDeadline: z.string().nullable(),
 		walletAddress: z.string().nullable(),
 		recommendedAction: z.enum(['close', 'fanout', 'wait', 'inspect']),
+		hasReplacementHead: z.boolean(),
+		canOpenReplacementHead: z.boolean(),
+		replacementHeadBlockerReason: z.string().nullable(),
 	})
 	.openapi('HydraMigrationBlockingHead');
 

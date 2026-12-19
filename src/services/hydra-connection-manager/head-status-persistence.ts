@@ -145,30 +145,10 @@ export async function persistHeadStatus(
 					rollbackResult === 'persisted' &&
 					HYDRA_HEAD_STATUS_RANK[status] < HYDRA_HEAD_STATUS_RANK[HydraHeadStatus.Open];
 				if (rollbackResult.startsWith('quarantined') || rolledBackPastOpen) {
-					// The head is disabled now. Release its transport, as a failed connect
-					// would have: nothing else reconnects or tears down a disabled head.
+					// Only this head was disabled: release its transport and drop its
+					// auto-recovery mark without touching an active replacement sibling.
 					host.scheduleRecovery();
-					// The head (or every head of the relation) is now held for explicit
-					// operator recovery; an earlier fail-closed mark must not undo that.
 					forgetHeadFailedClosed(hydraHeadId);
-					try {
-						const relationHeads = await prisma.hydraHead.findMany({
-							where: { hydraRelationId: current.hydraRelationId },
-							select: { id: true },
-						});
-						for (const relationHead of relationHeads) {
-							forgetHeadFailedClosed(relationHead.id);
-							if (relationHead.id !== hydraHeadId && rollbackResult.startsWith('quarantined')) {
-								host.reconcileSibling(relationHead.id);
-							}
-						}
-					} catch (error) {
-						// The quarantine is durable already; only a sibling's mark may remain.
-						logger.warn('[HydraConnectionManager] Could not clear auto-recovery marks of quarantined heads', {
-							hydraRelationId: current.hydraRelationId,
-							error: error instanceof Error ? error.message : String(error),
-						});
-					}
 				}
 				if (rollbackResult === 'persisted') {
 					logger.warn('[HydraConnectionManager] Persisted authenticated live Hydra lifecycle rollback', {
@@ -179,7 +159,7 @@ export async function persistHeadStatus(
 				}
 				if (rollbackResult === 'quarantined-relation-conflict') {
 					logger.error(
-						'[HydraConnectionManager] Quarantined relation after rollback conflicted with replacement head',
+						'[HydraConnectionManager] Quarantined regressing head after rollback conflicted with replacement head',
 						{
 							hydraHeadId,
 							hydraRelationId: current.hydraRelationId,
@@ -190,7 +170,7 @@ export async function persistHeadStatus(
 				}
 				if (rollbackResult === 'quarantined-confirmed-finality-conflict') {
 					logger.error(
-						'[HydraConnectionManager] Quarantined relation after live status contradicted confirmed fanout',
+						'[HydraConnectionManager] Quarantined regressing head after live status contradicted confirmed fanout',
 						{
 							hydraHeadId,
 							hydraRelationId: current.hydraRelationId,

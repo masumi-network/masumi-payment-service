@@ -1515,6 +1515,7 @@ describe('HydraConnectionManager confirmed transaction output sync', () => {
 		head.emit('StatusChange', { status: HydraHeadStatus.FanoutPossible, headId: 'a'.repeat(56) });
 		await manager.flushHeadStatus('head-1');
 
+		expect(mockHydraHeadUpdateMany).toHaveBeenCalledTimes(1);
 		expect(mockHydraHeadUpdateMany).toHaveBeenNthCalledWith(1, {
 			where: {
 				id: 'head-1',
@@ -1530,10 +1531,6 @@ describe('HydraConnectionManager confirmed transaction output sync', () => {
 				initChainHash: null,
 				reconciliationCompletedAt: null,
 			},
-		});
-		expect(mockHydraHeadUpdateMany).toHaveBeenNthCalledWith(2, {
-			where: { hydraRelationId: 'relation-1', id: { not: 'head-1' }, retiredAt: null },
-			data: { isEnabled: false, initTxHash: null, initChainSlot: null, initChainHash: null },
 		});
 		expect(mockPaymentRequestUpdateMany).not.toHaveBeenCalled();
 		expect(mockPurchaseRequestUpdateMany).not.toHaveBeenCalled();
@@ -1600,7 +1597,72 @@ describe('HydraConnectionManager confirmed transaction output sync', () => {
 		);
 	});
 
-	it('quarantines both heads instead of violating the one-active-head index after a late rollback', async () => {
+	it('quarantines only the regressing head instead of violating the pre-close index after a late rollback to Open', async () => {
+		const manager = new HydraConnectionManager();
+		const head = new EventEmitter() as EventEmitter & { mainNode: EventEmitter & { pinExpectedHeadId: jest.Mock } };
+		head.mainNode = Object.assign(new EventEmitter(), { pinExpectedHeadId: jest.fn() });
+		mockHydraHeadFindUnique.mockResolvedValue({
+			isEnabled: true,
+			status: HydraHeadStatus.Closed,
+			hydraRelationId: 'relation-1',
+			headIdentifier: 'a'.repeat(56),
+			openedAt: new Date('2026-07-22T10:00:00Z'),
+			closedAt: new Date('2026-07-22T11:00:00Z'),
+			finalizedAt: null,
+			contestationDeadline: new Date('2026-07-22T11:30:00Z'),
+			latestSnapshotNumber: 9n,
+		});
+		const rolledBackHead = {
+			id: 'head-1',
+			hydraRelationId: 'relation-1',
+			isEnabled: true,
+			status: HydraHeadStatus.Closed,
+			headIdentifier: 'a'.repeat(56),
+			finalizedAt: null,
+			fanoutTxHash: null,
+			reconciliationCompletedAt: null,
+		};
+		mockQueryRaw.mockResolvedValueOnce([{ id: 'relation-1' }]).mockResolvedValueOnce([
+			rolledBackHead,
+			{
+				...rolledBackHead,
+				id: 'replacement-head',
+				status: HydraHeadStatus.Open,
+				headIdentifier: 'b'.repeat(56),
+			},
+		]);
+		(manager as unknown as { setupEventHandlers: (id: string, value: unknown) => void }).setupEventHandlers(
+			'head-1',
+			head,
+		);
+
+		head.emit('StatusChange', { status: HydraHeadStatus.Open, headId: 'a'.repeat(56) });
+		await manager.flushHeadStatus('head-1');
+
+		expect(mockHydraHeadUpdateMany).toHaveBeenCalledTimes(1);
+		expect(mockHydraHeadUpdateMany).toHaveBeenNthCalledWith(
+			1,
+			expect.objectContaining({
+				where: expect.objectContaining({ id: 'head-1' }),
+				data: expect.objectContaining({
+					status: HydraHeadStatus.Closed,
+					isEnabled: false,
+					initTxHash: null,
+				}),
+			}),
+		);
+		const updateData = (mockHydraHeadUpdateMany.mock.calls[0]?.[0] as { data?: Record<string, unknown> })?.data;
+		expect(updateData).not.toHaveProperty('isClosing', false);
+		expect(updateData).not.toHaveProperty('contestationDeadline', null);
+		const lockedHeadQuery = (
+			(mockQueryRaw.mock.calls[1]?.[0] as { strings?: readonly string[] } | undefined)?.strings ?? []
+		).join(' ');
+		expect(lockedHeadQuery).toContain('WHERE "hydraRelationId" = ');
+		expect(lockedHeadQuery).toContain('ORDER BY "id"');
+		expect(lockedHeadQuery.indexOf('ORDER BY "id"')).toBeLessThan(lockedHeadQuery.indexOf('FOR UPDATE'));
+	});
+
+	it('persists a settling-to-settling rollback on head A without touching an Open replacement head B', async () => {
 		const manager = new HydraConnectionManager();
 		const head = new EventEmitter() as EventEmitter & { mainNode: EventEmitter & { pinExpectedHeadId: jest.Mock } };
 		head.mainNode = Object.assign(new EventEmitter(), { pinExpectedHeadId: jest.fn() });
@@ -1623,15 +1685,15 @@ describe('HydraConnectionManager confirmed transaction output sync', () => {
 			headIdentifier: 'a'.repeat(56),
 			finalizedAt: new Date('2026-07-22T12:00:00Z'),
 			fanoutTxHash: null,
-			reconciliationCompletedAt: new Date('2026-07-22T12:01:00Z'),
+			reconciliationCompletedAt: null,
 		};
 		mockQueryRaw.mockResolvedValueOnce([{ id: 'relation-1' }]).mockResolvedValueOnce([
 			rolledBackHead,
 			{
 				...rolledBackHead,
 				id: 'replacement-head',
-				status: HydraHeadStatus.Idle,
-				headIdentifier: null,
+				status: HydraHeadStatus.Open,
+				headIdentifier: 'b'.repeat(56),
 			},
 		]);
 		(manager as unknown as { setupEventHandlers: (id: string, value: unknown) => void }).setupEventHandlers(
@@ -1642,31 +1704,22 @@ describe('HydraConnectionManager confirmed transaction output sync', () => {
 		head.emit('StatusChange', { status: HydraHeadStatus.FanoutPossible, headId: 'a'.repeat(56) });
 		await manager.flushHeadStatus('head-1');
 
+		expect(mockHydraHeadUpdateMany).toHaveBeenCalledTimes(1);
 		expect(mockHydraHeadUpdateMany).toHaveBeenNthCalledWith(
 			1,
 			expect.objectContaining({
+				where: expect.objectContaining({ id: 'head-1' }),
 				data: expect.objectContaining({
-					status: HydraHeadStatus.Final,
-					isEnabled: false,
-					initTxHash: null,
+					status: HydraHeadStatus.FanoutPossible,
 					finalizedAt: null,
-					reconciliationCompletedAt: null,
+					fanoutTxHash: null,
+					isClosing: true,
 				}),
 			}),
 		);
-		expect(mockHydraHeadUpdateMany).toHaveBeenNthCalledWith(2, {
-			where: { hydraRelationId: 'relation-1', id: { not: 'head-1' }, retiredAt: null },
-			data: { isEnabled: false, initTxHash: null, initChainSlot: null, initChainHash: null },
-		});
-		const lockedHeadQuery = (
-			(mockQueryRaw.mock.calls[1]?.[0] as { strings?: readonly string[] } | undefined)?.strings ?? []
-		).join(' ');
-		expect(lockedHeadQuery).toContain('WHERE "hydraRelationId" = ');
-		expect(lockedHeadQuery).toContain('ORDER BY "id"');
-		expect(lockedHeadQuery.indexOf('ORDER BY "id"')).toBeLessThan(lockedHeadQuery.indexOf('FOR UPDATE'));
 	});
 
-	it('rechecks a replacement in a fresh snapshot after the partial active-head index races', async () => {
+	it('rechecks a replacement in a fresh snapshot after the partial pre-close index races', async () => {
 		const manager = new HydraConnectionManager();
 		const head = new EventEmitter() as EventEmitter & { mainNode: EventEmitter & { pinExpectedHeadId: jest.Mock } };
 		head.mainNode = Object.assign(new EventEmitter(), { pinExpectedHeadId: jest.fn() });
@@ -1708,16 +1761,24 @@ describe('HydraConnectionManager confirmed transaction output sync', () => {
 		);
 
 		head.emit('StatusChange', {
-			status: HydraHeadStatus.FanoutPossible,
+			status: HydraHeadStatus.Open,
 			headId: 'a'.repeat(56),
 		});
 		await manager.flushHeadStatus('head-1');
 
 		expect(mockPrismaTransaction).toHaveBeenCalledTimes(2);
-		expect(mockHydraHeadUpdateMany).toHaveBeenLastCalledWith({
-			where: { hydraRelationId: 'relation-1', id: { not: 'head-1' }, retiredAt: null },
-			data: { isEnabled: false, initTxHash: null, initChainSlot: null, initChainHash: null },
-		});
+		expect(mockHydraHeadUpdateMany).toHaveBeenLastCalledWith(
+			expect.objectContaining({
+				where: expect.objectContaining({ id: 'head-1' }),
+				data: expect.objectContaining({
+					status: HydraHeadStatus.Final,
+					isEnabled: false,
+					initTxHash: null,
+					finalizedAt: null,
+					reconciliationCompletedAt: null,
+				}),
+			}),
+		);
 	});
 
 	it('reopens L2 admission metadata only when a live Closed head rolls back to Open', async () => {
