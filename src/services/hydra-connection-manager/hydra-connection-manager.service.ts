@@ -21,8 +21,6 @@ import {
 	type DecommitSettledData,
 	type DepositRecordedData,
 	type PostTxFailedData,
-	buildHydraHttpEndpoint,
-	HydraTransportError,
 	type HydraConfirmedTransaction,
 } from '@/lib/hydra';
 import { recordHeadError } from '@/services/hydra-head-error/record';
@@ -34,8 +32,7 @@ import { HydraNodeConfig } from '@/lib/hydra/hydra/types';
 import { HydraNode } from '@/lib/hydra/hydra/node';
 import { applyDecommitOutcome } from '@/services/hydra-decommit/settle';
 import { type HydraDatumApplyOutcome } from './hydra-datum-sync';
-import { hydraAuthHeaders } from '@/lib/hydra/hydra/auth';
-import { fetchHydraHost } from '@/services/hydra-host/transport';
+import { probeHydraNode } from './probe-node';
 import { createWorkerAccumulatorComputer } from '@/lib/hydra/hydra/snapshot-accumulator-worker-client';
 import { resolveHydraL2EvidenceSlotConfig } from '@/utils/hydra/l2-slot-context';
 import { convertNetwork } from '@/utils/converter/network-convert';
@@ -159,11 +156,25 @@ export class HydraConnectionManager {
 	private async reconcileEnabledStateInner(hydraHeadId: string): Promise<boolean> {
 		const durable = await prisma.hydraHead.findUnique({
 			where: { id: hydraHeadId },
-			select: { isEnabled: true, status: true, initTxHash: true, reconciliationCompletedAt: true },
+			select: {
+				isEnabled: true,
+				status: true,
+				initTxHash: true,
+				reconciliationCompletedAt: true,
+				LocalParticipant: { select: { HydraHost: { select: { pauseStopRequestedAt: true } } } },
+			},
 		});
 		if (!durable?.isEnabled || durable.reconciliationCompletedAt != null) {
 			await this.disconnect(hydraHeadId);
 			this.getSession(hydraHeadId)?.clearQuarantine();
+			return false;
+		}
+		if (durable.LocalParticipant?.HydraHost?.pauseStopRequestedAt != null) {
+			await this.disconnect(hydraHeadId);
+			this.getSession(hydraHeadId)?.clearReconnect();
+			logger.debug(
+				`[HydraConnectionManager] Host for head ${hydraHeadId} has stopped nodes for maintenance; skipping reconnect`,
+			);
 			return false;
 		}
 		if (durable.initTxHash == null && !HYDRA_PRE_INIT_STATUSES.has(durable.status)) {
@@ -478,48 +489,13 @@ export class HydraConnectionManager {
 		}
 	}
 
-	/**
-	 * Throws a HydraTransportError that says why the probe failed. No command
-	 * was sent to the node, so a caller may retry and need not treat it as a
-	 * failed command. The status or the fetch error is the only thing that tells
-	 * a node still starting from a wrong URL or token. A blank token, or one with
-	 * CR, LF or NUL, throws a HydraProtocolError instead: a retry cannot fix it.
-	 */
 	private async probeNode(
 		hydraHeadId: string,
 		httpUrl: string,
 		authToken?: string,
 		timeoutMs = HydraConnectionManager.PROBE_TIMEOUT_MS,
 	): Promise<void> {
-		// A Host rejects an unauthenticated probe, so the probe sends the token.
-		// The token check runs before the try, so its config fault is not read as
-		// an unreachable node.
-		const headers = { 'Content-Type': 'application/json', ...hydraAuthHeaders(authToken) };
-		const controller = new AbortController();
-		const timeout = setTimeout(() => controller.abort(), timeoutMs);
-		let response: Response;
-		try {
-			response = await fetchHydraHost(buildHydraHttpEndpoint(httpUrl, 'protocol-parameters'), {
-				signal: controller.signal,
-				headers,
-				redirect: 'manual',
-			});
-		} catch (error) {
-			throw new HydraTransportError(
-				controller.signal.aborted
-					? `Local Hydra node for head ${hydraHeadId} did not answer within ${timeoutMs}ms`
-					: `Local Hydra node unreachable for head ${hydraHeadId}`,
-				{ cause: error },
-			);
-		} finally {
-			clearTimeout(timeout);
-		}
-		await response.body?.cancel().catch(() => undefined);
-		if (!response.ok) {
-			throw new HydraTransportError(
-				`Local Hydra node for head ${hydraHeadId} answered the probe with HTTP ${response.status}`,
-			);
-		}
+		await probeHydraNode(hydraHeadId, httpUrl, authToken, timeoutMs);
 	}
 
 	private setupEventHandlers(hydraHeadId: string, head: CustomHydraHead, ownerEpoch: bigint): void {

@@ -82,6 +82,7 @@ export type HydraHostMigrationReadiness = {
 export type HydraHostMigrationSummary = {
 	expectedHydraVersion: string;
 	expectedScriptCatalogueHash: string;
+	staleEnvPins: string[];
 	hostsNeedingMigration: number;
 	hosts: HydraHostMigrationReadiness[];
 };
@@ -103,11 +104,21 @@ const AMBIGUOUS_IF_IDENTIFIED_STATUSES: HydraHeadStatus[] = [
 export function expectedHydraMigrationTarget(env: NodeJS.ProcessEnv = process.env): {
 	expectedHydraVersion: string;
 	expectedScriptCatalogueHash: string;
+	staleEnvPins: string[];
 } {
+	const staleEnvPins: string[] = [];
+	const configuredVersion = env.HYDRA_EXPECTED_VERSION?.trim();
+	if (configuredVersion && configuredVersion !== DEFAULT_EXPECTED_HYDRA_VERSION) {
+		staleEnvPins.push('HYDRA_EXPECTED_VERSION');
+	}
+	const configuredCatalogueHash = env.HYDRA_EXPECTED_SCRIPT_CATALOGUE_HASH?.trim().toLowerCase();
+	if (configuredCatalogueHash && configuredCatalogueHash !== DEFAULT_EXPECTED_SCRIPT_CATALOGUE_HASH.toLowerCase()) {
+		staleEnvPins.push('HYDRA_EXPECTED_SCRIPT_CATALOGUE_HASH');
+	}
 	return {
-		expectedHydraVersion: env.HYDRA_EXPECTED_VERSION?.trim() || DEFAULT_EXPECTED_HYDRA_VERSION,
-		expectedScriptCatalogueHash:
-			env.HYDRA_EXPECTED_SCRIPT_CATALOGUE_HASH?.trim().toLowerCase() || DEFAULT_EXPECTED_SCRIPT_CATALOGUE_HASH,
+		expectedHydraVersion: DEFAULT_EXPECTED_HYDRA_VERSION,
+		expectedScriptCatalogueHash: DEFAULT_EXPECTED_SCRIPT_CATALOGUE_HASH,
+		staleEnvPins,
 	};
 }
 
