@@ -45735,6 +45735,174 @@
                 }
             }
         },
+        "/request-repair/candidates": {
+            "post": {
+                "description": "Read-only discovery of candidate transaction hashes for a manual repair, checking any live connected Hydra snapshot, tracked Hydra UTxO reference, CurrentTransaction, and recent TransactionHistory.",
+                "summary": "Suggest candidate transaction hashes for a manual request repair. (admin access required)",
+                "tags": [
+                    "request-repair"
+                ],
+                "security": [
+                    {
+                        "API-Key": []
+                    }
+                ],
+                "requestBody": {
+                    "description": "Request to discover candidate transaction hashes for",
+                    "content": {
+                        "application/json": {
+                            "schema": {
+                                "type": "object",
+                                "properties": {
+                                    "kind": {
+                                        "type": "string",
+                                        "enum": [
+                                            "Purchase",
+                                            "Payment"
+                                        ],
+                                        "description": "Whether the blockchainIdentifier refers to a purchase or a payment"
+                                    },
+                                    "network": {
+                                        "type": "string",
+                                        "enum": [
+                                            "Preprod",
+                                            "Mainnet"
+                                        ],
+                                        "description": "The network the request belongs to"
+                                    },
+                                    "blockchainIdentifier": {
+                                        "type": "string",
+                                        "minLength": 1,
+                                        "description": "The request to discover candidate transaction hashes for"
+                                    }
+                                },
+                                "required": [
+                                    "kind",
+                                    "network",
+                                    "blockchainIdentifier"
+                                ],
+                                "example": {
+                                    "kind": "Purchase",
+                                    "network": "Preprod",
+                                    "blockchainIdentifier": "blockchain_identifier"
+                                }
+                            }
+                        }
+                    }
+                },
+                "responses": {
+                    "200": {
+                        "description": "Repair candidates",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "status": {
+                                            "type": "string",
+                                            "enum": [
+                                                "success"
+                                            ]
+                                        },
+                                        "data": {
+                                            "type": "object",
+                                            "properties": {
+                                                "candidates": {
+                                                    "type": "array",
+                                                    "items": {
+                                                        "type": "object",
+                                                        "properties": {
+                                                            "txHash": {
+                                                                "type": "string",
+                                                                "minLength": 64,
+                                                                "maxLength": 64
+                                                            },
+                                                            "source": {
+                                                                "type": "string",
+                                                                "enum": [
+                                                                    "HydraSnapshot",
+                                                                    "TrackedHydraUtxo",
+                                                                    "CurrentTransaction",
+                                                                    "TransactionHistory"
+                                                                ]
+                                                            },
+                                                            "label": {
+                                                                "type": "string"
+                                                            },
+                                                            "onChainState": {
+                                                                "type": "string",
+                                                                "nullable": true,
+                                                                "enum": [
+                                                                    "FundsLocked",
+                                                                    "FundsOrDatumInvalid",
+                                                                    "ResultSubmitted",
+                                                                    "RefundRequested",
+                                                                    "Disputed",
+                                                                    "WithdrawAuthorized",
+                                                                    "RefundAuthorized",
+                                                                    "Withdrawn",
+                                                                    "RefundWithdrawn",
+                                                                    "DisputedWithdrawn",
+                                                                    null
+                                                                ]
+                                                            },
+                                                            "outputIndex": {
+                                                                "type": "integer",
+                                                                "nullable": true,
+                                                                "minimum": 0
+                                                            },
+                                                            "recommended": {
+                                                                "type": "boolean"
+                                                            }
+                                                        },
+                                                        "required": [
+                                                            "txHash",
+                                                            "source",
+                                                            "label",
+                                                            "onChainState",
+                                                            "outputIndex",
+                                                            "recommended"
+                                                        ]
+                                                    }
+                                                }
+                                            },
+                                            "required": [
+                                                "candidates"
+                                            ]
+                                        }
+                                    },
+                                    "required": [
+                                        "status",
+                                        "data"
+                                    ],
+                                    "example": {
+                                        "status": "success",
+                                        "data": {
+                                            "candidates": [
+                                                {
+                                                    "txHash": "0000000000000000000000000000000000000000000000000000000000000000",
+                                                    "source": "HydraSnapshot",
+                                                    "label": "Live Hydra snapshot",
+                                                    "onChainState": "FundsLocked",
+                                                    "outputIndex": 0,
+                                                    "recommended": true
+                                                }
+                                            ]
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized"
+                    },
+                    "404": {
+                        "description": "Request not found for the given blockchainIdentifier and network"
+                    }
+                }
+            }
+        },
         "/request-repair/preview": {
             "post": {
                 "description": "Dry run of a repair: validates the contract version, confirmation depth, unspent output and immutable request fields, then reports what would change without writing. Pass the returned requestVersion to apply; apply returns 409 if tx-sync changes the request after preview. A failed transaction check returns 400; an inconclusive chain-provider lookup returns 502.",
