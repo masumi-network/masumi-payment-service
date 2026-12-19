@@ -2,6 +2,7 @@ import { jest } from '@jest/globals';
 import {
 	HydraHeadStatus,
 	OnChainState,
+	PaymentAction,
 	PurchasingAction,
 	TransactionLayer,
 	TransactionStatus,
@@ -9,17 +10,19 @@ import {
 
 const updatedAt = new Date('2026-09-15T14:21:46Z');
 const txHash = 'a'.repeat(64);
+const continuationHash = 'b'.repeat(64);
+
 const makeRequest = () => ({
 	id: 'request',
 	paymentSourceId: 'source',
 	updatedAt,
 	nextActionId: 'old-action',
-	onChainState: OnChainState.FundsOrDatumInvalid as OnChainState,
-	resultHash: null,
+	onChainState: OnChainState.FundsOrDatumInvalid as OnChainState | null,
+	resultHash: null as string | null,
 	layer: TransactionLayer.L2 as TransactionLayer,
-	currentTransactionId: 'transaction',
-	currentHydraUtxoTxHash: txHash,
-	currentHydraUtxoOutputIndex: 0,
+	currentTransactionId: 'transaction' as string | null,
+	currentHydraUtxoTxHash: txHash as string | null,
+	currentHydraUtxoOutputIndex: 0 as number | null,
 	unresolvedHydraTerminalTxHash: null as string | null,
 	hydraFanoutHandoffHeadId: null as string | null,
 	CurrentTransaction: {
@@ -27,8 +30,17 @@ const makeRequest = () => ({
 		layer: TransactionLayer.L2 as TransactionLayer,
 		hydraHeadId: 'head',
 		status: TransactionStatus.Confirmed as TransactionStatus,
+	} as {
+		txHash: string;
+		layer: TransactionLayer;
+		hydraHeadId: string | null;
+		status: TransactionStatus;
+	} | null,
+	TransactionHistory: [] as Array<{ hydraHeadId: string | null }>,
+	NextAction: {
+		requestedAction: PurchasingAction.WaitingForManualAction as PurchasingAction | PaymentAction,
+		resultHash: null as string | null,
 	},
-	NextAction: { requestedAction: PurchasingAction.WaitingForManualAction as PurchasingAction },
 });
 let request = makeRequest();
 const updatePurchase = jest.fn<(...args: any[]) => Promise<any>>();
@@ -39,12 +51,15 @@ const fresh = jest.fn<() => void>();
 const makeEvidence = () => ({
 	txHash,
 	outputIndex: 0,
-	derivedOnChainState: OnChainState.FundsLocked,
-	resultHash: null,
+	derivedOnChainState: OnChainState.FundsLocked as OnChainState,
+	resultHash: null as string | null,
+	buyerCooldownTime: 0n,
+	sellerCooldownTime: 0n,
 	headId: 'head',
 	buyerWallet: { walletVkey: 'buyer', walletAddress: 'buyer-address' },
+	previousHydraUtxoRef: { txHash: txHash as string | null, outputIndex: 0 as number | null },
 	currentHydraUtxoRef: { txHash, outputIndex: 0 },
-	currentTransactionId: 'transaction',
+	currentTransactionId: 'transaction' as string | null,
 	requestUpdatedAt: updatedAt,
 	ownerEpoch: 1n,
 	outputAmounts: [{ unit: 'lovelace', quantity: '4460850' }],
@@ -61,8 +76,18 @@ const tx = {
 };
 const transaction = jest.fn(async (callback: (client: typeof tx) => Promise<unknown>) => callback(tx));
 class Conflict extends Error {}
-jest.unstable_mockModule('./index', () => ({ RepairConflictError: Conflict }));
-jest.unstable_mockModule('./hydra-validation', () => ({ validateHydraRepair: validate }));
+jest.unstable_mockModule('./index', () => ({
+	RepairConflictError: Conflict,
+	RepairValidationError: class extends Error {},
+}));
+
+const actualValidationHelpers = await import('./hydra-validation');
+jest.unstable_mockModule('./hydra-validation', () => ({
+	validateHydraRepair: validate,
+	isAllowedHydraRepairAction: actualValidationHelpers.isAllowedHydraRepairAction,
+	isTerminalOnChainState: actualValidationHelpers.isTerminalOnChainState,
+	resolveHydraRepairHeadId: actualValidationHelpers.resolveHydraRepairHeadId,
+}));
 jest.unstable_mockModule('@masumi/payment-core/db', () => ({ prisma: { $transaction: transaction } }));
 jest.unstable_mockModule('@masumi/payment-core/db-retry', () => ({
 	retryOnSerializationConflict: async (fn: () => Promise<unknown>) => fn(),
@@ -79,9 +104,9 @@ const params = {
 	txHash,
 	expectedVersion: {
 		updatedAt,
-		currentTransactionId: 'transaction',
-		onChainState: OnChainState.FundsOrDatumInvalid as OnChainState,
-		resultHash: null,
+		currentTransactionId: 'transaction' as string | null,
+		onChainState: OnChainState.FundsOrDatumInvalid as OnChainState | null,
+		resultHash: null as string | null,
 	},
 };
 
@@ -90,7 +115,7 @@ beforeEach(() => {
 	request = makeRequest();
 	validate.mockResolvedValue(makeEvidence());
 	admission.mockResolvedValue(true);
-	head.mockResolvedValue({ ownerEpoch: 1n, status: HydraHeadStatus.Open });
+	head.mockResolvedValue({ ownerEpoch: 1n, status: HydraHeadStatus.Open, isClosing: false });
 	fresh.mockReset();
 });
 
@@ -112,6 +137,10 @@ it.each(['purchase', 'payment'] as const)(
 			data: {
 				onChainState: OnChainState.FundsLocked,
 				resultHash: null,
+				buyerCoolDownTime: 0n,
+				sellerCoolDownTime: 0n,
+				currentHydraUtxoTxHash: txHash,
+				currentHydraUtxoOutputIndex: 0,
 				currentHydraUtxoValue: makeEvidence().outputAmounts,
 				ActionHistory: { connect: { id: 'old-action' } },
 				TransactionHistory: { connect: [{ id: 'transaction' }, { id: 'repaired-observation' }] },
@@ -156,6 +185,187 @@ it.each(['purchase', 'payment'] as const)(
 	},
 );
 
+it('repairs a rewound seller payment to a live ResultSubmitted continuation', async () => {
+	request.onChainState = OnChainState.FundsLocked;
+	request.NextAction.requestedAction = PaymentAction.WithdrawRequested;
+	validate.mockResolvedValue({
+		...makeEvidence(),
+		txHash: continuationHash,
+		outputIndex: 1,
+		derivedOnChainState: OnChainState.ResultSubmitted,
+		resultHash: 'deadbeef',
+		sellerCooldownTime: 900n,
+		currentHydraUtxoRef: { txHash: continuationHash, outputIndex: 1 },
+	});
+
+	const result = await repairHydraRequest({
+		kind: 'payment',
+		requestId: 'request',
+		txHash: continuationHash,
+		expectedVersion: {
+			updatedAt,
+			currentTransactionId: 'transaction',
+			onChainState: OnChainState.FundsLocked,
+			resultHash: null,
+		},
+	});
+	expect(result).toEqual({
+		requestId: 'request',
+		txHash: continuationHash,
+		transactionId: 'repaired-observation',
+		previousOnChainState: OnChainState.FundsLocked,
+		newOnChainState: OnChainState.ResultSubmitted,
+		forced: false,
+	});
+	expect(updatePayment).toHaveBeenCalledWith(
+		expect.objectContaining({
+			data: expect.objectContaining({
+				onChainState: OnChainState.ResultSubmitted,
+				resultHash: 'deadbeef',
+				sellerCoolDownTime: 900n,
+				buyerCoolDownTime: 0n,
+				currentHydraUtxoTxHash: continuationHash,
+				currentHydraUtxoOutputIndex: 1,
+				NextAction: { create: { requestedAction: PaymentAction.WithdrawRequested } },
+			}),
+		}),
+	);
+});
+
+it('preserves SubmitResultRequested and its resultHash when the requested result is not yet on-chain', async () => {
+	request.onChainState = OnChainState.FundsLocked;
+	request.NextAction = {
+		requestedAction: PaymentAction.SubmitResultRequested,
+		resultHash: 'pending-result-hash',
+	};
+	validate.mockResolvedValue({
+		...makeEvidence(),
+		derivedOnChainState: OnChainState.FundsLocked,
+		resultHash: null,
+	});
+
+	await repairHydraRequest({
+		kind: 'payment',
+		requestId: 'request',
+		txHash,
+		expectedVersion: {
+			updatedAt,
+			currentTransactionId: 'transaction',
+			onChainState: OnChainState.FundsLocked,
+			resultHash: null,
+		},
+	});
+	expect(updatePayment).toHaveBeenCalledWith(
+		expect.objectContaining({
+			data: expect.objectContaining({
+				NextAction: {
+					create: {
+						requestedAction: PaymentAction.SubmitResultRequested,
+						resultHash: 'pending-result-hash',
+					},
+				},
+			}),
+		}),
+	);
+});
+
+it('clears SubmitResultRequested to WaitingForExternalAction when the repaired output already carries that resultHash', async () => {
+	request.onChainState = OnChainState.FundsLocked;
+	request.NextAction = {
+		requestedAction: PaymentAction.SubmitResultRequested,
+		resultHash: 'deadbeef',
+	};
+	validate.mockResolvedValue({
+		...makeEvidence(),
+		txHash: continuationHash,
+		derivedOnChainState: OnChainState.ResultSubmitted,
+		resultHash: 'deadbeef',
+	});
+
+	await repairHydraRequest({
+		kind: 'payment',
+		requestId: 'request',
+		txHash: continuationHash,
+		expectedVersion: {
+			updatedAt,
+			currentTransactionId: 'transaction',
+			onChainState: OnChainState.FundsLocked,
+			resultHash: null,
+		},
+	});
+	expect(updatePayment).toHaveBeenCalledWith(
+		expect.objectContaining({
+			data: expect.objectContaining({
+				NextAction: { create: { requestedAction: PaymentAction.WaitingForExternalAction } },
+			}),
+		}),
+	);
+});
+
+it('preserves valid queued purchase actions and clears superseded ones', async () => {
+	request.onChainState = OnChainState.FundsLocked;
+	request.NextAction = { requestedAction: PurchasingAction.WithdrawRefundRequested, resultHash: null };
+	validate.mockResolvedValue({ ...makeEvidence(), derivedOnChainState: OnChainState.FundsLocked });
+
+	await repairHydraRequest({
+		...params,
+		expectedVersion: { ...params.expectedVersion, onChainState: OnChainState.FundsLocked },
+	});
+	expect(updatePurchase).toHaveBeenLastCalledWith(
+		expect.objectContaining({
+			data: expect.objectContaining({
+				NextAction: { create: { requestedAction: PurchasingAction.WithdrawRefundRequested } },
+			}),
+		}),
+	);
+
+	// If the seller already submitted a result on-chain, WithdrawRefundRequested is no longer valid.
+	validate.mockResolvedValue({
+		...makeEvidence(),
+		txHash: continuationHash,
+		derivedOnChainState: OnChainState.ResultSubmitted,
+		resultHash: 'deadbeef',
+	});
+	await repairHydraRequest({
+		...params,
+		txHash: continuationHash,
+		expectedVersion: { ...params.expectedVersion, onChainState: OnChainState.FundsLocked },
+	});
+	expect(updatePurchase).toHaveBeenLastCalledWith(
+		expect.objectContaining({
+			data: expect.objectContaining({
+				NextAction: { create: { requestedAction: PurchasingAction.WaitingForExternalAction } },
+			}),
+		}),
+	);
+});
+
+it('repairs a request whose CurrentTransaction is null using TransactionHistory head binding', async () => {
+	request.currentTransactionId = null;
+	request.CurrentTransaction = null;
+	request.currentHydraUtxoTxHash = null;
+	request.currentHydraUtxoOutputIndex = null;
+	request.TransactionHistory = [{ hydraHeadId: 'head' }];
+	validate.mockResolvedValue({
+		...makeEvidence(),
+		currentTransactionId: null,
+		previousHydraUtxoRef: { txHash: null, outputIndex: null },
+	});
+
+	const result = await repairHydraRequest({
+		...params,
+		expectedVersion: { ...params.expectedVersion, currentTransactionId: null },
+	});
+	expect(result.newOnChainState).toBe(OnChainState.FundsLocked);
+	expect(updatePurchase).toHaveBeenCalledWith(
+		expect.objectContaining({
+			data: expect.objectContaining({
+				TransactionHistory: { connect: [{ id: 'repaired-observation' }] },
+			}),
+		}),
+	);
+});
+
 it('recovers the old unsupported locking retry without queuing another lock', async () => {
 	request.NextAction.requestedAction = PurchasingAction.FundsLockingRequested;
 	await expect(repairHydraRequest(params)).resolves.toMatchObject({ newOnChainState: OnChainState.FundsLocked });
@@ -181,6 +391,12 @@ it.each([
 		},
 	],
 	[
+		'terminal state',
+		() => {
+			request.onChainState = OnChainState.Withdrawn;
+		},
+	],
+	[
 		'layer',
 		() => {
 			request.layer = TransactionLayer.L1;
@@ -201,25 +417,19 @@ it.each([
 	[
 		'transaction head',
 		() => {
-			request.CurrentTransaction.hydraHeadId = 'other';
-		},
-	],
-	[
-		'transaction hash',
-		() => {
-			request.CurrentTransaction.txHash = 'b'.repeat(64);
+			request.CurrentTransaction!.hydraHeadId = 'other';
 		},
 	],
 	[
 		'transaction layer',
 		() => {
-			request.CurrentTransaction.layer = TransactionLayer.L1;
+			request.CurrentTransaction!.layer = TransactionLayer.L1;
 		},
 	],
 	[
 		'pending transaction',
 		() => {
-			request.CurrentTransaction.status = TransactionStatus.Pending;
+			request.CurrentTransaction!.status = TransactionStatus.Pending;
 		},
 	],
 	[
@@ -238,6 +448,12 @@ it.each([
 		'active action',
 		() => {
 			request.NextAction.requestedAction = PurchasingAction.FundsLockingInitiated;
+		},
+	],
+	[
+		'terminal action',
+		() => {
+			request.NextAction.requestedAction = PurchasingAction.None;
 		},
 	],
 ] as const)('rejects changed %s without updating the request', async (_name, change) => {
@@ -264,13 +480,14 @@ it.each([
 				isClosing: true,
 			}),
 	],
-	['owner changed', () => head.mockResolvedValue({ ownerEpoch: 2n, status: HydraHeadStatus.Open })],
+	['owner changed', () => head.mockResolvedValue({ ownerEpoch: 2n, status: HydraHeadStatus.Open, isClosing: false })],
 	[
 		'head closed',
 		() =>
 			head.mockResolvedValue({
 				ownerEpoch: 1n,
 				status: HydraHeadStatus.Closed,
+				isClosing: false,
 			}),
 	],
 	[
