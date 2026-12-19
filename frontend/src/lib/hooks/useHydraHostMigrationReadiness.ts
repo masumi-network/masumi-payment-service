@@ -75,6 +75,7 @@ export type HydraHostMigrationReadiness = {
 export type HydraHostMigrationSummary = {
   expectedHydraVersion: string;
   expectedScriptCatalogueHash: string;
+  staleEnvPins?: string[];
   hostsNeedingMigration: number;
   hosts: HydraHostMigrationReadiness[];
 };

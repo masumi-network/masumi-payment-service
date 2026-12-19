@@ -39793,6 +39793,12 @@
                                                 "expectedScriptCatalogueHash": {
                                                     "type": "string"
                                                 },
+                                                "staleEnvPins": {
+                                                    "type": "array",
+                                                    "items": {
+                                                        "type": "string"
+                                                    }
+                                                },
                                                 "hostsNeedingMigration": {
                                                     "type": "integer"
                                                 },
@@ -39806,6 +39812,7 @@
                                             "required": [
                                                 "expectedHydraVersion",
                                                 "expectedScriptCatalogueHash",
+                                                "staleEnvPins",
                                                 "hostsNeedingMigration",
                                                 "hosts"
                                             ]
@@ -39820,6 +39827,7 @@
                                         "data": {
                                             "expectedHydraVersion": "2.5.0-d72a30e6445006ad50510fc2a1a9358dc9cb163e",
                                             "expectedScriptCatalogueHash": "sha256:b4d1c416d631d9375ad9590963d9269206f0373574837ab58fc1fcd3a460163f",
+                                            "staleEnvPins": [],
                                             "hostsNeedingMigration": 1,
                                             "hosts": [
                                                 {

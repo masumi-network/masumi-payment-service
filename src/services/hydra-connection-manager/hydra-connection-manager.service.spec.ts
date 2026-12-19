@@ -494,6 +494,21 @@ describe('HydraConnectionManager confirmed transaction output sync', () => {
 			expect((error as Error).message).toContain('answered the probe with HTTP 401');
 		});
 
+		it('includes the Hydra Host JSON error detail on non-OK probe responses', async () => {
+			const manager = new HydraConnectionManager();
+			const url = await listen(
+				createServer((_request, reply) => {
+					reply.writeHead(409, { 'Content-Type': 'application/json' });
+					reply.end(JSON.stringify({ error: 'node is Failed, its API is closed' }));
+				}),
+			);
+			mockHydraHeadFindUnique.mockResolvedValue(configuredAt(url));
+
+			const error = await manager.connect({ id: 'head-1' }).catch((caught: unknown) => caught);
+			expect(error).toBeInstanceOf(HydraTransportError);
+			expect((error as Error).message).toContain('answered the probe with HTTP 409: node is Failed, its API is closed');
+		});
+
 		it('refuses an untrusted private Host before its runtime probe sends a request', async () => {
 			let hits = 0;
 			const url = await listen(
@@ -2095,6 +2110,28 @@ describe('HydraConnectionManager durable enable-state convergence', () => {
 
 		expect(disconnect).toHaveBeenCalledWith('head-1');
 		expect(connect).not.toHaveBeenCalled();
+	});
+
+	it('skips reconnecting without scheduling retries while the Host has stopped nodes for maintenance', async () => {
+		const manager = new HydraConnectionManager();
+		mockHydraHeadFindUnique.mockResolvedValue({
+			isEnabled: true,
+			status: HydraHeadStatus.Open,
+			initTxHash: 'a'.repeat(64),
+			reconciliationCompletedAt: null,
+			LocalParticipant: {
+				HydraHost: { pauseStopRequestedAt: new Date('2026-12-18T12:00:00Z') },
+			},
+		});
+		const disconnect = jest.spyOn(manager, 'disconnect').mockResolvedValue();
+		const connect = jest.spyOn(manager, 'connect').mockResolvedValue();
+		const schedule = jest.spyOn(manager as unknown as { scheduleReconnect: (id: string) => void }, 'scheduleReconnect');
+
+		await expect(manager.reconcileEnabledState('head-1')).resolves.toBe(false);
+
+		expect(disconnect).toHaveBeenCalledWith('head-1');
+		expect(connect).not.toHaveBeenCalled();
+		expect(schedule).not.toHaveBeenCalled();
 	});
 
 	it('serializes stale toggles and converges to the latest durable flag', async () => {

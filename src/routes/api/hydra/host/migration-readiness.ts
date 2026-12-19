@@ -78,6 +78,7 @@ export const hydraHostMigrationReadinessInput = z.object({
 export const hydraHostMigrationReadinessOutput = z.object({
 	expectedHydraVersion: z.string(),
 	expectedScriptCatalogueHash: z.string(),
+	staleEnvPins: z.array(z.string()),
 	hostsNeedingMigration: z.number().int(),
 	hosts: z.array(hydraHostMigrationReadinessSchema),
 });

@@ -132,7 +132,7 @@ export function HydraHostMigrationDialog({
   const { apiClient } = useAppContext();
   const resync = useResync();
   const { releaseStatus } = useReleaseStatus();
-  const { hosts, isLoading, error, refetch } = useHydraHostMigrationReadiness({
+  const { summary, hosts, isLoading, error, refetch } = useHydraHostMigrationReadiness({
     network,
     enabled: open,
     pollMs: open ? POLL_INTERVAL_MS : undefined,
@@ -217,7 +217,10 @@ export function HydraHostMigrationDialog({
   }
 
   const currentShort = shortHydraVersion(activeHost?.currentHydraVersion);
-  const expectedShort = shortHydraVersion(activeHost?.expectedHydraVersion);
+  const expectedShort = shortHydraVersion(
+    activeHost?.expectedHydraVersion ?? summary?.expectedHydraVersion,
+  );
+  const staleEnvPins = summary?.staleEnvPins ?? [];
   const pendingHeadLabel = pendingHeadAction
     ? pendingHeadAction.head.headIdentifier
       ? shortenAddress(pendingHeadAction.head.headIdentifier, 10)
@@ -247,6 +250,15 @@ export function HydraHostMigrationDialog({
               data volume, keys, tokens, and firewall.
             </DialogDescription>
           </DialogHeader>
+
+          {staleEnvPins.length > 0 && (
+            <HydraNotice tone="warn">
+              <p>
+                Unset <span className="font-mono">{staleEnvPins.join(', ')}</span> in the payment
+                service environment so placement uses Hydra {expectedShort}.
+              </p>
+            </HydraNotice>
+          )}
 
           {isLoading ? (
             <div className="flex items-center gap-2 py-8 text-sm text-muted-foreground">

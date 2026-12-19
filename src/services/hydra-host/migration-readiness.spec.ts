@@ -2,8 +2,10 @@ import { HydraHeadStatus, HydraHostStatus, Network } from '@/generated/prisma/cl
 import {
 	classifyBlockingHeadAction,
 	computeHostMigrationReadiness,
+	expectedHydraMigrationTarget,
 	type HydraMigrationBlockingHead,
 } from './migration-readiness';
+import { DEFAULT_EXPECTED_HYDRA_VERSION, DEFAULT_EXPECTED_SCRIPT_CATALOGUE_HASH } from './compatibility';
 
 const EXPECTED_VERSION = '2.5.0-d72a30e6445006ad50510fc2a1a9358dc9cb163e';
 const EXPECTED_CATALOGUE = 'sha256:b4d1c416d631d9375ad9590963d9269206f0373574837ab58fc1fcd3a460163f';
@@ -41,6 +43,39 @@ function makeBlockingHead(overrides: Partial<HydraMigrationBlockingHead> = {}): 
 		...overrides,
 	};
 }
+
+describe('expectedHydraMigrationTarget', () => {
+	it('always targets the reviewed release and reports no stale pins when env is unset or matches', () => {
+		expect(expectedHydraMigrationTarget({})).toEqual({
+			expectedHydraVersion: DEFAULT_EXPECTED_HYDRA_VERSION,
+			expectedScriptCatalogueHash: DEFAULT_EXPECTED_SCRIPT_CATALOGUE_HASH,
+			staleEnvPins: [],
+		});
+		expect(
+			expectedHydraMigrationTarget({
+				HYDRA_EXPECTED_VERSION: ` ${DEFAULT_EXPECTED_HYDRA_VERSION} `,
+				HYDRA_EXPECTED_SCRIPT_CATALOGUE_HASH: DEFAULT_EXPECTED_SCRIPT_CATALOGUE_HASH.toUpperCase(),
+			}),
+		).toEqual({
+			expectedHydraVersion: DEFAULT_EXPECTED_HYDRA_VERSION,
+			expectedScriptCatalogueHash: DEFAULT_EXPECTED_SCRIPT_CATALOGUE_HASH,
+			staleEnvPins: [],
+		});
+	});
+
+	it('ignores stale env overrides and flags them in staleEnvPins', () => {
+		expect(
+			expectedHydraMigrationTarget({
+				HYDRA_EXPECTED_VERSION: OLD_VERSION,
+				HYDRA_EXPECTED_SCRIPT_CATALOGUE_HASH: OLD_CATALOGUE,
+			}),
+		).toEqual({
+			expectedHydraVersion: DEFAULT_EXPECTED_HYDRA_VERSION,
+			expectedScriptCatalogueHash: DEFAULT_EXPECTED_SCRIPT_CATALOGUE_HASH,
+			staleEnvPins: ['HYDRA_EXPECTED_VERSION', 'HYDRA_EXPECTED_SCRIPT_CATALOGUE_HASH'],
+		});
+	});
+});
 
 describe('classifyBlockingHeadAction', () => {
 	it('recommends close for an enabled Open head with verified initTxHash', () => {
