@@ -68,16 +68,28 @@ export function HydraMigrationBanner({
       (host.needsMigration || host.stage === 'verify_after_redeploy') &&
       host.hostStatus !== 'Disabled',
   );
+  const staleEnvPins = summary?.staleEnvPins ?? [];
 
   const bannerKey = summary
-    ? `${network ?? 'all'}:${summary.expectedHydraVersion}:${actionableHosts.map((h) => h.hostId).join(',')}`
+    ? `${network ?? 'all'}:${summary.expectedHydraVersion}:${actionableHosts.map((h) => h.hostId).join(',')}:${staleEnvPins.join(',')}`
     : null;
 
-  if (!capabilities.canAdmin || actionableHosts.length === 0) {
+  if (!capabilities.canAdmin || (actionableHosts.length === 0 && staleEnvPins.length === 0)) {
     return null;
   }
 
   const isDismissed = bannerKey !== null && dismissedKey === bannerKey;
+  const targetShort = shortHydraVersion(summary?.expectedHydraVersion);
+  const stalePinNote =
+    staleEnvPins.length > 0
+      ? ` Unset ${staleEnvPins.join(' and ')} in the payment service env so it uses Hydra ${targetShort}.`
+      : '';
+  const heading =
+    actionableHosts.length > 0 ? 'Hydra Host upgrade needed' : 'Stale Hydra env pins configured';
+  const body =
+    actionableHosts.length > 0
+      ? `${summarizeReadiness(actionableHosts)}${stalePinNote}`
+      : stalePinNote.trim();
 
   return (
     <>
@@ -90,10 +102,8 @@ export function HydraMigrationBanner({
           <div className="flex min-w-0 flex-1 items-start gap-2.5 text-amber-950 dark:text-amber-100">
             <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-300" />
             <div className="min-w-0 space-y-0.5">
-              <p className="font-medium leading-5">Hydra Host upgrade needed</p>
-              <p className="text-xs leading-5 text-amber-950/80 dark:text-amber-100/80">
-                {summarizeReadiness(actionableHosts)}
-              </p>
+              <p className="font-medium leading-5">{heading}</p>
+              <p className="text-xs leading-5 text-amber-950/80 dark:text-amber-100/80">{body}</p>
             </div>
           </div>
 

@@ -15,6 +15,7 @@ const TAG = ['hydra'];
 const READINESS_EXAMPLE = {
 	expectedHydraVersion: DEFAULT_EXPECTED_HYDRA_VERSION,
 	expectedScriptCatalogueHash: DEFAULT_EXPECTED_SCRIPT_CATALOGUE_HASH,
+	staleEnvPins: [],
 	hostsNeedingMigration: 1,
 	hosts: [
 		{

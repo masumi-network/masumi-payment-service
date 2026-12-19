@@ -16620,6 +16620,7 @@ export type GetHydraHostMigrationReadinessResponses = {
         data: {
             expectedHydraVersion: string;
             expectedScriptCatalogueHash: string;
+            staleEnvPins: Array<string>;
             hostsNeedingMigration: number;
             hosts: Array<HydraHostMigrationReadiness>;
         };
