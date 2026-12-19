@@ -298,9 +298,9 @@ export function RequestRepairDialog({
           <p className="text-sm text-muted-foreground">
             Points this {kind.toLowerCase()} at a specific transaction and syncs its on-chain state
             from that transaction&apos;s datum. Use it when the database has fallen behind the chain
-            for this request. Hydra repair verifies the existing rejected lock in the current Head,
-            clears its error, and waits for the next external action. It does not send another
-            payment.
+            for this request. Hydra repair verifies the live unspent output and its signed lineage
+            in the current Head, syncs the state, and waits for the next external action. It does
+            not send another payment.
           </p>
 
           <FormField
