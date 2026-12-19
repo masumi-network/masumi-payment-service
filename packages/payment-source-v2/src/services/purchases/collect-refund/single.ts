@@ -59,7 +59,10 @@ export async function validateAndBuildItem(
 	if (request.SmartContractWallet == null) {
 		throw new Error('Smart contract wallet not found');
 	}
-	const txHash = request.CurrentTransaction?.txHash;
+	// On L2, prefer the tracked live Hydra UTxO hash when present so an escrow
+	// whose CurrentTransaction pointer was rewound still locates its live output.
+	const txHash =
+		(l2WindowOptions != null ? request.currentHydraUtxoTxHash : null) ?? request.CurrentTransaction?.txHash;
 	if (txHash == null) {
 		throw new Error('Transaction hash not found');
 	}

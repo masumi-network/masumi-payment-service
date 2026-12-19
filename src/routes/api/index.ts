@@ -50,7 +50,7 @@ import {
 	queryTxSyncQuarantineGet,
 	retryTxSyncQuarantinePost,
 } from './tx-sync-quarantine';
-import { previewRepairRequestPost, repairRequestPost } from './request-repair';
+import { previewRepairRequestPost, repairRequestCandidatesPost, repairRequestPost } from './request-repair';
 import { queryBalanceEndpointGet } from './balance';
 import { paymentSourceEndpointGet } from './payment-source';
 import { submitPaymentResultEndpointPost } from './payments/submit-result';
@@ -441,6 +441,9 @@ export const apiRouter: Routing = {
 		},
 		'request-repair': {
 			post: repairRequestPost,
+			candidates: {
+				post: repairRequestCandidatesPost,
+			},
 			preview: {
 				post: previewRepairRequestPost,
 			},

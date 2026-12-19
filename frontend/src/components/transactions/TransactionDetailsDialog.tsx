@@ -30,7 +30,7 @@ import { useRegistryEntryByAgentIdentifier } from '@/lib/queries/useRegistryEntr
 import { useAgentDetailsDialog } from '@/lib/contexts/AgentDetailsDialogContext';
 import { TransactionHistorySection } from './TransactionHistorySection';
 import { TransactionErrorSection } from './TransactionErrorSection';
-import { RequestRepairDialog } from './RequestRepairDialog';
+import { RequestRepairDialog, buildInitialRepairCandidates } from './RequestRepairDialog';
 import {
   formatTransactionState,
   formatRequestedAction,
@@ -129,6 +129,11 @@ export default function TransactionDetailsDialog({
 
     return { smartContractAddress, sellerVkey, sellerAddress, buyerVkey, buyerAddress };
   }, [transaction]);
+
+  const initialRepairCandidates = useMemo(
+    () => buildInitialRepairCandidates(transaction),
+    [transaction],
+  );
 
   const walletByVkey = useWalletsByVkeys([rawWalletInfo?.sellerVkey, rawWalletInfo?.buyerVkey]);
 
@@ -756,6 +761,7 @@ export default function TransactionDetailsDialog({
         network={transactionNetwork}
         blockchainIdentifier={transaction.blockchainIdentifier}
         requestUpdatedAt={transaction.updatedAt}
+        initialCandidates={initialRepairCandidates}
         onRepaired={() => {
           onRefresh();
           onClose();

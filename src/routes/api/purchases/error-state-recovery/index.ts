@@ -124,9 +124,38 @@ export const purchaseErrorStateRecoveryPost = payAuthenticatedEndpointFactory.bu
 			throw createHttpError(400, 'The purchase is already completed and its previous action cannot be retried.');
 		}
 
-		// Selection lives in selectRecoveryTransaction so the hash-less-row rule
-		// is unit-tested; see src/routes/api/shared/recovery-transaction.spec.ts
-		const lastSuccessfulTransaction = selectRecoveryTransaction(purchaseRequest.TransactionHistory);
+		let detachedHydraTransaction: typeof purchaseRequest.CurrentTransaction = null;
+		if (
+			purchaseRequest.currentHydraUtxoTxHash != null &&
+			purchaseRequest.CurrentTransaction?.txHash !== purchaseRequest.currentHydraUtxoTxHash &&
+			!purchaseRequest.TransactionHistory.some(
+				(tx) => tx.status === TransactionStatus.Confirmed && tx.txHash === purchaseRequest.currentHydraUtxoTxHash,
+			)
+		) {
+			const hydraHeadId =
+				purchaseRequest.CurrentTransaction?.hydraHeadId ??
+				purchaseRequest.TransactionHistory.find((tx) => tx.hydraHeadId != null)?.hydraHeadId ??
+				null;
+			if (hydraHeadId != null && prisma.transaction?.findFirst != null) {
+				detachedHydraTransaction = await prisma.transaction.findFirst({
+					where: {
+						txHash: purchaseRequest.currentHydraUtxoTxHash,
+						hydraHeadId,
+						status: TransactionStatus.Confirmed,
+					},
+					orderBy: { createdAt: 'desc' },
+				});
+			}
+		}
+
+		// Selection lives in selectRecoveryTransaction so the hash-less-row and
+		// CurrentTransaction preservation rules are unit-tested; see
+		// src/routes/api/shared/recovery-transaction.spec.ts
+		const lastSuccessfulTransaction = selectRecoveryTransaction(purchaseRequest.TransactionHistory, {
+			currentTransaction: purchaseRequest.CurrentTransaction,
+			preferredTxHash: purchaseRequest.currentHydraUtxoTxHash,
+			extraCandidates: detachedHydraTransaction ? [detachedHydraTransaction] : [],
+		});
 
 		// When no candidate qualifies AND an escrow exists, the pointer stays
 		// where it is (see below). In that case the row it points at must NOT be
@@ -135,7 +164,17 @@ export const purchaseErrorStateRecoveryPost = payAuthenticatedEndpointFactory.bu
 		// leaving the retry to throw 'Transaction hash not found'.
 		const willKeepCurrentPointer = lastSuccessfulTransaction == null && purchaseRequest.onChainState != null;
 
-		const transactionsToFail = purchaseRequest.TransactionHistory.filter((tx) => {
+		const seenTxIds = new Set<string>();
+		const allKnownTransactions = [
+			...(purchaseRequest.CurrentTransaction ? [purchaseRequest.CurrentTransaction] : []),
+			...purchaseRequest.TransactionHistory,
+		].filter((tx) => {
+			if (seenTxIds.has(tx.id)) return false;
+			seenTxIds.add(tx.id);
+			return true;
+		});
+
+		const transactionsToFail = allKnownTransactions.filter((tx) => {
 			if (willKeepCurrentPointer && tx.id === purchaseRequest.currentTransactionId) return false;
 			if (tx.status !== TransactionStatus.Pending) return false;
 
@@ -220,9 +259,15 @@ export const purchaseErrorStateRecoveryPost = payAuthenticatedEndpointFactory.bu
 									...(isFundsLockingRetry ? { updatedAt: purchaseRequest.updatedAt } : {}),
 								},
 								data: {
-									...(lastSuccessfulTransaction != null
-										? { CurrentTransaction: { connect: { id: lastSuccessfulTransaction.id } } }
-										: purchaseRequest.onChainState == null
+									...(lastSuccessfulTransaction != null &&
+									lastSuccessfulTransaction.id !== purchaseRequest.currentTransactionId
+										? {
+												CurrentTransaction: { connect: { id: lastSuccessfulTransaction.id } },
+												...(purchaseRequest.currentTransactionId != null
+													? { TransactionHistory: { connect: { id: purchaseRequest.currentTransactionId } } }
+													: {}),
+											}
+										: lastSuccessfulTransaction == null && purchaseRequest.onChainState == null
 											? { CurrentTransaction: { disconnect: true } }
 											: {}),
 									ActionHistory: {

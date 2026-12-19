@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { ArrowRight, ChevronDown, ChevronRight } from 'lucide-react';
 import { toast } from 'react-toastify';
 import { Button } from '@/components/ui/button';
@@ -16,15 +16,61 @@ import {
 import { Switch } from '@/components/ui/switch';
 import {
   postRequestRepair,
+  postRequestRepairCandidates,
   postRequestRepairPreview,
+  type PostRequestRepairCandidatesResponses,
   type PostRequestRepairPreviewResponses,
 } from '@/lib/api/generated';
 import { extractApiErrorMessage } from '@/lib/api-error';
 import { useAppContext, type NetworkType } from '@/lib/contexts/AppContext';
-import { formatOnChainState } from './transaction-format.helpers';
+import { cn, shortenAddress } from '@/lib/utils';
+import { formatOnChainState, type Transaction } from './transaction-format.helpers';
 
 type RepairPreview = PostRequestRepairPreviewResponses[200]['data'];
 type OnChainState = RepairPreview['derivedOnChainState'];
+export type RepairCandidate =
+  PostRequestRepairCandidatesResponses[200]['data']['candidates'][number];
+
+const TX_HASH_HEX = /^[0-9a-fA-F]{64}$/;
+
+export function buildInitialRepairCandidates(transaction: Transaction | null): RepairCandidate[] {
+  if (!transaction) return [];
+  const candidates: RepairCandidate[] = [];
+  const seen = new Set<string>();
+  const push = (candidate: RepairCandidate) => {
+    const hash = candidate.txHash.trim().toLowerCase();
+    if (!TX_HASH_HEX.test(hash) || seen.has(hash)) return;
+    seen.add(hash);
+    candidates.push({ ...candidate, txHash: hash });
+  };
+  if (transaction.CurrentTransaction?.txHash) {
+    push({
+      txHash: transaction.CurrentTransaction.txHash,
+      source: 'CurrentTransaction',
+      label: 'Current transaction',
+      onChainState: (transaction.onChainState as OnChainState | null) ?? null,
+      outputIndex: null,
+      recommended: true,
+    });
+  }
+  for (const entry of transaction.TransactionHistory ?? []) {
+    if (!entry.txHash) continue;
+    push({
+      txHash: entry.txHash,
+      source: 'TransactionHistory',
+      label:
+        entry.status === 'Confirmed'
+          ? 'Confirmed history'
+          : entry.status === 'Pending'
+            ? 'Pending history'
+            : 'Transaction history',
+      onChainState: null,
+      outputIndex: null,
+      recommended: candidates.length === 0,
+    });
+  }
+  return candidates;
+}
 
 const ON_CHAIN_STATES: OnChainState[] = [
   'FundsLocked',
@@ -49,6 +95,7 @@ interface RequestRepairDialogProps {
   network: NetworkType;
   blockchainIdentifier: string;
   requestUpdatedAt: Date;
+  initialCandidates?: RepairCandidate[];
   onRepaired: () => void;
 }
 
@@ -71,10 +118,13 @@ export function RequestRepairDialog({
   network,
   blockchainIdentifier,
   requestUpdatedAt,
+  initialCandidates = [],
   onRepaired,
 }: RequestRepairDialogProps) {
   const { apiClient } = useAppContext();
   const [txHash, setTxHash] = useState('');
+  const [candidates, setCandidates] = useState<RepairCandidate[]>([]);
+  const [isLoadingCandidates, setIsLoadingCandidates] = useState(false);
   const [preview, setPreview] = useState<RepairPreview | null>(null);
   /** The hash the preview describes; a later edit invalidates it. */
   const [previewedHash, setPreviewedHash] = useState<string | null>(null);
@@ -84,17 +134,52 @@ export function RequestRepairDialog({
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [force, setForce] = useState(false);
   const [forcedState, setForcedState] = useState<OnChainState | ''>('');
+  const userEditedRef = useRef(false);
+  const initialCandidatesRef = useRef(initialCandidates);
+  initialCandidatesRef.current = initialCandidates;
 
   useEffect(() => {
     if (!open) return;
-    setTxHash('');
+    userEditedRef.current = false;
+    const seeded = initialCandidatesRef.current;
+    const defaultHash =
+      seeded.find((entry) => entry.recommended)?.txHash ?? seeded[0]?.txHash ?? '';
+    setTxHash(defaultHash);
+    setCandidates(seeded);
     setPreview(null);
     setPreviewedHash(null);
     setPreviewError(null);
     setShowAdvanced(false);
     setForce(false);
     setForcedState('');
-  }, [open]);
+
+    let cancelled = false;
+    setIsLoadingCandidates(true);
+    void postRequestRepairCandidates({
+      client: apiClient,
+      body: { kind, network, blockchainIdentifier },
+    })
+      .then((response) => {
+        if (cancelled || response.error) return;
+        const found = response.data?.data?.candidates;
+        if (!found || found.length === 0) return;
+        setCandidates(found);
+        if (!userEditedRef.current) {
+          const best = found.find((entry) => entry.recommended) ?? found[0];
+          if (best) setTxHash(best.txHash);
+        }
+      })
+      .catch(() => {
+        // Keep initial local candidates if live discovery fails.
+      })
+      .finally(() => {
+        if (!cancelled) setIsLoadingCandidates(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [apiClient, blockchainIdentifier, kind, network, open]);
 
   const trimmedHash = txHash.trim();
   const isHashValid = TX_HASH_PATTERN.test(trimmedHash);
@@ -103,6 +188,7 @@ export function RequestRepairDialog({
   const isPreviewCurrent = currentRequestVersion != null;
 
   const handlePreview = useCallback(async () => {
+    userEditedRef.current = true;
     setIsPreviewing(true);
     setPreview(null);
     setPreviewedHash(null);
@@ -231,7 +317,10 @@ export function RequestRepairDialog({
             <Input
               id="repair-tx-hash"
               value={txHash}
-              onChange={(event) => setTxHash(event.target.value)}
+              onChange={(event) => {
+                userEditedRef.current = true;
+                setTxHash(event.target.value);
+              }}
               placeholder="0000000000000000000000000000000000000000000000000000000000000000"
               className="font-mono"
               disabled={isApplying}
@@ -239,6 +328,54 @@ export function RequestRepairDialog({
               spellCheck={false}
             />
           </FormField>
+
+          {(candidates.length > 0 || isLoadingCandidates) && (
+            <div className="space-y-2">
+              <div className="flex items-center justify-between text-xs text-muted-foreground">
+                <span>Suggested transactions</span>
+                {isLoadingCandidates && <span>Checking live state...</span>}
+              </div>
+              {candidates.length > 0 && (
+                <div className="space-y-1.5" role="group" aria-label="Suggested transaction hashes">
+                  {candidates.map((candidate) => {
+                    const isSelected = trimmedHash.toLowerCase() === candidate.txHash.toLowerCase();
+                    const detail = [
+                      candidate.label,
+                      candidate.onChainState ? formatOnChainState(candidate.onChainState) : null,
+                      candidate.outputIndex != null ? `#${candidate.outputIndex}` : null,
+                    ]
+                      .filter(Boolean)
+                      .join(' · ');
+                    return (
+                      <button
+                        key={candidate.txHash}
+                        type="button"
+                        aria-pressed={isSelected}
+                        disabled={isApplying}
+                        onClick={() => {
+                          userEditedRef.current = true;
+                          setTxHash(candidate.txHash);
+                          setPreviewError(null);
+                        }}
+                        title={candidate.txHash}
+                        className={cn(
+                          'w-full min-h-9 px-3 py-2 rounded-md border text-left transition-colors flex items-center justify-between gap-3 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+                          isSelected
+                            ? 'border-primary bg-primary/5 text-foreground'
+                            : 'border-border hover:bg-muted/50 text-foreground',
+                        )}
+                      >
+                        <span className="font-mono text-xs truncate">
+                          {shortenAddress(candidate.txHash, 8)}
+                        </span>
+                        <span className="text-xs text-muted-foreground shrink-0">{detail}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
 
           <div className="flex items-center gap-2">
             <Button

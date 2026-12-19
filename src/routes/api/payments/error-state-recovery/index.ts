@@ -121,9 +121,38 @@ export const paymentErrorStateRecoveryPost = payAuthenticatedEndpointFactory.bui
 			throw createHttpError(400, 'The payment is already completed and its previous action cannot be retried.');
 		}
 
-		// Selection lives in selectRecoveryTransaction so the hash-less-row rule
-		// is unit-tested; see src/routes/api/shared/recovery-transaction.spec.ts
-		const lastSuccessfulTransaction = selectRecoveryTransaction(paymentRequest.TransactionHistory);
+		let detachedHydraTransaction: typeof paymentRequest.CurrentTransaction = null;
+		if (
+			paymentRequest.currentHydraUtxoTxHash != null &&
+			paymentRequest.CurrentTransaction?.txHash !== paymentRequest.currentHydraUtxoTxHash &&
+			!paymentRequest.TransactionHistory.some(
+				(tx) => tx.status === TransactionStatus.Confirmed && tx.txHash === paymentRequest.currentHydraUtxoTxHash,
+			)
+		) {
+			const hydraHeadId =
+				paymentRequest.CurrentTransaction?.hydraHeadId ??
+				paymentRequest.TransactionHistory.find((tx) => tx.hydraHeadId != null)?.hydraHeadId ??
+				null;
+			if (hydraHeadId != null && prisma.transaction?.findFirst != null) {
+				detachedHydraTransaction = await prisma.transaction.findFirst({
+					where: {
+						txHash: paymentRequest.currentHydraUtxoTxHash,
+						hydraHeadId,
+						status: TransactionStatus.Confirmed,
+					},
+					orderBy: { createdAt: 'desc' },
+				});
+			}
+		}
+
+		// Selection lives in selectRecoveryTransaction so the hash-less-row and
+		// CurrentTransaction preservation rules are unit-tested; see
+		// src/routes/api/shared/recovery-transaction.spec.ts
+		const lastSuccessfulTransaction = selectRecoveryTransaction(paymentRequest.TransactionHistory, {
+			currentTransaction: paymentRequest.CurrentTransaction,
+			preferredTxHash: paymentRequest.currentHydraUtxoTxHash,
+			extraCandidates: detachedHydraTransaction ? [detachedHydraTransaction] : [],
+		});
 
 		// When no candidate qualifies AND an escrow exists, the pointer stays
 		// where it is (see below). In that case the row it points at must NOT be
@@ -132,7 +161,17 @@ export const paymentErrorStateRecoveryPost = payAuthenticatedEndpointFactory.bui
 		// leaving the retry to throw 'Transaction hash not found'.
 		const willKeepCurrentPointer = lastSuccessfulTransaction == null && paymentRequest.onChainState != null;
 
-		const transactionsToFail = paymentRequest.TransactionHistory.filter((tx) => {
+		const seenTxIds = new Set<string>();
+		const allKnownTransactions = [
+			...(paymentRequest.CurrentTransaction ? [paymentRequest.CurrentTransaction] : []),
+			...paymentRequest.TransactionHistory,
+		].filter((tx) => {
+			if (seenTxIds.has(tx.id)) return false;
+			seenTxIds.add(tx.id);
+			return true;
+		});
+
+		const transactionsToFail = allKnownTransactions.filter((tx) => {
 			if (willKeepCurrentPointer && tx.id === paymentRequest.currentTransactionId) return false;
 			if (tx.status !== TransactionStatus.Pending) return false;
 
@@ -187,12 +226,20 @@ export const paymentErrorStateRecoveryPost = payAuthenticatedEndpointFactory.bui
 							//     `CurrentTransaction: { is: null }`, so a row that keeps its
 							//     rolled-back tx would never re-batch — the endpoint would
 							//     return 200 and the request would stall forever. Clear it.
-							if (lastSuccessfulTransaction != null) {
+							if (
+								lastSuccessfulTransaction != null &&
+								lastSuccessfulTransaction.id !== paymentRequest.currentTransactionId
+							) {
 								await tx.paymentRequest.update({
 									where: { id: paymentRequest.id },
-									data: { currentTransactionId: lastSuccessfulTransaction.id },
+									data: {
+										currentTransactionId: lastSuccessfulTransaction.id,
+										...(paymentRequest.currentTransactionId != null
+											? { TransactionHistory: { connect: { id: paymentRequest.currentTransactionId } } }
+											: {}),
+									},
 								});
-							} else if (paymentRequest.onChainState == null) {
+							} else if (lastSuccessfulTransaction == null && paymentRequest.onChainState == null) {
 								await tx.paymentRequest.update({
 									where: { id: paymentRequest.id },
 									data: { currentTransactionId: null },
