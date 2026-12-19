@@ -180,9 +180,10 @@ model HydraHead {
   retiredRemainingUtxo    Json?
   /// The L1 tx that holds the head output at retirement; where recovery starts.
   retiredHeadOutputTxHash String?
-  // One live (non-Final, non-retired) head per relation is enforced by the
-  // partial unique index HydraHead_one_live_per_relation_key
-  // (migration 20261021000200_hydra_head_retirement).
+  // One pre-close (non-Closed, non-FanoutPossible, non-FanningOut, non-Final,
+  // non-retired) head per relation is enforced by the partial unique index
+  // HydraHead_one_live_per_relation_key
+  // (migration 20261219020000_hydra_allow_settling_replacement).
 
   @@index([status])
   @@index([hydraRelationId, status])

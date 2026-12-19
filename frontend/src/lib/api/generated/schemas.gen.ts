@@ -7664,6 +7664,16 @@ export const HydraMigrationBlockingHeadSchema = {
                 'wait',
                 'inspect'
             ]
+        },
+        hasReplacementHead: {
+            type: 'boolean'
+        },
+        canOpenReplacementHead: {
+            type: 'boolean'
+        },
+        replacementHeadBlockerReason: {
+            type: 'string',
+            nullable: true
         }
     },
     required: [
@@ -7675,7 +7685,10 @@ export const HydraMigrationBlockingHeadSchema = {
         'initTxHash',
         'contestationDeadline',
         'walletAddress',
-        'recommendedAction'
+        'recommendedAction',
+        'hasReplacementHead',
+        'canOpenReplacementHead',
+        'replacementHeadBlockerReason'
     ]
 } as const;
 

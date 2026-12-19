@@ -8,17 +8,13 @@
  */
 
 import { useEffect, useState } from 'react';
-import Link from 'next/link';
 import {
   AlertTriangle,
-  ArrowRight,
   CheckCircle2,
   Clock,
-  Flag,
   Loader2,
   PauseCircle,
   PlayCircle,
-  RefreshCw,
   Server,
   XCircle,
 } from 'lucide-react';
@@ -33,11 +29,15 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog';
+import { ConnectHydraNodeDialog } from '@/components/hydra/ConnectHydraNodeDialog';
+import { HydraHeadWithdrawButton } from '@/components/hydra/HydraHeadWithdrawButton';
+import { HydraHostParallelCutoverPanel } from '@/components/hydra/HydraHostParallelCutoverPanel';
 import { HydraHostRedeployPanel } from '@/components/hydra/HydraHostRedeployPanel';
+import { HydraHostVerifyResumeSection } from '@/components/hydra/HydraHostVerifyResumeSection';
+import { HydraMigrationBlockingHeadsList } from '@/components/hydra/HydraMigrationBlockingHeadsList';
 import { HydraNotice } from '@/components/hydra/HydraNotice';
 import { getApiErrorToastMessage } from '@/lib/api-error';
 import { useAppContext } from '@/lib/contexts/AppContext';
-import { formatDateTime } from '@/lib/format-date';
 import { closeHydraHead, fanoutHydraHead, useHydraHeadReadiness } from '@/lib/hooks/useHydraHeads';
 import {
   shortHydraVersion,
@@ -142,10 +142,20 @@ export function HydraHostMigrationDialog({
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [confirmPause, setConfirmPause] = useState(false);
   const [pendingHeadAction, setPendingHeadAction] = useState<PendingHeadAction | null>(null);
+  const [withdrawHead, setWithdrawHead] = useState<HydraMigrationBlockingHead | null>(null);
+  const [connectHostOpen, setConnectHostOpen] = useState(false);
+  const [upgradePathOverride, setUpgradePathOverride] = useState<'in_place' | 'parallel' | null>(
+    null,
+  );
 
   useEffect(() => {
     if (open && initialHostId) {
       setSelectedHostId(initialHostId);
+    }
+    if (!open) {
+      setUpgradePathOverride(null);
+      setWithdrawHead(null);
+      setConnectHostOpen(false);
     }
   }, [open, initialHostId]);
 
@@ -154,6 +164,27 @@ export function HydraHostMigrationDialog({
     hosts.find((host) => host.needsMigration || host.stage === 'verify_after_redeploy') ??
     hosts[0] ??
     null;
+
+  const activeTargetHosts = activeHost
+    ? hosts.filter(
+        (host) =>
+          host.hostId !== activeHost.hostId &&
+          host.network === activeHost.network &&
+          !host.needsMigration &&
+          !host.neverProbed &&
+          host.hostStatus === 'Active' &&
+          host.pausePhase === 'Active',
+      )
+    : [];
+
+  const defaultUpgradePath: 'in_place' | 'parallel' =
+    activeHost &&
+    (activeTargetHosts.length > 0 ||
+      (activeHost.network === 'Mainnet' && activeHost.blockingHeads.length > 0) ||
+      (activeHost.isDrainingNewHeads && activeHost.blockingHeads.length > 0))
+      ? 'parallel'
+      : 'in_place';
+  const upgradePath = upgradePathOverride ?? defaultUpgradePath;
 
   const { connection: closingHeadConnection, refetch: refetchClosingHeadConnection } =
     useHydraHeadReadiness(
@@ -398,104 +429,15 @@ export function HydraHostMigrationDialog({
                   )}
 
                   {activeHost.blockingHeads.length > 0 && (
-                    <ul className="space-y-2 py-2.5">
-                      {activeHost.blockingHeads.map((head) => {
-                        const headLabel = head.headIdentifier
-                          ? shortenAddress(head.headIdentifier, 8)
-                          : shortenAddress(head.id, 8);
-                        const isHeadBusy = busyAction === `head:${head.id}`;
-                        const isHostPaused = activeHost.pausePhase !== 'Active';
-                        return (
-                          <li
-                            key={head.id}
-                            className="flex flex-wrap items-center justify-between gap-2 rounded-md border bg-background px-3 py-2 text-xs"
-                          >
-                            <div className="min-w-0 space-y-0.5">
-                              <div className="flex flex-wrap items-center gap-2">
-                                <span className="font-mono font-medium">{headLabel}</span>
-                                <Badge variant="outline" className="text-[11px]">
-                                  {head.isClosing && head.status === 'Open'
-                                    ? 'Closing'
-                                    : head.status}
-                                </Badge>
-                              </div>
-                              <p className="text-muted-foreground">
-                                {head.walletAddress
-                                  ? shortenAddress(head.walletAddress, 10)
-                                  : 'Local wallet'}
-                                {head.contestationDeadline
-                                  ? ` · dispute ends ${formatDateTime(head.contestationDeadline)}`
-                                  : ''}
-                              </p>
-                            </div>
-                            <div className="flex shrink-0 items-center gap-1.5">
-                              {head.recommendedAction === 'close' && (
-                                <Button
-                                  type="button"
-                                  size="sm"
-                                  variant="outline"
-                                  className="h-7 text-xs"
-                                  disabled={busyAction !== null || isHostPaused}
-                                  title={
-                                    isHostPaused
-                                      ? 'Resume the Host first so the node can submit Close'
-                                      : undefined
-                                  }
-                                  onClick={() => setPendingHeadAction({ head, action: 'close' })}
-                                >
-                                  {isHeadBusy ? (
-                                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                                  ) : (
-                                    <XCircle className="h-3.5 w-3.5" />
-                                  )}
-                                  Close head
-                                </Button>
-                              )}
-                              {head.recommendedAction === 'fanout' && (
-                                <Button
-                                  type="button"
-                                  size="sm"
-                                  className="h-7 text-xs"
-                                  disabled={busyAction !== null || isHostPaused}
-                                  title={
-                                    isHostPaused
-                                      ? 'Resume the Host first so the node can submit Fanout'
-                                      : undefined
-                                  }
-                                  onClick={() => setPendingHeadAction({ head, action: 'fanout' })}
-                                >
-                                  {isHeadBusy ? (
-                                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                                  ) : (
-                                    <Flag className="h-3.5 w-3.5" />
-                                  )}
-                                  Settle on chain
-                                </Button>
-                              )}
-                              {head.recommendedAction === 'wait' && (
-                                <span className="text-muted-foreground">
-                                  Waiting on L1 settlement
-                                </span>
-                              )}
-                              {head.recommendedAction === 'inspect' && (
-                                <Button
-                                  asChild
-                                  type="button"
-                                  size="sm"
-                                  variant="ghost"
-                                  className="h-7 text-xs"
-                                >
-                                  <Link href="/hydra-heads" onClick={() => onOpenChange(false)}>
-                                    Inspect
-                                    <ArrowRight className="h-3 w-3" />
-                                  </Link>
-                                </Button>
-                              )}
-                            </div>
-                          </li>
-                        );
-                      })}
-                    </ul>
+                    <HydraMigrationBlockingHeadsList
+                      heads={activeHost.blockingHeads}
+                      busyAction={busyAction}
+                      isHostPaused={activeHost.pausePhase !== 'Active'}
+                      onWithdrawHead={(head) => setWithdrawHead(head)}
+                      onCloseHead={(head) => setPendingHeadAction({ head, action: 'close' })}
+                      onFanoutHead={(head) => setPendingHeadAction({ head, action: 'fanout' })}
+                      onNavigateToHeads={() => onOpenChange(false)}
+                    />
                   )}
 
                   <CheckRow
@@ -574,111 +516,133 @@ export function HydraHostMigrationDialog({
                 </div>
               </section>
 
-              {/* Step 2: In-place redeploy */}
-              <HydraHostRedeployPanel
-                host={activeHost}
-                latestReleaseTag={releaseStatus?.latest?.version ?? null}
-              />
-
-              {/* Step 3: Verify & Resume */}
-              <section className="space-y-2.5">
-                <h3 className="text-sm font-semibold">3. Verify and resume</h3>
-                <div className="flex flex-wrap items-center justify-between gap-3 rounded-md border px-3.5 py-3">
-                  <div className="space-y-0.5 text-xs">
-                    <p className="text-sm font-medium">
-                      {activeHost.versionMatches && activeHost.scriptCatalogueMatches
-                        ? `Host matches Hydra ${expectedShort}`
-                        : `Waiting for Host to report Hydra ${expectedShort}`}
-                    </p>
-                    <p className="text-muted-foreground">
-                      After the container restarts, press Check now to confirm the version and
-                      script catalogue match, then Resume.
-                    </p>
-                  </div>
-                  <div className="flex flex-wrap items-center gap-2">
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant={
-                        activeHost.readyToRedeploy || activeHost.neverProbed ? 'default' : 'outline'
-                      }
-                      disabled={busyAction !== null}
-                      onClick={() =>
-                        void runHostAction(
-                          'check',
-                          async () => {
-                            await checkHydraHost(apiClient, activeHost.hostId);
-                          },
-                          `Checked ${activeHost.hostName}`,
-                        )
-                      }
-                    >
-                      {busyAction === 'check' ? (
-                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                      ) : (
-                        <RefreshCw className="h-3.5 w-3.5" />
-                      )}
-                      Check now
-                    </Button>
-
-                    {activeHost.pausePhase !== 'Active' && (
-                      <Button
+              {/* Step 2: Upgrade path (In-place redeploy vs Parallel Host cutover) */}
+              <div className="space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs font-medium text-muted-foreground">Upgrade path</span>
+                  <div
+                    role="tablist"
+                    aria-label="Hydra Host upgrade path"
+                    className="inline-flex rounded-md border bg-muted/40 p-0.5"
+                  >
+                    {(
+                      [
+                        ['in_place', 'In-place redeploy'],
+                        ['parallel', 'Parallel Host cutover'],
+                      ] as const
+                    ).map(([id, label]) => (
+                      <button
+                        key={id}
                         type="button"
-                        size="sm"
-                        variant={activeHost.canResume ? 'default' : 'outline'}
-                        disabled={!activeHost.canResume || busyAction !== null}
-                        onClick={() =>
-                          void runHostAction(
-                            'resume',
-                            async () => {
-                              await resumeHydraHost(apiClient, activeHost.hostId);
-                            },
-                            `${activeHost.hostName} resumed`,
-                          )
-                        }
-                      >
-                        {busyAction === 'resume' ? (
-                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                        ) : (
-                          <PlayCircle className="h-3.5 w-3.5" />
+                        role="tab"
+                        aria-selected={upgradePath === id}
+                        onClick={() => setUpgradePathOverride(id)}
+                        className={cn(
+                          'rounded px-2.5 py-1 text-xs font-medium transition-colors focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring',
+                          upgradePath === id
+                            ? 'bg-background text-foreground shadow-xs'
+                            : 'text-muted-foreground hover:text-foreground',
                         )}
-                        Resume host
-                      </Button>
-                    )}
-
-                    {!activeHost.needsMigration &&
-                      activeHost.pausePhase === 'Active' &&
-                      activeHost.isDrainingNewHeads && (
-                        <Button
-                          type="button"
-                          size="sm"
-                          disabled={busyAction !== null}
-                          onClick={() =>
-                            void runHostAction(
-                              'undrain',
-                              async () => {
-                                await updateHydraHost(apiClient, {
-                                  id: activeHost.hostId,
-                                  status: 'Active',
-                                });
-                              },
-                              `${activeHost.hostName} takes new heads again`,
-                            )
-                          }
-                        >
-                          {busyAction === 'undrain' && (
-                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                          )}
-                          Take new heads again
-                        </Button>
-                      )}
+                      >
+                        {label}
+                      </button>
+                    ))}
                   </div>
                 </div>
-              </section>
+
+                {upgradePath === 'in_place' ? (
+                  <HydraHostRedeployPanel
+                    host={activeHost}
+                    latestReleaseTag={releaseStatus?.latest?.version ?? null}
+                  />
+                ) : (
+                  <section className="space-y-2.5">
+                    <h3 className="text-sm font-semibold">2. Cut over to a parallel Host</h3>
+                    <HydraHostParallelCutoverPanel
+                      host={activeHost}
+                      activeTargetHosts={activeTargetHosts}
+                      busyAction={busyAction}
+                      onDrainHost={() =>
+                        void runHostAction(
+                          'drain',
+                          async () => {
+                            await updateHydraHost(apiClient, {
+                              id: activeHost.hostId,
+                              status: 'Draining',
+                            });
+                          },
+                          `${activeHost.hostName} stopped taking new heads`,
+                        )
+                      }
+                      onConnectNewHost={() => setConnectHostOpen(true)}
+                      onNavigateToHeads={() => onOpenChange(false)}
+                    />
+                  </section>
+                )}
+              </div>
+
+              {/* Step 3: Verify & Resume */}
+              <HydraHostVerifyResumeSection
+                host={activeHost}
+                expectedShort={expectedShort}
+                busyAction={busyAction}
+                onCheckNow={() =>
+                  void runHostAction(
+                    'check',
+                    async () => {
+                      await checkHydraHost(apiClient, activeHost.hostId);
+                    },
+                    `Checked ${activeHost.hostName}`,
+                  )
+                }
+                onResumeHost={() =>
+                  void runHostAction(
+                    'resume',
+                    async () => {
+                      await resumeHydraHost(apiClient, activeHost.hostId);
+                    },
+                    `${activeHost.hostName} resumed`,
+                  )
+                }
+                onUndrainHost={() =>
+                  void runHostAction(
+                    'undrain',
+                    async () => {
+                      await updateHydraHost(apiClient, {
+                        id: activeHost.hostId,
+                        status: 'Active',
+                      });
+                    },
+                    `${activeHost.hostName} takes new heads again`,
+                  )
+                }
+              />
             </div>
           )}
         </DialogContent>
       </Dialog>
+
+      <Dialog open={withdrawHead !== null} onOpenChange={(next) => !next && setWithdrawHead(null)}>
+        <DialogContent className="max-h-[85vh] overflow-y-auto sm:max-w-lg">
+          <DialogHeader>
+            <DialogTitle>Withdraw funds before closing</DialogTitle>
+            <DialogDescription>
+              Incremental decommit moves funds back to Layer 1 in about one block while the head is
+              open, so they are not locked during the contestation window.
+            </DialogDescription>
+          </DialogHeader>
+          {withdrawHead && <HydraHeadWithdrawButton headId={withdrawHead.id} isOpen />}
+        </DialogContent>
+      </Dialog>
+
+      <ConnectHydraNodeDialog
+        open={connectHostOpen}
+        onOpenChange={setConnectHostOpen}
+        onConnected={() => {
+          void resync('hydra');
+          void refetch();
+        }}
+      />
 
       <ConfirmDialog
         elevatedChildStack

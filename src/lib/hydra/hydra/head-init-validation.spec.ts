@@ -17,6 +17,7 @@ import {
 	HydraHeadInitObservationError,
 	LEGACY_HYDRA_HEAD_SCRIPT_HASHES,
 	observeHydraHeadIsOpenOnChain,
+	observeHydraHeadSettlementOnChain,
 	resolveHydraInitChainAnchor,
 	verifyHydraHeadInitOnChain,
 	type HydraHeadChainObserver,
@@ -462,5 +463,108 @@ describe('observeHydraHeadIsOpenOnChain', () => {
 		await expect(observeHydraHeadIsOpenOnChain({ observer: chain, headId: HEAD_ID })).rejects.toBeInstanceOf(
 			HydraHeadInitObservationError,
 		);
+	});
+});
+
+describe('observeHydraHeadSettlementOnChain', () => {
+	function closedDatum24(options: { headId?: string; snapshotNumber?: bigint; deadlineMs?: bigint } = {}): string {
+		const id = options.headId ?? HEAD_ID;
+		const snapshotNumber = options.snapshotNumber ?? 7n;
+		const deadlineMs = options.deadlineMs ?? 1_800_000_000_000n;
+		return constructor(1, [
+			constructor(0, [
+				PlutusData.new_bytes(Buffer.from(id, 'hex')),
+				PlutusData.new_list(PlutusList.new()),
+				constructor(0, [PlutusData.new_integer(CardanoBigInt.from_str('86400000'))]),
+				constructor(0, [PlutusData.new_integer(CardanoBigInt.from_str('1200000'))]),
+				PlutusData.new_integer(CardanoBigInt.from_str('0')),
+				PlutusData.new_integer(CardanoBigInt.from_str(snapshotNumber.toString())),
+				PlutusData.new_list(PlutusList.new()),
+				PlutusData.new_integer(CardanoBigInt.from_str(deadlineMs.toString())),
+				PlutusData.new_bytes(Buffer.alloc(48, 1)),
+				PlutusData.new_integer(CardanoBigInt.from_str('2000000')),
+			]),
+		]).to_hex();
+	}
+
+	it('strictly decodes a Hydra 2.4/2.5 Closed datum with snapshotNumber and contestationDeadlineMs', async () => {
+		await expect(
+			observeHydraHeadSettlementOnChain({ observer: observer(closedDatum24()), headId: HEAD_ID }),
+		).resolves.toEqual({
+			kind: 'closed',
+			latestTxHash: INIT_TX_HASH,
+			snapshotNumber: 7n,
+			contestationDeadlineMs: 1_800_000_000_000n,
+		});
+	});
+
+	it('returns unknown when a Closed datum has a mismatched headId or malformed shape', async () => {
+		const wrongHead = closedDatum24({ headId: 'ff'.repeat(28) });
+		await expect(
+			observeHydraHeadSettlementOnChain({ observer: observer(wrongHead), headId: HEAD_ID }),
+		).resolves.toEqual({
+			kind: 'unknown',
+			latestTxHash: INIT_TX_HASH,
+		});
+		const truncated = constructor(1, [constructor(0, [PlutusData.new_bytes(Buffer.from(HEAD_ID, 'hex'))])]).to_hex();
+		await expect(
+			observeHydraHeadSettlementOnChain({ observer: observer(truncated), headId: HEAD_ID }),
+		).resolves.toEqual({
+			kind: 'unknown',
+			latestTxHash: INIT_TX_HASH,
+		});
+	});
+
+	it('distinguishes FanoutProgress, Open, burnt gone, and unrecognized script as unknown', async () => {
+		const validFanoutProgress = constructor(3, [
+			constructor(0, [
+				PlutusData.new_bytes(Buffer.from(HEAD_ID, 'hex')),
+				PlutusData.new_list(PlutusList.new()),
+				PlutusData.new_integer(CardanoBigInt.from_str('1800000000000')),
+				PlutusData.new_bytes(Buffer.alloc(48, 2)),
+				PlutusData.new_integer(CardanoBigInt.from_str('2000000')),
+			]),
+		]).to_hex();
+		await expect(
+			observeHydraHeadSettlementOnChain({ observer: observer(validFanoutProgress), headId: HEAD_ID }),
+		).resolves.toEqual({
+			kind: 'fanout_progress',
+			latestTxHash: INIT_TX_HASH,
+		});
+
+		const truncatedFanoutProgress = constructor(3, [
+			constructor(0, [PlutusData.new_bytes(Buffer.from(HEAD_ID, 'hex'))]),
+		]).to_hex();
+		await expect(
+			observeHydraHeadSettlementOnChain({ observer: observer(truncatedFanoutProgress), headId: HEAD_ID }),
+		).resolves.toEqual({
+			kind: 'unknown',
+			latestTxHash: INIT_TX_HASH,
+		});
+
+		await expect(observeHydraHeadSettlementOnChain({ observer: observer(), headId: HEAD_ID })).resolves.toEqual({
+			kind: 'open',
+			latestTxHash: INIT_TX_HASH,
+		});
+
+		// State token at an unrecognized script address is NOT burnt -> unknown.
+		const unrecognizedScript = observer(openDatum(), headAddressForScriptHash('77'.repeat(28)));
+		await expect(observeHydraHeadSettlementOnChain({ observer: unrecognizedScript, headId: HEAD_ID })).resolves.toEqual(
+			{
+				kind: 'unknown',
+				latestTxHash: INIT_TX_HASH,
+			},
+		);
+
+		// State token absent from every output (burnt by fanout) -> gone.
+		const burnt = observer();
+		jest.mocked(burnt.txsUtxos).mockResolvedValue({
+			hash: INIT_TX_HASH,
+			outputs: [{ address: HEAD_ADDRESS, amount: [{ unit: 'lovelace', quantity: '2000000' }], inline_datum: null }],
+		});
+		await expect(observeHydraHeadSettlementOnChain({ observer: burnt, headId: HEAD_ID })).resolves.toEqual({
+			kind: 'gone',
+			latestTxHash: INIT_TX_HASH,
+		});
 	});
 });

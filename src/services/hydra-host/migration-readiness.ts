@@ -21,6 +21,8 @@ import {
 } from '@/generated/prisma/client';
 import { prisma } from '@masumi/payment-core/db';
 import { DEFAULT_EXPECTED_HYDRA_VERSION, DEFAULT_EXPECTED_SCRIPT_CATALOGUE_HASH } from './compatibility';
+import { findPriorHeadBlocker, isSettlingHydraHeadStatus } from '@/routes/api/hydra/head/prior-head-blocker';
+import { verifyPriorHydraFanouts } from '@/routes/api/hydra/head/prior-head-evidence';
 import {
 	countHostInFlight,
 	getHydraHostPauseState,
@@ -50,6 +52,9 @@ export type HydraMigrationBlockingHead = {
 	contestationDeadline: string | null;
 	walletAddress: string | null;
 	recommendedAction: HydraBlockingHeadAction;
+	hasReplacementHead: boolean;
+	canOpenReplacementHead: boolean;
+	replacementHeadBlockerReason: string | null;
 };
 
 export type HydraHostMigrationReadiness = {
@@ -241,12 +246,15 @@ async function evaluateHostReadiness(
 			},
 			select: {
 				id: true,
+				hydraRelationId: true,
 				headIdentifier: true,
 				status: true,
 				isEnabled: true,
 				isClosing: true,
 				initTxHash: true,
 				contestationDeadline: true,
+				contestGapSince: true,
+				contestWatchIssueSince: true,
 				LocalParticipant: {
 					select: {
 						Wallet: { select: { walletAddress: true } },
@@ -276,17 +284,77 @@ async function evaluateHostReadiness(
 			: Promise.resolve<HydraHostPausePhase>('Active'),
 	]);
 
-	const blockingHeads: HydraMigrationBlockingHead[] = blockingHeadRows.map((row) => ({
-		id: row.id,
-		headIdentifier: row.headIdentifier,
-		status: row.status,
-		isEnabled: row.isEnabled,
-		isClosing: row.isClosing,
-		initTxHash: row.initTxHash,
-		contestationDeadline: row.contestationDeadline?.toISOString() ?? null,
-		walletAddress: row.LocalParticipant?.Wallet?.walletAddress ?? null,
-		recommendedAction: classifyBlockingHeadAction(row),
-	}));
+	const relationReplacementCheck = new Map<
+		string,
+		Promise<{ hasReplacementHead: boolean; canOpenReplacementHead: boolean; reason: string | null }>
+	>();
+	const checkRelationReplacement = (hydraRelationId: string) => {
+		let pending = relationReplacementCheck.get(hydraRelationId);
+		if (!pending) {
+			pending = (async () => {
+				const blocker = await findPriorHeadBlocker(prisma, { id: hydraRelationId });
+				if (blocker?.kind === 'live') {
+					return { hasReplacementHead: true, canOpenReplacementHead: false, reason: null };
+				}
+				if (blocker?.kind === 'settling') {
+					return { hasReplacementHead: false, canOpenReplacementHead: false, reason: blocker.reason };
+				}
+				if (blocker?.kind === 'unsettled') {
+					return {
+						hasReplacementHead: false,
+						canOpenReplacementHead: false,
+						reason: 'a previous Final head on this pair is not yet reconciled',
+					};
+				}
+				if (blocker?.kind === 'handoffs') {
+					return {
+						hasReplacementHead: false,
+						canOpenReplacementHead: false,
+						reason: 'a previous head on this pair still has unadopted L1 handoffs',
+					};
+				}
+				try {
+					await verifyPriorHydraFanouts(hydraRelationId);
+					return { hasReplacementHead: false, canOpenReplacementHead: true, reason: null };
+				} catch (error) {
+					const reason = createHttpError.isHttpError(error)
+						? error.message
+						: 'L1 close confirmation could not be verified yet';
+					return { hasReplacementHead: false, canOpenReplacementHead: false, reason };
+				}
+			})();
+			relationReplacementCheck.set(hydraRelationId, pending);
+		}
+		return pending;
+	};
+
+	const blockingHeads: HydraMigrationBlockingHead[] = await Promise.all(
+		blockingHeadRows.map(async (row) => {
+			let hasReplacementHead = false;
+			let canOpenReplacementHead = false;
+			let replacementHeadBlockerReason: string | null = null;
+			if (isSettlingHydraHeadStatus(row.status)) {
+				const replacement = await checkRelationReplacement(row.hydraRelationId);
+				hasReplacementHead = replacement.hasReplacementHead;
+				canOpenReplacementHead = replacement.canOpenReplacementHead;
+				replacementHeadBlockerReason = replacement.reason;
+			}
+			return {
+				id: row.id,
+				headIdentifier: row.headIdentifier,
+				status: row.status,
+				isEnabled: row.isEnabled,
+				isClosing: row.isClosing,
+				initTxHash: row.initTxHash,
+				contestationDeadline: row.contestationDeadline?.toISOString() ?? null,
+				walletAddress: row.LocalParticipant?.Wallet?.walletAddress ?? null,
+				recommendedAction: classifyBlockingHeadAction(row),
+				hasReplacementHead,
+				canOpenReplacementHead,
+				replacementHeadBlockerReason,
+			};
+		}),
+	);
 
 	return computeHostMigrationReadiness({
 		host: {

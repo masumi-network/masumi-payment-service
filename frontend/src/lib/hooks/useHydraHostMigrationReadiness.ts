@@ -38,6 +38,9 @@ export type HydraMigrationBlockingHead = {
   contestationDeadline: string | null;
   walletAddress: string | null;
   recommendedAction: HydraBlockingHeadAction;
+  hasReplacementHead?: boolean;
+  canOpenReplacementHead?: boolean;
+  replacementHeadBlockerReason?: string | null;
 };
 
 export type HydraHostMigrationReadiness = {

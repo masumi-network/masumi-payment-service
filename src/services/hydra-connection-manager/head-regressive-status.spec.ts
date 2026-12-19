@@ -73,17 +73,33 @@ describe('persistRegressiveHeadStatus beside a retired head', () => {
 		expect(mockHeadUpdateMany).not.toHaveBeenCalled();
 	});
 
-	it('still quarantines the relation for a live replacement head', async () => {
-		const liveSibling = { ...retiredSibling, retiredAt: null };
+	it('quarantines only the regressing head when rolling back to Open beside an active replacement head', async () => {
+		const liveSibling = { ...retiredSibling, status: HydraHeadStatus.Open, retiredAt: null };
+		mockQueryRaw.mockResolvedValueOnce([{ id: 'relation-1' }]).mockResolvedValueOnce([liveSibling, finalHead]);
+
+		await expect(
+			persistRegressiveHeadStatus('head-1', 'relation-1', HydraHeadStatus.Open, HEAD_ID, undefined, 1n),
+		).resolves.toBe('quarantined-relation-conflict');
+
+		expect(mockHeadUpdateMany).toHaveBeenCalledTimes(1);
+		expect(mockHeadUpdateMany.mock.calls[0]![0]).toMatchObject({
+			where: { id: 'head-1' },
+			data: { isEnabled: false, initTxHash: null },
+		});
+	});
+
+	it('allows a settling-to-settling rollback beside an active replacement head without quarantining either', async () => {
+		const liveSibling = { ...retiredSibling, status: HydraHeadStatus.Open, retiredAt: null };
 		mockQueryRaw.mockResolvedValueOnce([{ id: 'relation-1' }]).mockResolvedValueOnce([liveSibling, finalHead]);
 
 		await expect(
 			persistRegressiveHeadStatus('head-1', 'relation-1', HydraHeadStatus.FanoutPossible, HEAD_ID, undefined, 1n),
-		).resolves.toBe('quarantined-relation-conflict');
+		).resolves.toBe('persisted');
 
-		// The sibling sweep spares retired heads: they keep their init anchors.
-		expect(mockHeadUpdateMany.mock.calls[1]![0]).toMatchObject({
-			where: { hydraRelationId: 'relation-1', id: { not: 'head-1' }, retiredAt: null },
+		expect(mockHeadUpdateMany).toHaveBeenCalledTimes(1);
+		expect(mockHeadUpdateMany.mock.calls[0]![0]).toMatchObject({
+			where: { id: 'head-1' },
+			data: { status: HydraHeadStatus.FanoutPossible },
 		});
 	});
 });

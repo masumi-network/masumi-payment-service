@@ -104,9 +104,9 @@ describe('persistHeadStatus under the ownership fence', () => {
 		expect(persistenceHost.scheduleRecovery).not.toHaveBeenCalled();
 	});
 
-	// The relation is held for explicit operator recovery; an earlier
-	// fail-closed mark must not re-enable any of its heads automatically.
-	it('drops the auto-recovery mark of every head a rollback quarantined', async () => {
+	// Quarantine disables only the regressing head, leaving an active
+	// replacement sibling untouched.
+	it('drops the auto-recovery mark only for the quarantined head without touching siblings', async () => {
 		mockFindUnique.mockResolvedValue(durableRow({ status: HydraHeadStatus.Final }));
 		mockPersistRegressive.mockResolvedValue('quarantined-relation-conflict');
 		mockFindMany.mockResolvedValue([{ id: 'head-1' }, { id: 'head-2' }]);
@@ -115,10 +115,8 @@ describe('persistHeadStatus under the ownership fence', () => {
 		await persistHeadStatus(persistenceHost, 'head-1', fakeHead(), 1n, { status: HydraHeadStatus.Open });
 
 		expect(mockForgetHeadFailedClosed).toHaveBeenCalledWith('head-1');
-		expect(mockForgetHeadFailedClosed).toHaveBeenCalledWith('head-2');
-		// The quarantine disabled head-2 as well; its live transport must go too.
-		expect(persistenceHost.reconcileSibling).toHaveBeenCalledWith('head-2');
-		expect(persistenceHost.reconcileSibling).toHaveBeenCalledTimes(1);
+		expect(mockForgetHeadFailedClosed).not.toHaveBeenCalledWith('head-2');
+		expect(persistenceHost.reconcileSibling).not.toHaveBeenCalled();
 	});
 
 	it('drops the auto-recovery mark when a rollback below Open disabled the head', async () => {
