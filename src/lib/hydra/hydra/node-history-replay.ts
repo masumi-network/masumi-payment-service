@@ -49,6 +49,7 @@ import {
 import * as l2Mint from './l2-mint-tally';
 import {
 	completeHydraSnapshotVerification,
+	computeSignedSnapshotAccumulators,
 	doesHydraTransactionTransitionReachSnapshot,
 	serializeHydraSnapshotOutput,
 	verifyHydraSnapshotSignatures,
@@ -623,14 +624,14 @@ export class HydraHistoryReplay {
 		if (this._sessionHeadId && parsedMessage.headId !== this._sessionHeadId) {
 			throw new HydraProtocolError('SnapshotConfirmed did not belong to the verified Hydra history session');
 		}
-		const signed = verifyHydraSnapshotSignatures(parsedMessage, orderedKeys);
+		const protocol = this.host.snapshotProtocol ?? 'hydra-2.5.0';
+		const signed = verifyHydraSnapshotSignatures(parsedMessage, orderedKeys, protocol);
 		const computeAccumulator = this.host.computeSnapshotAccumulator ?? computeHydraAccumulatorHash;
-		const hasPending =
-			Object.keys(parsedMessage.snapshot.utxoToCommit ?? {}).length > 0 ||
-			Object.keys(parsedMessage.snapshot.utxoToDecommit ?? {}).length > 0;
-		const preAppliedHash = computeAccumulator([...signed.preAppliedOutputs.values()]);
-		const appliedHash = hasPending ? computeAccumulator([...signed.appliedOutputs.values()]) : preAppliedHash;
-		const adopt = (computedAccumulator: string, computedAppliedAccumulator: string) => {
+		const { preApplied: preAppliedHash, applied: appliedHash } = computeSignedSnapshotAccumulators(
+			signed,
+			computeAccumulator,
+		);
+		const adopt = (computedAccumulator: string, computedAppliedAccumulator?: string) => {
 			const verifiedSnapshot = completeHydraSnapshotVerification(
 				signed,
 				computedAccumulator,
@@ -641,7 +642,7 @@ export class HydraHistoryReplay {
 		const failCurrent = (error: unknown) => {
 			if (pass === this._pass && !this._failed) this.fail(error);
 		};
-		if (typeof preAppliedHash === 'string' && typeof appliedHash === 'string') {
+		if (typeof preAppliedHash === 'string' && (appliedHash === undefined || typeof appliedHash === 'string')) {
 			return adopt(preAppliedHash, appliedHash)?.catch(failCurrent);
 		}
 		// Judged only if its pass is still the one it arrived in: a reset while

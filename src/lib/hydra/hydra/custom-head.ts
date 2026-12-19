@@ -40,6 +40,7 @@ export class CustomHydraHead extends HydraHead<HydraNode> {
 				authToken: nodeConfig.authToken,
 				guardHostDestination: nodeConfig.guardHostDestination,
 				computeSnapshotAccumulator: nodeConfig.computeSnapshotAccumulator,
+				snapshotProtocol: nodeConfig.snapshotProtocol,
 				persistVerifiedSnapshot: nodeConfig.persistVerifiedSnapshot,
 			});
 			this._nodes[nodeConfig.walletId] = node;

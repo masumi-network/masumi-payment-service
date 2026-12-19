@@ -18,9 +18,13 @@ import { fileURLToPath } from 'node:url';
 import { logger } from '@masumi/payment-core/logger';
 import { HydraProtocolError, HydraTransportError } from './errors';
 import { computeHydraAccumulatorHash, computeHydraMembershipWitness } from './snapshot-accumulator';
+import type { HydraSnapshotProtocol } from './snapshot-limits';
 
 /** Computes the accumulator hash of serialized outputs, synchronously or not. */
-export type HydraAccumulatorComputer = (serializedOutputs: string[]) => string | Promise<string>;
+export type HydraAccumulatorComputer = (
+	serializedOutputs: string[],
+	protocol?: HydraSnapshotProtocol,
+) => string | Promise<string>;
 
 /**
  * Generous: a large snapshot (up to 32767 outputs in Hydra 2.5.0) can take
@@ -173,6 +177,7 @@ export function createWorkerAccumulatorComputer(createWorker: () => Worker = sta
 	function submit<T>(
 		outputs: string[],
 		member: string | undefined,
+		protocol: HydraSnapshotProtocol | undefined,
 		fallback: () => T,
 		read: (reply: { hash?: string; proof?: Membership }) => T | undefined,
 	) {
@@ -190,21 +195,23 @@ export function createWorkerAccumulatorComputer(createWorker: () => Worker = sta
 				reject,
 			});
 			if (slot.pending.size === 1) watch(slot);
-			slot.worker.postMessage({ id, outputs, member });
+			slot.worker.postMessage({ id, outputs, member, ...(protocol ? { protocol } : {}) });
 		});
 	}
-	const compute = (outputs: string[]) =>
+	const compute = (outputs: string[], protocol?: HydraSnapshotProtocol) =>
 		submit(
 			outputs,
 			undefined,
-			() => computeHydraAccumulatorHash(outputs),
+			protocol,
+			() => computeHydraAccumulatorHash(outputs, protocol),
 			(r) => r.hash,
 		);
-	const membership = (outputs: string[], member: string) =>
+	const membership = (outputs: string[], member: string, protocol?: HydraSnapshotProtocol) =>
 		submit(
 			outputs,
 			member,
-			() => computeHydraMembershipWitness(outputs, member),
+			protocol,
+			() => computeHydraMembershipWitness(outputs, member, protocol),
 			(r) => r.proof,
 		);
 	return Object.assign(compute, { membership });

@@ -10,7 +10,11 @@
 import { createHash } from 'node:crypto';
 
 import { HydraProtocolError } from './errors';
-import { MAX_HYDRA_SNAPSHOT_OUTPUTS } from './schemas';
+import {
+	MAX_HYDRA_241_SNAPSHOT_OUTPUTS,
+	MAX_HYDRA_SNAPSHOT_OUTPUTS,
+	type HydraSnapshotProtocol,
+} from './snapshot-limits';
 import { serializeHydraSnapshotOutput, type SnapshotUtxo } from './snapshot-serialization';
 import type { HydraSnapshotVerificationFrame } from './snapshot-verification';
 
@@ -58,18 +62,28 @@ function cborBytes(bytes: Buffer): Buffer {
 	throw new HydraProtocolError('Hydra signed snapshot byte string exceeded the supported CBOR size');
 }
 
-export function hydraSnapshotSignableBytes(frame: HydraSnapshotVerificationFrame): Buffer {
+export function hydraSnapshotSignableBytes(
+	frame: HydraSnapshotVerificationFrame,
+	protocol: HydraSnapshotProtocol = 'hydra-2.5.0',
+): Buffer {
 	const snapshot = frame.snapshot;
+	const limit = protocol === 'hydra-2.4.1' ? MAX_HYDRA_241_SNAPSHOT_OUTPUTS : MAX_HYDRA_SNAPSHOT_OUTPUTS;
 	const totalOutputCount =
 		Object.keys(snapshot.utxo).length +
 		Object.keys(snapshot.utxoToCommit ?? {}).length +
 		Object.keys(snapshot.utxoToDecommit ?? {}).length;
-	if (totalOutputCount > MAX_HYDRA_SNAPSHOT_OUTPUTS) {
-		throw new HydraProtocolError(`Hydra snapshot exceeded the ${MAX_HYDRA_SNAPSHOT_OUTPUTS}-output KZG limit`);
+	if (totalOutputCount > limit) {
+		throw new HydraProtocolError(`Hydra snapshot exceeded the ${limit}-output KZG limit`);
 	}
 	const depositTxId = snapshot.depositTxId ?? null;
 	if (depositTxId !== null && !/^[0-9a-f]{64}$/i.test(depositTxId)) {
 		throw new HydraProtocolError('Hydra snapshot depositTxId is not a 32-byte hex transaction id');
+	}
+	if (protocol === 'hydra-2.5.0' && !snapshot.appliedAccumulator) {
+		throw new HydraProtocolError('Hydra 2.5.0 snapshot omitted required appliedAccumulator');
+	}
+	if (protocol === 'hydra-2.4.1' && snapshot.appliedAccumulator !== undefined) {
+		throw new HydraProtocolError('Legacy Hydra 2.4.1 snapshot unexpectedly carried appliedAccumulator');
 	}
 	// Hydra 2.4 (Hydra/Tx/Snapshot.hs commitOutputsHash): an outer sha256 over
 	// hashUTxO(utxoToCommit) ‖ depositTxIdBytes — applied even with no deposit.
@@ -81,13 +95,15 @@ export function hydraSnapshotSignableBytes(frame: HydraSnapshotVerificationFrame
 			]),
 		)
 		.digest();
-	return Buffer.concat([
+	const parts: Buffer[] = [
 		cborBytes(Buffer.from(snapshot.headId, 'hex')),
 		cborUnsigned(snapshot.version),
 		cborUnsigned(snapshot.number),
 		cborBytes(Buffer.from(snapshot.accumulator, 'hex')),
-		cborBytes(Buffer.from(snapshot.appliedAccumulator, 'hex')),
-		cborBytes(hashPendingUtxo(snapshot.utxoToDecommit)),
-		cborBytes(commitSlot),
-	]);
+	];
+	if (protocol === 'hydra-2.5.0') {
+		parts.push(cborBytes(Buffer.from(snapshot.appliedAccumulator!, 'hex')));
+	}
+	parts.push(cborBytes(hashPendingUtxo(snapshot.utxoToDecommit)), cborBytes(commitSlot));
+	return Buffer.concat(parts);
 }

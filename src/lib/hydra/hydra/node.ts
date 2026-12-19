@@ -249,6 +249,7 @@ export class HydraNode extends EventEmitter {
 			},
 			trustLocalNodeSnapshotMetadata: this._trustLocalNodeSnapshotMetadata,
 			computeSnapshotAccumulator: config.computeSnapshotAccumulator,
+			snapshotProtocol: config.snapshotProtocol,
 			get persistenceRotationError(): HydraProtocolError | undefined {
 				return self._unsupportedPersistenceRotationError;
 			},

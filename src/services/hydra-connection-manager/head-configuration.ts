@@ -16,7 +16,9 @@ import {
 import { HydraHeadStatus, Prisma } from '@/generated/prisma/client';
 import { decrypt } from '@/utils/security/encryption';
 import { HydraProtocolError } from '@/lib/hydra/hydra/errors';
+import type { HydraSnapshotProtocol } from '@/lib/hydra/hydra/snapshot-limits';
 import { deriveHostNodeToken } from '@/services/hydra-host/node-token';
+import { resolveHeadSnapshotProtocol } from './head-snapshot-protocol';
 
 export const HYDRA_PRE_INIT_STATUSES = new Set<HydraHeadStatus>([
 	HydraHeadStatus.Disconnected,
@@ -32,7 +34,14 @@ export const hydraRelationSecuritySelect = {
 	LocalHotWallet: {
 		select: {
 			deletedAt: true,
-			PaymentSource: { select: { network: true, deletedAt: true, disableSyncAt: true } },
+			PaymentSource: {
+				select: {
+					network: true,
+					deletedAt: true,
+					disableSyncAt: true,
+					PaymentSourceConfig: { select: { rpcProviderApiKey: true } },
+				},
+			},
 		},
 	},
 	RemoteWallet: {
@@ -61,6 +70,7 @@ export interface LoadedHeadConfiguration {
 	localVerificationKey: string;
 	remoteVerificationKeys: string[];
 	reconciledHistoryCursor: { snapshotSequence: number; snapshotTransactionIndex: number } | undefined;
+	snapshotProtocol: HydraSnapshotProtocol;
 }
 
 export function resolvePersistedHistoryCursor(head: {
@@ -187,6 +197,13 @@ export async function loadValidatedHeadConfiguration(
 		},
 	);
 	const nodeAuthToken = resolveNodeAuthToken(hostTransport, configuredHead.LocalParticipant.hostNodeId);
+	const snapshotProtocol = await resolveHeadSnapshotProtocol({
+		hydraHeadId: configuredHead.id,
+		headIdentifier: configuredHead.headIdentifier,
+		initTxHash: configuredHead.initTxHash,
+		network: relation.network,
+		rpcProviderApiKey: localPaymentSource.PaymentSourceConfig?.rpcProviderApiKey,
+	});
 	return {
 		configuredHead: configuredHead as ConfiguredHead,
 		nodeUrls,
@@ -194,5 +211,6 @@ export async function loadValidatedHeadConfiguration(
 		localVerificationKey,
 		remoteVerificationKeys,
 		reconciledHistoryCursor: resolvePersistedHistoryCursor(configuredHead),
+		snapshotProtocol,
 	};
 }
