@@ -29,6 +29,7 @@ import {
 	PurchasingAction,
 	TransactionLayer,
 	TransactionStatus,
+	WalletType,
 } from '@/generated/prisma/client';
 import { decodeV2ContractDatum } from '@/utils/converter/string-datum-convert';
 import { convertNewPaymentActionAndError, convertNewPurchasingActionAndError } from '@/utils/logic/state-transitions';
@@ -43,6 +44,7 @@ import {
 import { resolveHydraL2EvidenceSlotConfig } from '@/utils/hydra/l2-slot-context';
 import { convertNetwork } from '@/utils/converter/network-convert';
 
+import { resolveTerminalPaymentBuyer } from './hydra-datum-guards';
 import {
 	ensureObservedTransaction,
 	hasBodyBoundActor,
@@ -105,7 +107,7 @@ function authorizedTerminalState(params: {
 	};
 	buyer: { walletVkey: string; walletAddress: string };
 	seller: { walletVkey: string; walletAddress: string };
-	inputValue: readonly HydraAmount[];
+	inputValue: readonly HydraAmount[] | null;
 	input: { txHash: string; outputIndex: number };
 	evidence: HydraTransactionEvidence;
 	slotConfig: ReturnType<typeof resolveHydraL2EvidenceSlotConfig>;
@@ -113,10 +115,6 @@ function authorizedTerminalState(params: {
 	unlockTime: bigint;
 }): OnChainState | null {
 	const { request, buyer, seller, inputValue, input, evidence, slotConfig, resultTime, unlockTime } = params;
-	const collateral = request.collateralReturnLovelace;
-	if (collateral == null || collateral < 0n) return null;
-	const sellerRequiredValue = valueAfterCollateral(inputValue, collateral);
-	if (!sellerRequiredValue) return null;
 	const lowerTime = hydraValidityLowerBoundTimeMs(evidence, slotConfig);
 	const upperTime = hydraValidityUpperBoundTimeMs(evidence, slotConfig);
 	if (upperTime == null || (lowerTime != null && lowerTime > upperTime)) return null;
@@ -128,6 +126,10 @@ function authorizedTerminalState(params: {
 		hasBodyBoundActor(evidence, seller.walletVkey) &&
 		(request.onChainState === OnChainState.WithdrawAuthorized || (lowerTime != null && lowerTime >= unlockTime))
 	) {
+		const collateral = request.collateralReturnLovelace;
+		if (!inputValue || collateral == null || collateral < 0n) return null;
+		const sellerRequiredValue = valueAfterCollateral(inputValue, collateral);
+		if (!sellerRequiredValue) return null;
 		const buyerTarget = request.buyerReturnAddress ?? buyer.walletAddress;
 		const buyerPayout = sumTaggedOutputs(evidence, buyerTarget, input);
 		if (request.sellerReturnAddress != null) {
@@ -141,7 +143,8 @@ function authorizedTerminalState(params: {
 	if (
 		(request.onChainState === OnChainState.FundsLocked ||
 			request.onChainState === OnChainState.RefundRequested ||
-			request.onChainState === OnChainState.RefundAuthorized) &&
+			request.onChainState === OnChainState.RefundAuthorized ||
+			request.onChainState === OnChainState.FundsOrDatumInvalid) &&
 		request.resultHash == null &&
 		hasBodyBoundActor(evidence, buyer.walletVkey) &&
 		(request.onChainState === OnChainState.RefundAuthorized || (lowerTime != null && lowerTime >= resultTime))
@@ -150,6 +153,7 @@ function authorizedTerminalState(params: {
 		// choose any destination in the body they signed. When one is pinned, the
 		// full exact input value must be carried by own-ref-tagged outputs.
 		if (request.buyerReturnAddress != null) {
+			if (!inputValue) return null;
 			const buyerPayout = sumTaggedOutputs(evidence, request.buyerReturnAddress, input);
 			if (!taggedValueCovers(buyerPayout, inputValue)) return null;
 		}
@@ -315,17 +319,18 @@ export async function applyTerminalHydraSpends(params: {
 				);
 				if (!spend) continue;
 				hasCandidate = true;
+				const resolvedBuyer = resolveTerminalPaymentBuyer(request, head, paymentSourceId);
 				if (
 					requestIdentifier == null ||
 					continuationReferenceSignatures.has(requestIdentifier.signature) ||
 					request.currentHydraUtxoTxHash == null ||
 					request.currentHydraUtxoOutputIndex == null ||
 					request.TransactionHistory.some((history) => history.txHash === txId) ||
-					!requestParticipantsMatch('payment', request, head, paymentSourceId)
+					!resolvedBuyer ||
+					!request.SmartContractWallet
 				) {
 					continue;
 				}
-				if (!request.BuyerWallet || !request.SmartContractWallet) continue;
 				const isDisputedSpend = isDisputedWithdrawalCandidate({
 					request,
 					input: spend,
@@ -338,7 +343,7 @@ export async function applyTerminalHydraSpends(params: {
 							request,
 							spend,
 							transactionEvidence,
-							request.BuyerWallet.walletAddress,
+							resolvedBuyer.walletAddress,
 							request.SmartContractWallet.walletAddress,
 						)
 					: null;
@@ -412,7 +417,10 @@ export async function applyTerminalHydraSpends(params: {
 					continue;
 				}
 				const inputValue = parsePersistedHydraValue(request.currentHydraUtxoValue);
-				if (!inputValue) {
+				if (
+					!inputValue &&
+					!(request.onChainState === OnChainState.FundsOrDatumInvalid && request.buyerReturnAddress == null)
+				) {
 					hasEvidenceFailure = true;
 					continue;
 				}
@@ -420,7 +428,7 @@ export async function applyTerminalHydraSpends(params: {
 					? OnChainState.DisputedWithdrawn
 					: authorizedTerminalState({
 							request,
-							buyer: request.BuyerWallet,
+							buyer: resolvedBuyer,
 							seller: request.SmartContractWallet,
 							inputValue,
 							input: spend,
@@ -442,7 +450,10 @@ export async function applyTerminalHydraSpends(params: {
 					newState,
 				});
 				if (payouts) await queueSettlementReceipt(tx, hydraHeadId, request.blockchainIdentifier, txId, source);
-				const newAction = convertNewPaymentActionAndError(request.NextAction.requestedAction, newState);
+				const newAction =
+					request.onChainState === OnChainState.FundsOrDatumInvalid && newState === OnChainState.RefundWithdrawn
+						? { action: PaymentAction.None, errorNote: null, errorType: null }
+						: convertNewPaymentActionAndError(request.NextAction.requestedAction, newState);
 				await tx.paymentRequest.update({
 					where: { id: request.id },
 					data: {
@@ -453,6 +464,28 @@ export async function applyTerminalHydraSpends(params: {
 						unresolvedHydraTerminalReason: null,
 						onChainState: newState,
 						...payouts,
+						...(request.BuyerWallet == null
+							? {
+									BuyerWallet: {
+										connectOrCreate: {
+											where: {
+												paymentSourceId_walletVkey_walletAddress_type: {
+													paymentSourceId,
+													walletVkey: resolvedBuyer.walletVkey,
+													walletAddress: resolvedBuyer.walletAddress,
+													type: WalletType.Buyer,
+												},
+											},
+											create: {
+												walletVkey: resolvedBuyer.walletVkey,
+												walletAddress: resolvedBuyer.walletAddress,
+												type: WalletType.Buyer,
+												PaymentSource: { connect: { id: paymentSourceId } },
+											},
+										},
+									},
+								}
+							: {}),
 						ActionHistory: { connect: { id: request.nextActionId } },
 						NextAction: {
 							create: {
@@ -598,7 +631,10 @@ export async function applyTerminalHydraSpends(params: {
 					continue;
 				}
 				const inputValue = parsePersistedHydraValue(request.currentHydraUtxoValue);
-				if (!inputValue) {
+				if (
+					!inputValue &&
+					!(request.onChainState === OnChainState.FundsOrDatumInvalid && request.buyerReturnAddress == null)
+				) {
 					hasEvidenceFailure = true;
 					continue;
 				}
@@ -628,7 +664,10 @@ export async function applyTerminalHydraSpends(params: {
 					newState,
 				});
 				if (payouts) await queueSettlementReceipt(tx, hydraHeadId, request.blockchainIdentifier, txId, source);
-				const newAction = convertNewPurchasingActionAndError(request.NextAction.requestedAction, newState);
+				const newAction =
+					request.onChainState === OnChainState.FundsOrDatumInvalid && newState === OnChainState.RefundWithdrawn
+						? { action: PurchasingAction.None, errorNote: null, errorType: null }
+						: convertNewPurchasingActionAndError(request.NextAction.requestedAction, newState);
 				await tx.purchaseRequest.update({
 					where: { id: request.id },
 					data: {

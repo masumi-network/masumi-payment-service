@@ -2348,4 +2348,257 @@ describe('applyDatumStateToLocalRequests', () => {
 			}),
 		);
 	});
+
+	it('settles a FundsOrDatumInvalid payment to RefundWithdrawn on a buyer-signed timed refund and clears its live UTxO', async () => {
+		const inputTxHash = 'c1'.repeat(32);
+		const refundTxHash = 'c2'.repeat(32);
+		mockPaymentFindMany.mockResolvedValue([
+			{
+				...makeTerminalPaymentRequest({
+					onChainState: OnChainState.FundsOrDatumInvalid,
+					resultHash: null,
+					inputTxHash,
+					terminalTxHash: refundTxHash,
+				}),
+				NextAction: { requestedAction: PaymentAction.WaitingForManualAction },
+			},
+		]);
+
+		const outcome = await applyTerminalHydraSpends({
+			hydraHeadId: 'head-1',
+			txId: refundTxHash,
+			paymentSourceId: 'source-1',
+			transactionEvidence: makeEvidence({
+				txHash: refundTxHash,
+				inputs: [{ txHash: inputTxHash, outputIndex: 0, bodyIndex: 0 }],
+				signerVkeys: ['buyer-vkey'],
+				requiredSignerVkeys: ['buyer-vkey'],
+				validityLowerSlot: 87_000n,
+				validityUpperSlot: 87_001n,
+				includeOutput: false,
+			}),
+		});
+
+		expect(outcome).toBe('applied');
+		expect(mockPaymentUpdate).toHaveBeenCalledWith(
+			expect.objectContaining({
+				data: expect.objectContaining({
+					currentHydraUtxoTxHash: null,
+					currentHydraUtxoOutputIndex: null,
+					onChainState: OnChainState.RefundWithdrawn,
+					NextAction: {
+						create: {
+							requestedAction: PaymentAction.None,
+							errorNote: null,
+							errorType: null,
+						},
+					},
+				}),
+			}),
+		);
+	});
+
+	it('settles a FundsOrDatumInvalid payment even when BuyerWallet was never attached and attaches it from the head relation', async () => {
+		const inputTxHash = 'c3'.repeat(32);
+		const refundTxHash = 'c4'.repeat(32);
+		mockPaymentFindMany.mockResolvedValue([
+			{
+				...makeTerminalPaymentRequest({
+					onChainState: OnChainState.FundsOrDatumInvalid,
+					resultHash: null,
+					inputTxHash,
+					terminalTxHash: refundTxHash,
+				}),
+				BuyerWallet: null,
+				currentHydraUtxoValue: null,
+				collateralReturnLovelace: null,
+				NextAction: { requestedAction: PaymentAction.WaitingForManualAction },
+			},
+		]);
+
+		const outcome = await applyTerminalHydraSpends({
+			hydraHeadId: 'head-1',
+			txId: refundTxHash,
+			paymentSourceId: 'source-1',
+			transactionEvidence: makeEvidence({
+				txHash: refundTxHash,
+				inputs: [{ txHash: inputTxHash, outputIndex: 0, bodyIndex: 0 }],
+				signerVkeys: ['buyer-vkey'],
+				requiredSignerVkeys: ['buyer-vkey'],
+				validityLowerSlot: 87_000n,
+				validityUpperSlot: 87_001n,
+				includeOutput: false,
+			}),
+		});
+
+		expect(outcome).toBe('applied');
+		expect(mockPaymentUpdate).toHaveBeenCalledWith(
+			expect.objectContaining({
+				data: expect.objectContaining({
+					currentHydraUtxoTxHash: null,
+					currentHydraUtxoOutputIndex: null,
+					onChainState: OnChainState.RefundWithdrawn,
+					BuyerWallet: expect.objectContaining({
+						connectOrCreate: expect.objectContaining({
+							create: expect.objectContaining({
+								walletVkey: 'buyer-vkey',
+								walletAddress: 'addr-buyer',
+							}),
+						}),
+					}),
+					NextAction: {
+						create: {
+							requestedAction: PaymentAction.None,
+							errorNote: null,
+							errorType: null,
+						},
+					},
+				}),
+			}),
+		);
+	});
+
+	it('settles a FundsOrDatumInvalid purchase to RefundWithdrawn on a buyer-signed timed refund', async () => {
+		const inputTxHash = 'c5'.repeat(32);
+		const refundTxHash = 'c6'.repeat(32);
+		mockPurchaseFindMany.mockResolvedValue([
+			{
+				...makePurchaseRequest({
+					id: 'tx-lock-purchase-1',
+					txHash: inputTxHash,
+					intendedTxHash: inputTxHash,
+					status: TransactionStatus.Confirmed,
+					layer: TransactionLayer.L2,
+					hydraHeadId: 'head-1',
+					BlocksWallet: null,
+				}),
+				onChainState: OnChainState.FundsOrDatumInvalid,
+				resultHash: null,
+				collateralReturnLovelace: 2_000_000n,
+				currentHydraUtxoTxHash: inputTxHash,
+				currentHydraUtxoOutputIndex: 0,
+				currentHydraUtxoValue: [{ unit: 'lovelace', quantity: '4000000' }],
+				NextAction: { requestedAction: PurchasingAction.WaitingForManualAction },
+			},
+		]);
+
+		const outcome = await applyTerminalHydraSpends({
+			hydraHeadId: 'head-1',
+			txId: refundTxHash,
+			paymentSourceId: 'source-1',
+			transactionEvidence: makeEvidence({
+				txHash: refundTxHash,
+				inputs: [{ txHash: inputTxHash, outputIndex: 0, bodyIndex: 0 }],
+				signerVkeys: ['buyer-vkey'],
+				requiredSignerVkeys: ['buyer-vkey'],
+				validityLowerSlot: 87_000n,
+				validityUpperSlot: 87_001n,
+				includeOutput: false,
+			}),
+		});
+
+		expect(outcome).toBe('applied');
+		expect(mockPurchaseUpdate).toHaveBeenCalledWith(
+			expect.objectContaining({
+				data: expect.objectContaining({
+					currentHydraUtxoTxHash: null,
+					currentHydraUtxoOutputIndex: null,
+					onChainState: OnChainState.RefundWithdrawn,
+					NextAction: {
+						create: {
+							requestedAction: PurchasingAction.None,
+							errorNote: null,
+							errorType: null,
+						},
+					},
+				}),
+			}),
+		);
+	});
+
+	it('rejects a FundsOrDatumInvalid spend before submitResultTime or without buyer signature', async () => {
+		const inputTxHash = 'c7'.repeat(32);
+		const refundTxHash = 'c8'.repeat(32);
+		mockPaymentFindMany.mockResolvedValue([
+			{
+				...makeTerminalPaymentRequest({
+					onChainState: OnChainState.FundsOrDatumInvalid,
+					resultHash: null,
+					inputTxHash,
+					terminalTxHash: refundTxHash,
+				}),
+				NextAction: { requestedAction: PaymentAction.WaitingForManualAction },
+			},
+		]);
+
+		const earlyOutcome = await applyTerminalHydraSpends({
+			hydraHeadId: 'head-1',
+			txId: refundTxHash,
+			paymentSourceId: 'source-1',
+			transactionEvidence: makeEvidence({
+				txHash: refundTxHash,
+				inputs: [{ txHash: inputTxHash, outputIndex: 0, bodyIndex: 0 }],
+				signerVkeys: ['buyer-vkey'],
+				requiredSignerVkeys: ['buyer-vkey'],
+				validityLowerSlot: 10n,
+				validityUpperSlot: 11n,
+				includeOutput: false,
+			}),
+		});
+		expect(earlyOutcome).toBe('retry');
+		expect(mockPaymentUpdate).not.toHaveBeenCalled();
+
+		const sellerSignedOutcome = await applyTerminalHydraSpends({
+			hydraHeadId: 'head-1',
+			txId: refundTxHash,
+			paymentSourceId: 'source-1',
+			transactionEvidence: makeEvidence({
+				txHash: refundTxHash,
+				inputs: [{ txHash: inputTxHash, outputIndex: 0, bodyIndex: 0 }],
+				signerVkeys: ['seller-vkey'],
+				requiredSignerVkeys: ['seller-vkey'],
+				validityLowerSlot: 87_000n,
+				validityUpperSlot: 87_001n,
+				includeOutput: false,
+			}),
+		});
+		expect(sellerSignedOutcome).toBe('retry');
+		expect(mockPaymentUpdate).not.toHaveBeenCalled();
+	});
+
+	it('requires persisted value and exact payout when a FundsOrDatumInvalid lock pins buyerReturnAddress', async () => {
+		const inputTxHash = 'c9'.repeat(32);
+		const refundTxHash = 'ca'.repeat(32);
+		mockPaymentFindMany.mockResolvedValue([
+			{
+				...makeTerminalPaymentRequest({
+					onChainState: OnChainState.FundsOrDatumInvalid,
+					resultHash: null,
+					inputTxHash,
+					terminalTxHash: refundTxHash,
+				}),
+				buyerReturnAddress: 'addr-buyer-return',
+				currentHydraUtxoValue: null,
+				NextAction: { requestedAction: PaymentAction.WaitingForManualAction },
+			},
+		]);
+
+		const outcome = await applyTerminalHydraSpends({
+			hydraHeadId: 'head-1',
+			txId: refundTxHash,
+			paymentSourceId: 'source-1',
+			transactionEvidence: makeEvidence({
+				txHash: refundTxHash,
+				inputs: [{ txHash: inputTxHash, outputIndex: 0, bodyIndex: 0 }],
+				signerVkeys: ['buyer-vkey'],
+				requiredSignerVkeys: ['buyer-vkey'],
+				validityLowerSlot: 87_000n,
+				validityUpperSlot: 87_001n,
+				includeOutput: false,
+			}),
+		});
+
+		expect(outcome).toBe('retry');
+		expect(mockPaymentUpdate).not.toHaveBeenCalled();
+	});
 });

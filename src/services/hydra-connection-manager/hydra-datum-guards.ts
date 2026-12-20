@@ -123,6 +123,43 @@ export function requestParticipantsMatch(
 	return localIsBuyer || localIsSeller;
 }
 
+/**
+ * Resolve the buyer wallet for a terminal payment spend. Normal requests require
+ * `BuyerWallet` to be persisted and match the head; a rejected initial lock
+ * (`FundsOrDatumInvalid`) may never have attached `BuyerWallet`, so fall back to
+ * the head's counterparty wallet once the seller matches this head.
+ */
+export function resolveTerminalPaymentBuyer(
+	request: {
+		onChainState: OnChainState | null;
+		BuyerWallet: { walletVkey: string; walletAddress: string } | null;
+		SmartContractWallet: { walletVkey: string; walletAddress: string } | null;
+	},
+	head: {
+		HydraRelation: {
+			LocalHotWallet: { walletVkey: string; walletAddress: string; paymentSourceId: string };
+			RemoteWallet: { walletVkey: string; walletAddress: string; paymentSourceId: string };
+		};
+	},
+	paymentSourceId: string,
+): { walletVkey: string; walletAddress: string } | null {
+	if (request.BuyerWallet != null) {
+		return requestParticipantsMatch('payment', request, head, paymentSourceId) ? request.BuyerWallet : null;
+	}
+	if (request.onChainState !== OnChainState.FundsOrDatumInvalid || !request.SmartContractWallet) return null;
+	const local = head.HydraRelation.LocalHotWallet;
+	const remote = head.HydraRelation.RemoteWallet;
+	if (local.paymentSourceId !== paymentSourceId || remote.paymentSourceId !== paymentSourceId) return null;
+	const seller = request.SmartContractWallet;
+	if (seller.walletVkey === local.walletVkey && seller.walletAddress === local.walletAddress) {
+		return { walletVkey: remote.walletVkey, walletAddress: remote.walletAddress };
+	}
+	if (seller.walletVkey === remote.walletVkey && seller.walletAddress === remote.walletAddress) {
+		return { walletVkey: local.walletVkey, walletAddress: local.walletAddress };
+	}
+	return null;
+}
+
 export type PersistedEscrowState = {
 	onChainState: OnChainState | null;
 	resultHash: string | null;
